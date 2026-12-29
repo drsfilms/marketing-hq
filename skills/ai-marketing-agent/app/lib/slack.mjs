@@ -1,68 +1,54 @@
-// Slack Web API (fetch) and Socket Mode (global WebSocket).
-// Every call is a no-op when no bot token is set or the run has no channel (runs started from
-// the status page or the CLI).
+// Slack Web API (fetch), and the check that a request to /slack/* really comes from Slack.
+// Every call is a no-op when no bot token is set or the run has no channel (runs started on the status page).
 //
-// Tokens come from the project secrets SLACK_BOT_TOKEN / SLACK_APP_TOKEN, or, when those are not
-// set, from the setup page (saved in Postgres, handed over with setTokens). Secrets win.
+// The bot token and the signing secret come from the app's secrets SLACK_BOT_TOKEN and SLACK_SIGNING_SECRET, or,
+// when those are not both set, from the setup page (saved in Postgres, handed over with setTokens).
+import crypto from "node:crypto";
 import { addSecret, redact } from "./redact.mjs";
-import { appIdOfAppToken } from "./slackapp.mjs";
 
-const unset = (v) => ["", "-", "none", "*"].includes(String(v || "").trim());
-const saved = { bot: null, app: null };
-export const tokensFromSecrets = () => !unset(process.env.SLACK_BOT_TOKEN) && !unset(process.env.SLACK_APP_TOKEN);
-// Both tokens always come from one source, so the service never listens as one Slack app and answers as
-// another: the two project secrets when both are set, else the pair saved on the setup page, else (nothing
-// saved) whatever single secret there is.
-const fromEnv = (k) => (unset(process.env[k]) ? null : process.env[k]);
-const BOT = () => (tokensFromSecrets() ? process.env.SLACK_BOT_TOKEN : saved.bot || fromEnv("SLACK_BOT_TOKEN"));
-const APP = () => (tokensFromSecrets() ? process.env.SLACK_APP_TOKEN : saved.bot ? saved.app : fromEnv("SLACK_APP_TOKEN"));
+const saved = { bot: null, secret: null };
+const env = (k) => process.env[k]?.trim() || null;
+export const tokensFromSecrets = () => Boolean(env("SLACK_BOT_TOKEN") && env("SLACK_SIGNING_SECRET"));
+// Both always come from one source, so the app never listens as one Slack app and answers as another.
+const pair = () => (!tokensFromSecrets() && saved.bot ? saved : { bot: env("SLACK_BOT_TOKEN"), secret: env("SLACK_SIGNING_SECRET") });
+const BOT = () => pair().bot;
 export const slackReady = () => Boolean(BOT());
-export const slackConfigured = () => Boolean(BOT() && APP());
+export const slackConfigured = () => Boolean(pair().bot && pair().secret);
 
-/** Use tokens saved on the setup page (ignored while the project secrets are set). */
-export function setTokens({ bot = null, app = null } = {}) {
+/** Use what was saved on the setup page (ignored while the app's secrets are set). */
+export function setTokens({ bot = null, secret = null } = {}) {
   saved.bot = bot || null;
-  saved.app = app || null;
+  saved.secret = secret || null;
   addSecret(bot);
-  addSecret(app);
+  addSecret(secret);
   me = undefined;
   users.clear();
 }
 
-/**
- * Check two tokens before they are saved. Returns { ok, team, teamId, userId, botId, appId } or
- * { ok: false, error } with a sentence a person can act on.
- */
-// the bot token alone (the setup page saves it as soon as it is pasted)
-export async function checkBotToken(bot) {
-  bot = String(bot || "").trim();
-  if (!/^xoxb-[A-Za-z0-9-]{10,}$/.test(bot)) return { ok: false, error: "The bot token starts with xoxb- (Slack app → OAuth & Permissions → Bot User OAuth Token)." };
-  const a = await call("auth.test", {}, bot);
-  if (!a.ok) return { ok: false, error: `Slack did not accept the bot token (${a.error}). Copy it again from OAuth & Permissions.` };
-  // the app's ID, so the setup page can link to this app's own Slack pages
-  const b = a.bot_id ? await call("bots.info", { bot: a.bot_id }, bot) : null;
-  return { ok: true, team: a.team, teamId: a.team_id, userId: a.user_id, botId: a.bot_id, botAppId: b?.ok ? b.bot?.app_id || null : null };
+/** Did Slack send this? `raw` is the body as it came. https://docs.slack.dev/authentication/verifying-requests-from-slack */
+export function fromSlack(headers, raw, now = Date.now()) {
+  const { secret } = pair();
+  const at = String(headers["x-slack-request-timestamp"] || "");
+  if (!secret || !/^\d{1,12}$/.test(at) || Math.abs(now / 1000 - Number(at)) > 300) return false; // an old one may be a replay
+  const want = Buffer.from(`v0=${crypto.createHmac("sha256", secret).update(`v0:${at}:${raw}`).digest("hex")}`);
+  const got = Buffer.from(String(headers["x-slack-signature"] || ""));
+  return want.length === got.length && crypto.timingSafeEqual(want, got);
 }
 
-export async function checkTokens(bot, app) {
+/**
+ * Check what was pasted before it is saved. Returns { ok, team, teamId, userId, botId, appId } or
+ * { ok: false, error } with a sentence a person can act on. Slack has no call that checks a signing secret:
+ * a wrong one shows when the first event arrives.
+ */
+export async function checkTokens(bot, secret) {
   bot = String(bot || "").trim();
-  app = String(app || "").trim();
-  if (!/^xoxb-[A-Za-z0-9-]{10,}$/.test(bot)) return { ok: false, error: "The bot token starts with xoxb- (Slack app → OAuth & Permissions → Bot User OAuth Token)." };
-  if (!/^xapp-[A-Za-z0-9-]{10,}$/.test(app)) return { ok: false, error: "The app-level token starts with xapp- (Slack app → Basic Information → App-Level Tokens)." };
-  const a = await checkBotToken(bot);
-  if (!a.ok) return a;
-  const c = await call("apps.connections.open", {}, app);
-  if (!c.ok) {
-    const why = c.error === "invalid_auth" ? "copy it again" : c.error === "missing_scope" ? "it needs the scope connections:write" : c.error;
-    return { ok: false, error: `Slack did not accept the app-level token (${why}).` };
-  }
-  // both tokens must belong to the same Slack app
-  const appId = appIdOfAppToken(app);
-  // Refuse when that cannot be checked (Slack did not say which app the bot token is from): a pair from two
-  // apps would listen as one and answer as the other.
-  if (!appId || !a.botAppId) return { ok: false, error: "Could not check that the two tokens are from the same Slack app (Slack did not answer). Nothing was saved. Try again in a minute." };
-  if (a.botAppId !== appId) return { ok: false, error: "The two tokens are from two different Slack apps. Copy both from the same app." };
-  return { ...a, appId };
+  if (!/^xoxb-[A-Za-z0-9-]{10,}$/.test(bot)) return { ok: false, error: "The bot token starts with xoxb- (Slack app → Install App → Bot User OAuth Token)." };
+  if (!/^[0-9a-f]{32}$/i.test(String(secret || "").trim())) return { ok: false, error: "The signing secret is 32 letters and digits (Slack app → Basic Information → App Credentials → Signing Secret → Show)." };
+  const a = await call("auth.test", {}, bot);
+  if (!a.ok) return { ok: false, error: `Slack did not accept the bot token (${a.error}). Copy it again from Install App.` };
+  // the app's ID, so the setup page can link to this app's own Slack pages
+  const b = a.bot_id ? await call("bots.info", { bot: a.bot_id }, bot) : null;
+  return { ok: true, team: a.team, teamId: a.team_id, userId: a.user_id, botId: a.bot_id, appId: b?.ok ? b.bot?.app_id || null : null };
 }
 
 // These methods read their arguments from form fields only; a JSON body is ignored and Slack
@@ -254,60 +240,4 @@ export async function uploadFile(channel, threadTs, name, buf) {
   if (!up.ok) return false;
   const c = await call("files.completeUploadExternal", { files: [{ id: a.file_id, title: name }], channel_id: channel, thread_ts: threadTs });
   return c.ok;
-}
-
-/**
- * Socket Mode: no public URL for Slack. onEvent(payload) gets each events_api payload;
- * onAction(payload) gets each interactive payload (a button click).
- */
-let socketUp = false;
-export const socketConnected = () => socketUp;
-
-/** Returns a function that stops this connection (it does not reconnect after that). */
-export function startSocketMode(onEvent, log = console.log, onAction = null) {
-  const appToken = APP();
-  if (!appToken) return false;
-  let stopped = false;
-  let ws = null;
-  const connect = async () => {
-    if (stopped) return;
-    try {
-      const j = await call("apps.connections.open", {}, appToken);
-      if (!j.ok) throw new Error(j.error);
-      if (stopped) return;
-      ws = new WebSocket(j.url);
-      ws.onmessage = (e) => {
-        let m;
-        try {
-          m = JSON.parse(typeof e.data === "string" ? e.data : Buffer.from(e.data).toString());
-        } catch {
-          return;
-        }
-        if (m.envelope_id) ws.send(JSON.stringify({ envelope_id: m.envelope_id }));
-        if (m.type === "events_api") Promise.resolve(onEvent(m.payload)).catch((err) => log("event error", err));
-        if (m.type === "interactive" && onAction) Promise.resolve(onAction(m.payload)).catch((err) => log("action error", err));
-        if (m.type === "disconnect") ws.close();
-      };
-      ws.onopen = () => {
-        socketUp = true;
-        log("slack socket mode connected");
-      };
-      ws.onclose = () => {
-        socketUp = false;
-        setTimeout(connect, 2000);
-      };
-      ws.onerror = () => {};
-    } catch (e) {
-      log("socket mode connect failed:", e.message);
-      setTimeout(connect, 10_000);
-    }
-  };
-  connect();
-  return () => {
-    stopped = true;
-    socketUp = false;
-    try {
-      ws?.close();
-    } catch {}
-  };
 }

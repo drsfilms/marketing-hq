@@ -1,4 +1,4 @@
-// Postgres (Graphed project database) or PGlite locally when DATABASE_URL is not set.
+// Postgres, or PGlite locally when DATABASE_URL is not set.
 // db({ memory: true }) gives a throwaway in-memory database (offline tests: never touches
 // DATABASE_URL or .data/).
 import fs from "node:fs";
@@ -82,14 +82,21 @@ async function migrate(d) {
     files jsonb not null default '[]',
     status text not null default 'queued',
     status_ts text,
-    sandbox_id text,
+    sandbox text,                               -- the name of the sandbox it works in
     steps jsonb not null default '[]',
     step_count int not null default 0,
     result text,
+    ui jsonb,                                   -- the card it answered with, if any
     error text,
-    out_files jsonb not null default '[]',
-    llm jsonb,
+    out_files jsonb not null default '[]',      -- delivered to the person
+    shared_files jsonb not null default '[]',   -- lent to a tool until the run ends
+    usd numeric not null default 0,             -- models and tools so far
+    cost numeric,                               -- models, tools and sandbox time, set when it ends
     cancel boolean not null default false,
+    -- the worker's last report, kept until the end of the run is fully saved (so that can be resumed)
+    done_body jsonb,
+    done_stage text,
+    done_tries int not null default 0,
     created_at timestamptz not null default now(),
     started_at timestamptz,
     heartbeat_at timestamptz,
@@ -97,63 +104,45 @@ async function migrate(d) {
   )`);
   await d.q(`create unique index if not exists runs_msg on runs (channel, msg_ts) where msg_ts is not null`);
   await d.q(`create index if not exists runs_status on runs (status, created_at)`);
+  // session_key, workspace_key: the stored files of the thread's last run that finished
   await d.q(`create table if not exists threads (
     key text primary key,
     channel text,
     thread_ts text,
     session_id text,
+    session_key text,
+    workspace_key text,
     workspace_bytes bigint not null default 0,
     files jsonb not null default '[]',
     runs int not null default 0,
     updated_at timestamptz not null default now()
   )`);
   await d.q(`create table if not exists sandboxes (
-    id text primary key,
+    id serial primary key,
+    name text not null,
+    image_key text,
     created_at timestamptz not null default now(),
     last_used_at timestamptz not null default now(),
     stopped_at timestamptz,
     note text
   )`);
-  // credits: what the run cost (LLM + its share of sandbox time), set when it ends
-  await d.q(`alter table runs add column if not exists credits numeric`);
-  await d.q(`alter table sandboxes add column if not exists billed_credits numeric not null default 0`);
-  // which image the sandbox was made from (null = made before this was recorded)
-  await d.q(`alter table sandboxes add column if not exists image_key text`);
-  // key/value settings changed from the CLI (site, name, allow list)
+  await d.q(`create index if not exists sandboxes_name on sandboxes (name)`);
   await d.q(`create table if not exists settings (key text primary key, value text not null, updated_at timestamptz not null default now())`);
-  // credits Graphed billed for a tool call this app made (modal:sandbox)
+  // one row for each paid model answer ('llm') and tool call ('tool'), with the time it was spent
   await d.q(`create table if not exists spend (
     id serial primary key,
     at timestamptz not null default now(),
     kind text not null,
-    sandbox_id text,
-    credits numeric not null,
+    run_id text,
+    usd numeric not null,
     note text
   )`);
   await d.q(`create index if not exists spend_at on spend (at)`);
-  // LLM cost is stored with the time it was spent (kind 'llm', one row per report from the worker),
-  // so a day's total holds what was spent that day whenever the run was queued
-  await d.q(`alter table spend add column if not exists run_id text`);
-  await d.q(
-    `insert into spend (kind, run_id, credits, at)
-     select 'llm', r.id, (r.llm->>'cost')::numeric * 100, coalesce(r.finished_at, r.heartbeat_at, r.created_at)
-       from (select * from runs where jsonb_typeof(llm->'cost') = 'number') r
-      where (r.llm->>'cost')::numeric > 0
-        and not exists (select 1 from spend s where s.kind = 'llm' and s.run_id = r.id)`,
-  );
-  // the storage keys of the thread's last finished run (null = the older threads/<thread>/ keys)
-  // the worker's final report, kept until the run's end is fully saved (so the end can be resumed)
-  await d.q(`alter table runs add column if not exists ui jsonb`); // the card the run answered with, if any
-  await d.q(`alter table runs add column if not exists done_body jsonb`);
-  await d.q(`alter table runs add column if not exists done_stage text`);
-  await d.q(`alter table runs add column if not exists done_tries int not null default 0`);
-  await d.q(`alter table threads add column if not exists workspace_key text`);
-  await d.q(`alter table threads add column if not exists session_key text`);
-  // Slack tokens pasted on the setup page (used when the project secrets are not set). One row.
+  // what was pasted on the setup page, encrypted (used when the app's secrets are not set). One row.
   await d.q(`create table if not exists slack_tokens (
     id int primary key default 1 check (id = 1),
     bot_token text,
-    app_token text,
+    signing_secret text,
     team text,
     team_id text,
     app_id text,

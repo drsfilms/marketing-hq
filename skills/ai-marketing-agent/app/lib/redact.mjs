@@ -3,7 +3,7 @@
 // Slack token. It is a last line: the code does not put secrets in such text on purpose.
 const MASK = "[removed]";
 const SLACK_TOKEN = /\b(?:xox[a-z]|xapp)-[A-Za-z0-9-]{10,}/g;
-const ENV_SECRETS = ["GRAPHED_CLI_TOKEN", "GRAPHED_TOKEN", "SLACK_BOT_TOKEN", "SLACK_APP_TOKEN", "TOKEN_KEY"];
+const ENV_SECRETS = ["SLACK_BOT_TOKEN", "SLACK_SIGNING_SECRET", "TOKEN_KEY", "DATABASE_URL", "GOOGLE_CREDENTIALS", "MONID_API_KEY", "CLOUDFLARE_API_TOKEN"];
 const known = new Set();
 
 const usable = (v) => typeof v === "string" && v.trim().length >= 12;

@@ -1,25 +1,23 @@
-// Runs ONE Slack request inside the Modal sandbox.
+// Runs ONE Slack request inside the thread's sandbox.
 //
-// 1. GET  {DISPATCH_URL}/worker/job  -> prompt, handbook, settings, signed storage URLs
-// 2. restore from Graphed object storage (signed URLs, no keys here):
+// 1. GET  worker/job  -> prompt, handbook, settings, which stored files there are
+// 2. GET  worker/stored/{brain,workspace,session}:
 //      brain      -> $HOME/brain      (long-term memory shared by every thread)
 //      workspace  -> /root/work/<thread>  (this thread's files)
 //      session    -> Claude Code session file, so a follow-up resumes the conversation
-// 3. start the shim (Anthropic Messages -> Graphed OpenRouter proxy) on 127.0.0.1
-// 4. run Claude Code (Agent SDK), full graphed CLI on PATH (GRAPHED_TOKEN = CLI token)
-// 5. POST /worker/event (steps + heartbeat; reply can say cancel), /worker/file per outbox file
-// 6. PUT workspace + session to storage, POST /worker/done with the answer and the brain patch
-//    (the dispatcher merges brain changes under a lock, so parallel runs do not clobber it)
+// 3. run Claude Code (Agent SDK). Its model requests go to the app, which passes them on within the
+//    spending limit; `tools` is its way to outside services. There is no key in this sandbox.
+// 4. POST worker/event (steps + heartbeat; reply can say cancel), worker/file per outbox file
+// 5. PUT workspace + session, POST worker/done with the answer and the brain patch
+//    (the app merges brain changes under a lock, so parallel runs do not clobber it)
 //
-// Each run has its own HOME (/root/runs/<run>/home): parallel runs in one sandbox never share
-// ~/.claude, sessions or the brain copy.
+// Each run has its own HOME (/root/runs/<run>/home), so runs never share ~/.claude, sessions or the brain copy.
 import fs from "node:fs";
 import path from "node:path";
 import zlib from "node:zlib";
 import crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { query } from "@anthropic-ai/claude-agent-sdk";
-import { startShim } from "./shim.mjs";
 import { summarize } from "./steps.mjs";
 import { fileURLToPath } from "node:url";
 
@@ -42,62 +40,34 @@ async function readUi(outbox) {
   }
 }
 
-const { DISPATCH_URL, RUN_ID, RUN_TOKEN } = process.env;
+const { RUN_ID, RUN_TOKEN } = process.env;
+const APP = process.env.APP_URL || "http://app.internal/sandbox"; // answered by the app, only for sandboxes
 const WORK_ROOT = process.env.WORK_ROOT || "/root";
 const log = (...a) => console.log(new Date().toISOString(), ...a);
 const MAX_FILE = 20 * 1024 * 1024;
 const MAX_TGZ = 60 * 1024 * 1024;
 const MAX_BRAIN_PATCH = 15 * 1024 * 1024;
 
-async function api(p, body, method = "POST") {
+async function send(p, { method = "POST", body, type = "application/json" } = {}) {
   for (let i = 0; i < 5; i++) {
     try {
-      const r = await fetch(`${DISPATCH_URL}/worker/${p}`, {
-        method,
-        headers: { "x-run-token": RUN_TOKEN, "content-type": "application/json", "x-run-id": RUN_ID },
-        body: method === "GET" ? undefined : JSON.stringify(body),
-        signal: AbortSignal.timeout(180_000),
-      });
-      const t = await r.text();
-      if (r.ok) return t ? JSON.parse(t) : {};
-      if (r.status < 500) throw Object.assign(new Error(`${p} ${r.status}: ${t.slice(0, 200)}`), { fatal: true, fenced: r.status === 401 || r.status === 409 });
+      const r = await fetch(`${APP}/worker/${p}`, { method, headers: { "x-run-token": RUN_TOKEN, "x-run-id": RUN_ID, "content-type": type }, body, signal: AbortSignal.timeout(300_000) });
+      const b = Buffer.from(await r.arrayBuffer());
+      if (r.ok) return b;
+      if (r.status === 404 && method === "GET") return null;
+      throw Object.assign(new Error(`${p} ${r.status}: ${b.toString("utf8").slice(0, 200)}`), { fatal: r.status < 500, fenced: r.status === 401 || r.status === 409 });
     } catch (e) {
       if (e.fatal || i === 4) throw e;
     }
     await new Promise((r) => setTimeout(r, 2000 * (i + 1)));
   }
 }
-
-async function getObject(url) {
-  if (!url) return null;
-  for (let i = 0; i < 4; i++) {
-    try {
-      const r = await fetch(url, { signal: AbortSignal.timeout(300_000) });
-      if (r.status === 404) return null; // a 403 (bad or expired link) must not look like "empty"
-      if (!r.ok) throw new Error(`GET ${r.status}`);
-      const b = Buffer.from(await r.arrayBuffer());
-      const want = Number(r.headers.get("content-length") || b.length);
-      if (b.length !== want) throw new Error(`short read ${b.length}/${want}`);
-      return b;
-    } catch (e) {
-      if (i === 3) throw e;
-      await new Promise((r) => setTimeout(r, 1500 * (i + 1)));
-    }
-  }
-}
-
-async function putObject(url, buf, type = "application/gzip") {
-  for (let i = 0; i < 4; i++) {
-    try {
-      const r = await fetch(url, { method: "PUT", body: buf, headers: { "content-type": type }, signal: AbortSignal.timeout(300_000) });
-      if (r.ok) return true;
-      throw new Error(`PUT ${r.status} ${(await r.text()).slice(0, 200)}`);
-    } catch (e) {
-      if (i === 3) throw e;
-      await new Promise((r) => setTimeout(r, 1500 * (i + 1)));
-    }
-  }
-}
+const api = async (p, body, method = "POST") => {
+  const b = await send(p, { method, body: method === "GET" ? undefined : JSON.stringify(body) });
+  return b?.length ? JSON.parse(b) : {};
+};
+const getStored = (what) => send(`stored/${what}`, { method: "GET" });
+const putStored = (what, buf) => send(`stored/${what}`, { method: "PUT", body: buf, type: "application/gzip" });
 
 const safe = (s) => String(s).replace(/[^A-Za-z0-9._-]/g, "_");
 
@@ -113,7 +83,7 @@ function isWorker(pid) {
 
 /**
  * One worker per thread folder in this sandbox. If an earlier worker for the thread is still alive
- * (the dispatcher gave up on its run and started this one), stop it and everything it started
+ * (the app gave up on its run and started this one), stop it and everything it started
  * before this run touches the folder. Workers are started as process-group leaders, so the group
  * is the worker, Claude Code and its tools.
  */
@@ -194,7 +164,7 @@ function listFiles(dir, limit = 400) {
 
 async function main() {
   const job = await api("job", null, "GET");
-  const { run, thread, settings, storage } = job;
+  const { run, thread, settings } = job;
   log("job", run.id, "thread", thread.key);
 
   // per-run HOME: own ~/.claude, own brain copy
@@ -204,8 +174,8 @@ async function main() {
   fs.mkdirSync(path.join(home, ".claude", "skills"), { recursive: true });
   fs.mkdirSync(brainDir, { recursive: true });
 
-  // brain from storage (the dispatcher seeds it the first time)
-  const brainTgz = await getObject(storage.brainGet);
+  // the app seeds the brain the first time
+  const brainTgz = await getStored("brain");
   if (brainTgz) untgz(brainTgz, brainDir);
   for (const d of ["notes", "scripts", "skills"]) fs.mkdirSync(path.join(brainDir, d), { recursive: true });
   if (!fs.existsSync(path.join(brainDir, "CLAUDE.md"))) fs.writeFileSync(path.join(brainDir, "CLAUDE.md"), "# Memory\n");
@@ -216,19 +186,8 @@ async function main() {
     if (/\.(md|txt|csv|json|ya?ml)$/i.test(p) && fs.statSync(fp).size < 2 * 1024 * 1024) brainBase.set(p, fs.readFileSync(fp).toString("base64"));
   }
 
-  // skills: Graphed registry skills synced into the sandbox at creation + the brain's own skills
-  const shared = path.join(process.env.HOME || "/root", ".claude", "skills");
-  if (fs.existsSync(shared)) for (const s of fs.readdirSync(shared)) fs.symlinkSync(path.join(shared, s), path.join(home, ".claude", "skills", s));
-  for (const s of fs.readdirSync(path.join(brainDir, "skills"))) {
-    const link = path.join(home, ".claude", "skills", s);
-    if (!fs.existsSync(link)) fs.symlinkSync(path.join(brainDir, "skills", s), link);
-  }
-  // CLI: in the sandbox the CLI token is GRAPHED_TOKEN. With no token (local dev) reuse this
-  // machine's own `graphed login` from the real HOME.
-  const realCfg = path.join(process.env.HOME || "/root", ".config", "graphed");
-  fs.mkdirSync(path.join(home, ".config"), { recursive: true });
-  if (!process.env.GRAPHED_TOKEN && fs.existsSync(realCfg)) fs.symlinkSync(realCfg, path.join(home, ".config", "graphed"));
-  else fs.mkdirSync(path.join(home, ".config", "graphed"), { recursive: true });
+  // the brain's own skills
+  for (const s of fs.readdirSync(path.join(brainDir, "skills"))) fs.symlinkSync(path.join(brainDir, "skills", s), path.join(home, ".claude", "skills", s));
 
   // this thread's work folder, always restored from storage (another sandbox may have run it last)
   const cwd = path.join(WORK_ROOT, "work", safe(thread.key));
@@ -236,7 +195,7 @@ async function main() {
   takeThread(pidFile);
   fs.rmSync(cwd, { recursive: true, force: true });
   fs.mkdirSync(cwd, { recursive: true });
-  const ws = await getObject(storage.workspaceGet);
+  const ws = job.stored.workspace ? await getStored("workspace") : null;
   if (ws) untgz(ws, cwd);
   for (const d of ["inbox", "outbox"]) fs.mkdirSync(path.join(cwd, d), { recursive: true });
   for (const f of fs.readdirSync(path.join(cwd, "outbox"))) fs.rmSync(path.join(cwd, "outbox", f), { recursive: true, force: true });
@@ -244,7 +203,7 @@ async function main() {
 
   let resume;
   if (thread.sessionId) {
-    const sess = await getObject(storage.sessionGet);
+    const sess = job.stored.session ? await getStored("session") : null;
     if (sess) {
       const sf = sessionFile(home, cwd, thread.sessionId);
       fs.mkdirSync(path.dirname(sf), { recursive: true });
@@ -253,50 +212,32 @@ async function main() {
     }
   }
 
-  const shim = await startShim({
-    upstreamUrl: `${process.env.GRAPHED_TOOLS_URL.replace(/\/$/, "")}/openrouter/v1/chat/completions`,
-    token: process.env.GRAPHED_RUNTIME_TOKEN,
-    env: { ...process.env, MODEL: settings.llm, SMALL_MODEL: settings.smallLlm },
-    log,
-  });
-  log("shim on", shim.port);
-
-  // what Claude Code (and its Bash) sees: the CLI token stays, run + runtime tokens go
   const childEnv = { ...process.env, HOME: home };
-  for (const k of ["RUN_TOKEN", "GRAPHED_RUNTIME_TOKEN", "DISPATCH_URL", "RUN_ID"]) delete childEnv[k];
+  for (const k of ["RUN_TOKEN", "RUN_ID"]) delete childEnv[k];
   Object.assign(childEnv, {
-    ANTHROPIC_BASE_URL: `http://127.0.0.1:${shim.port}`,
-    ANTHROPIC_API_KEY: "graphed-shim",
-    ANTHROPIC_SMALL_FAST_MODEL: settings.smallModel,
+    ANTHROPIC_BASE_URL: APP,
+    ANTHROPIC_API_KEY: "local", // the app has the key
+    ANTHROPIC_DEFAULT_HAIKU_MODEL: settings.smallModel,
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
-    DISABLE_TELEMETRY: "1",
-    DISABLE_AUTOUPDATER: "1",
-    DISABLE_ERROR_REPORTING: "1",
     IS_SANDBOX: "1",
     API_TIMEOUT_MS: "600000",
-    MAX_THINKING_TOKENS: "0",
     BASH_DEFAULT_TIMEOUT_MS: "300000",
     BASH_MAX_TIMEOUT_MS: "600000",
-    GRAPHED_ACCOUNT: settings.account || "",
     UI_CHECK,
-    CLAUDE_AGENT_SDK_CLIENT_APP: "graphed-slack-agent/1",
   });
 
   const abort = new AbortController();
   let stepCount = 0;
   let pending = [];
   let cancelled = false;
-  // fenced: the dispatcher ended this run on its side (401 / 409). Another run of the thread may
+  // fenced: the app ended this run on its side (401 / 409). Another run of the thread may
   // start, so this worker stops at once and saves nothing.
   let fenced = false;
-  const stopNow = () => {
-    abort.abort();
-    shim.stop(); // no more model calls: in-flight ones are aborted and their retries end
-  };
+  const stopNow = () => abort.abort();
   const onFenced = (e) => {
     if (!e?.fenced || fenced) return false;
     fenced = true;
-    log("the dispatcher ended this run:", e.message);
+    log("the app ended this run:", e.message);
     stopNow();
     return true;
   };
@@ -311,12 +252,12 @@ async function main() {
     const batch = pending;
     pending = [];
     try {
-      onReply(await api("event", { type: "steps", steps: batch, llm: shim.totals }));
+      onReply(await api("event", { type: "steps", steps: batch }));
     } catch (e) {
       if (!onFenced(e)) log("event failed", e.message);
     }
   };
-  const beat = setInterval(() => api("event", { type: "heartbeat", llm: shim.totals }).then(onReply, (e) => onFenced(e) || log("heartbeat failed", e.message)), 20_000);
+  const beat = setInterval(() => api("event", { type: "heartbeat" }).then(onReply, (e) => onFenced(e) || log("heartbeat failed", e.message)), 20_000);
   const flusher = setInterval(flush, 2500);
   const deadline = setTimeout(() => {
     log("run timeout");
@@ -380,16 +321,11 @@ async function main() {
   clearInterval(beat);
   clearInterval(flusher);
   clearTimeout(deadline);
-  // The agent is done: no model call may start or go on after this, and the totals must be
-  // final before they are reported.
-  shim.stop();
-  await shim.settle();
   if (!fenced) await flush();
   if (fenced) {
-    await shim.close();
     fs.rmSync(runDir, { recursive: true, force: true });
     releaseThread(pidFile);
-    log("stopped without saving: this run ended on the dispatcher's side");
+    log("stopped without saving: this run ended on the app's side");
     return;
   }
 
@@ -398,7 +334,7 @@ async function main() {
   let status = cancelled ? "cancelled" : error && !text ? "failed" : "done";
   if (r && r.subtype && r.subtype !== "success" && !text) text = `Stopped: ${r.subtype.replace(/_/g, " ")}.`;
 
-  // files the agent left in ./outbox go to the Slack thread (and storage, by the dispatcher)
+  // files the agent left in ./outbox go to the Slack thread (and storage, by the app)
   const sent = [];
   const outbox = path.join(cwd, "outbox");
   // the card is not a file for the person: it is shown as Slack blocks
@@ -426,7 +362,7 @@ async function main() {
   const sid = out?.sessionId || lastSession;
   try {
     if (sid && fs.existsSync(sessionFile(home, cwd, sid))) {
-      await putObject(storage.sessionPut, zlib.gzipSync(fs.readFileSync(sessionFile(home, cwd, sid))));
+      await putStored("session", zlib.gzipSync(fs.readFileSync(sessionFile(home, cwd, sid))));
       saved.session = true;
     }
   } catch (e) {
@@ -435,7 +371,7 @@ async function main() {
   try {
     const b = tgz(cwd, ["./node_modules", "./.venv", "./outbox", "*/node_modules", "*/__pycache__"]);
     if (b.length <= MAX_TGZ) {
-      await putObject(storage.workspacePut, b);
+      await putStored("workspace", b);
       saved.workspace = true;
       saved.workspaceBytes = b.length;
     } else log("workspace too big to keep", b.length);
@@ -463,7 +399,6 @@ async function main() {
     error: error ? String(error.message || error) : r?.is_error ? r.subtype : null,
     steps: stepCount,
     turns: r?.num_turns || 0,
-    llm: shim.totals,
     files: sent,
     ui: card.ui || null,
     sessionId: saved.session ? sid : null,
@@ -471,17 +406,16 @@ async function main() {
     workspaceFiles: listFiles(cwd),
     brain,
   });
-  await shim.close();
   fs.rmSync(runDir, { recursive: true, force: true });
   releaseThread(pidFile);
-  log("done", status, `${stepCount} steps`, `$${shim.totals.cost.toFixed(3)}`);
+  log("done", status, `${stepCount} steps`);
 }
 
 main()
   .catch(async (e) => {
     log("worker crashed", e?.stack || e);
     try {
-      await api("done", { status: "failed", text: "", error: String(e?.message || e), steps: 0, llm: {} });
+      await api("done", { status: "failed", text: "", error: String(e?.message || e), steps: 0 });
     } catch {}
   })
   .finally(() => process.exit(0));

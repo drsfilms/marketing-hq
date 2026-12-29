@@ -51,24 +51,20 @@ export function summarize(name, input = {}) {
 /** Fallback when a Bash call has no description. */
 export function guessCommand(cmd) {
   const c = cmd.trim();
-  const tools = c.match(/graphed\s+tools\s+run\s+([a-z0-9_-]+)/i);
-  if (tools) {
-    const vendor = {
-      apollo: "Apollo", millionverifier: "Million Verifier", dataforseo: "DataForSEO", scrapecreators: "ScrapeCreators",
-      exa: "Exa", fal: "fal", kie: "kie", serper: "Google search", getleads: "GetLeads", leadmagic: "LeadMagic",
-      apify: "Apify", modal: "a cloud computer", cloro: "AI answer engines",
-    }[tools[1].toLowerCase()] || tools[1];
-    return `Looking things up with ${vendor}`;
+  const tool = /\btools\s+([a-z-]+)/.exec(c)?.[1];
+  if (tool) {
+    if (/^(search|serp|answer|news)$/.test(tool)) return "Searching the web";
+    if (/^(page|screenshot)$/.test(tool)) return "Reading a web page";
+    if (/^(reddit|youtube|linkedin-posts|threads)/.test(tool)) return "Reading what people say";
+    if (/^(company|companies|maps|linkedin-company|tech|funding|jobs)$/.test(tool)) return "Looking up companies";
+    if (/^(people|profile|email|verify|phone)$/.test(tool)) return "Looking up people";
+    if (/^(search-|analytics)/.test(tool)) return "Pulling your website's numbers";
+    if (/^(keywords|volumes|rankings|traffic|competitors|top-pages|backlink)/.test(tool)) return "Checking search data";
+    if (tool === "ask-ai") return "Asking an AI assistant";
+    if (tool === "image") return "Making a picture";
+    if (tool === "transcribe") return "Writing down what is said";
+    return "Looking things up";
   }
-  if (/graphed\s+warehouse\s+(query|sql)/i.test(c)) return "Pulling data from the warehouse";
-  if (/graphed\s+warehouse/i.test(c)) return "Checking what data is in the warehouse";
-  if (/graphed\s+(deploy)/i.test(c)) return "Deploying an app";
-  if (/graphed\s+(logs)/i.test(c)) return "Reading app logs";
-  if (/graphed\s+(exec)/i.test(c)) return "Running a job in a Graphed project";
-  if (/graphed\s+(storage)/i.test(c)) return "Working with stored files";
-  if (/graphed\s+(projects?|accounts?)/i.test(c)) return "Checking Graphed projects";
-  if (/graphed\s+docs/i.test(c)) return "Reading the Graphed docs";
-  if (/\bgraphed\b/i.test(c)) return "Using Graphed";
   if (/^(curl|wget)\b/.test(c)) return "Calling a web service";
   if (/^(python3?|node|npx|tsx)\b/.test(c)) return "Running a script";
   if (/^(npm|pnpm|pip3?|apt(-get)?)\s+(i|install|add)\b/.test(c)) return "Installing software";

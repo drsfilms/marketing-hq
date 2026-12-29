@@ -137,7 +137,7 @@ Each skill's description names the related skill to use instead, so your agent p
 </td>
 <td width="33%" valign="top">
 <a href="skills/ai-marketing-agent/SKILL.md"><picture><source media="(prefers-color-scheme: dark)" srcset="skills/ai-marketing-agent/thumbnails/dark.webp"><img src="skills/ai-marketing-agent/thumbnails/light.webp" alt="AI marketing agent" width="100%"></picture></a>
-<p><a href="skills/ai-marketing-agent/SKILL.md"><b>AI marketing agent</b></a><br>Deploys an AI teammate into your Slack. Mention it or send it a message and it pulls your numbers, researches, and makes files with your Graphed data and tools, then answers in the thread with tables, charts and next-step buttons. It remembers your company and shows what each task cost.</p>
+<p><a href="skills/ai-marketing-agent/SKILL.md"><b>AI marketing agent</b></a><br>Deploys an AI teammate into your Slack. Mention it or send it a message and it pulls your search and traffic numbers, researches, and makes files, then answers in the thread with tables, charts and next-step buttons. It remembers your company, shows what each task cost, and stops at your spending limit.</p>
 </td>
 <td width="33%" valign="top">
 <a href="skills/ai-search/SKILL.md"><picture><source media="(prefers-color-scheme: dark)" srcset="skills/ai-search/thumbnails/dark.webp"><img src="skills/ai-search/thumbnails/light.webp" alt="AI search" width="100%"></picture></a>

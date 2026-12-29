@@ -1,10 +1,10 @@
 // A "UI spec" is the JSON the agent writes to ./outbox/ui.json when its answer is better shown
 // than told: a card with key numbers, one table, charts and buttons. The format is json-render's
 // (https://json-render.dev) with the Chat SDK card components (https://chat-sdk.dev): the
-// dispatcher turns a valid spec into native Slack blocks.
+// app turns a valid spec into native Slack blocks.
 //
 // This file is the one place that says what a valid spec is. It runs in the sandbox (the agent
-// checks its own file with ui-check.mjs before it finishes) and in the dispatcher (lib/ui.mjs).
+// checks its own file with ui-check.mjs before it finishes) and in the app (lib/ui.mjs).
 import { toCard, CardSpecError } from "@json-render/chat";
 
 export const UI_FILE = "ui.json";
