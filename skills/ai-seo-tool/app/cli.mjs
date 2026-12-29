@@ -1,4 +1,4 @@
-// Terminal access (run with `graphed exec --project <slug> -- node cli.mjs …`).
+// Terminal access.
 // Research commands run inline and print JSON; results are saved as jobs, visible in the UI.
 //
 //   node cli.mjs projects                                list projects
@@ -18,7 +18,7 @@
 //   node cli.mjs audit <projectId> [maxPages]            site audit
 //   node cli.mjs ai <projectId> [runs]                   AI visibility run
 //   node cli.mjs gsc <projectId> [days]                  Search Console + GA4 summary
-//   node cli.mjs jobs | job <id> | credits | sql "<select>"
+//   node cli.mjs jobs | job <id> | spending | sql "<select>"
 import { q, one, pool, migrate } from "./lib/db.mjs";
 import { enqueue, runJob, project } from "./lib/jobs.mjs";
 import { rankTable } from "./lib/rank.mjs";
@@ -27,7 +27,7 @@ import { gscReport } from "./lib/gsc.mjs";
 const [cmd, a, b, c, d] = process.argv.slice(2);
 const out = (x) => process.stdout.write((typeof x === "string" ? x : JSON.stringify(x, null, 2)) + "\n");
 // The job is inserted already running, so the web worker cannot claim it and run it a second time.
-const runInline = async (kind, input, pid = null) => { const j = await enqueue(kind, input, pid, { running: true }); const r = await runJob(j); const done = await one("SELECT credits FROM jobs WHERE id = $1", [j.id]); return { job: j.id, credits: done.credits, result: r }; };
+const runInline = async (kind, input, pid = null) => { const j = await enqueue(kind, input, pid, { running: true }); const r = await runJob(j); const done = await one("SELECT usd FROM jobs WHERE id = $1", [j.id]); return { job: j.id, usd: done.usd, result: r }; };
 const brief = (k, r) => {
   if (k === "domain") return { domain: r.domain, overview: r.overview, backlinks: r.backlinks && { rank: r.backlinks.rank, referringDomains: r.backlinks.referringDomains }, topKeywords: r.keywords.slice(0, 25), topPages: r.pages.slice(0, 10), competitors: r.competitors.slice(0, 10) };
   if (k === "keywords") return { seed: r.seedRow, keywords: r.keywords.slice(0, 50) };
@@ -45,24 +45,24 @@ try {
     const p = await one("INSERT INTO projects (name, domain, competitors, location, language) VALUES ($1, $1, $2, $3, $4) RETURNING *", [cleanDomain(a), comps.map(cleanDomain).slice(0, 4), locOf(c), langOf(d, c)]);
     const r = await runInline("setup", {}, p.id); out({ project: p.id, ...r.result });
   }
-  else if (cmd === "domain") { const r = await runInline("domain", { domain: a, limit: Number(b) || 1000 }); out({ job: r.job, credits: r.credits, ...brief("domain", r.result) }); }
-  else if (cmd === "keywords") { const r = await runInline("keywords", { seed: a, limit: Number(b) || 300 }); out({ job: r.job, credits: r.credits, ...brief("keywords", r.result) }); }
-  else if (cmd === "serp") { const r = await runInline("serp", { keyword: a, domain: b }); out({ job: r.job, credits: r.credits, ...r.result }); }
-  else if (cmd === "gap") { const p = await pr(); const r = await runInline("gap", { domain: p.domain, competitors: p.competitors, about: p.about, brandTerms: p.brand_terms, loc: p.location, lang: p.language, perDomain: Number(b) || 1000, barrierTop: c != null ? Number(c) : 10 }, p.id); out({ job: r.job, credits: r.credits, ...brief("gap", r.result) }); }
-  else if (cmd === "links") { const r = await runInline("links", { domain: a, limit: Number(b) || 500 }); const x = r.result; out({ job: r.job, credits: r.credits, summary: x.summary, totals: x.totals, referringDomains: x.referringDomains.slice(0, 30), anchors: x.anchors.slice(0, 15), topPages: x.pages.slice(0, 10), newLost: x.newLost }); }
-  else if (cmd === "linkgap") { const p = await pr(); const r = await runInline("linkgap", { domain: p.domain, competitors: p.competitors }, p.id); out({ job: r.job, credits: r.credits, total: r.result.total, linkToAll: r.result.all, rows: r.result.rows.slice(0, 40) }); }
-  else if (cmd === "mentions") { const r = await runInline("mentions", { target: a, limit: 50 }); const x = r.result; out({ job: r.job, credits: r.credits, mentions: x.mentions, volume: x.volume, platforms: x.platforms, citedDomains: x.citedDomains.slice(0, 15), questions: x.questions.slice(0, 25).map(({ question, platform, volume, yourPosition }) => ({ question, platform, volume, yourPosition })) }); }
-  else if (cmd === "local") { const r = await runInline("local", { business: a, keyword: b, size: Number(c) || 5 }); const x = r.result; out({ job: r.job, credits: r.credits, business: x.business, avgRank: x.avgRank, found: `${x.found}/${x.total}`, top3: x.top3, grid: x.grid.map((g) => g.rank), competitors: x.competitors.slice(0, 10) }); }
+  else if (cmd === "domain") { const r = await runInline("domain", { domain: a, limit: Number(b) || 1000 }); out({ job: r.job, usd: r.usd, ...brief("domain", r.result) }); }
+  else if (cmd === "keywords") { const r = await runInline("keywords", { seed: a, limit: Number(b) || 300 }); out({ job: r.job, usd: r.usd, ...brief("keywords", r.result) }); }
+  else if (cmd === "serp") { const r = await runInline("serp", { keyword: a, domain: b }); out({ job: r.job, usd: r.usd, ...r.result }); }
+  else if (cmd === "gap") { const p = await pr(); const r = await runInline("gap", { domain: p.domain, competitors: p.competitors, about: p.about, brandTerms: p.brand_terms, loc: p.location, lang: p.language, perDomain: Number(b) || 1000, barrierTop: c != null ? Number(c) : 10 }, p.id); out({ job: r.job, usd: r.usd, ...brief("gap", r.result) }); }
+  else if (cmd === "links") { const r = await runInline("links", { domain: a, limit: Number(b) || 500 }); const x = r.result; out({ job: r.job, usd: r.usd, summary: x.summary, totals: x.totals, referringDomains: x.referringDomains.slice(0, 30), anchors: x.anchors.slice(0, 15), topPages: x.pages.slice(0, 10), newLost: x.newLost }); }
+  else if (cmd === "linkgap") { const p = await pr(); const r = await runInline("linkgap", { domain: p.domain, competitors: p.competitors }, p.id); out({ job: r.job, usd: r.usd, total: r.result.total, linkToAll: r.result.all, rows: r.result.rows.slice(0, 40) }); }
+  else if (cmd === "mentions") { const r = await runInline("mentions", { target: a, limit: 50 }); const x = r.result; out({ job: r.job, usd: r.usd, mentions: x.mentions, volume: x.volume, platforms: x.platforms, citedDomains: x.citedDomains.slice(0, 15), questions: x.questions.slice(0, 25).map(({ question, platform, volume, yourPosition }) => ({ question, platform, volume, yourPosition })) }); }
+  else if (cmd === "local") { const r = await runInline("local", { business: a, keyword: b, size: Number(c) || 5 }); const x = r.result; out({ job: r.job, usd: r.usd, business: x.business, avgRank: x.avgRank, found: `${x.found}/${x.total}`, top3: x.top3, grid: x.grid.map((g) => g.rank), competitors: x.competitors.slice(0, 10) }); }
   else if (cmd === "token") { const { createToken } = await import("./lib/mcp.mjs"); out(await createToken(a || "CLI")); }
   else if (cmd === "track") { const p = await pr(); for (const k of String(b || "").split(/[\n,]+/).map((s) => s.trim().toLowerCase()).filter(Boolean)) await pool.query("INSERT INTO tracked (project_id, keyword) VALUES ($1,$2) ON CONFLICT DO NOTHING", [p.id, k]); out(await rankTable(p.id)); }
   else if (cmd === "ranks") { const p = await pr(); if (b === "check") await runInline("rank", {}, p.id); out((await rankTable(p.id)).map(({ keyword, position, change1, change7, best, url }) => ({ keyword, position, change1, change7, best, url }))); }
   else if (cmd === "audit") { const p = await pr(); const r = await runInline("audit", { domain: p.domain, maxPages: Number(b) || 300 }, p.id); out({ job: r.job, ...brief("audit", r.result) }); }
-  else if (cmd === "ai") { const p = await pr(); const r = await runInline("ai", { runs: Number(b) || 3 }, p.id); out({ job: r.job, credits: r.credits, rate: r.result.rate, engines: r.result.engines, shareOfVoice: r.result.shareOfVoice, gaps: r.result.gaps.slice(0, 10), cited: r.result.cited.slice(0, 20) }); }
+  else if (cmd === "ai") { const p = await pr(); const r = await runInline("ai", { runs: Number(b) || 3 }, p.id); out({ job: r.job, usd: r.usd, rate: r.result.rate, engines: r.result.engines, shareOfVoice: r.result.shareOfVoice, gaps: r.result.gaps.slice(0, 10), cited: r.result.cited.slice(0, 20) }); }
   else if (cmd === "gsc") { const p = await pr(); const r = await gscReport(p, { days: Number(b) || 28 }); out(r.connected ? { totals: r.totals, ga4: r.ga4, almostThere: r.almostThere.slice(0, 30), lost: r.lost.slice(0, 20), cannibal: r.cannibal.slice(0, 10) } : r); }
-  else if (cmd === "jobs") for (const j of await q("SELECT id, kind, status, title, credits, created_at FROM jobs ORDER BY id DESC LIMIT 30")) out(`${j.id}\t${j.kind}\t${j.status}\t${Number(j.credits).toFixed(2)} cr\t${j.title}`);
+  else if (cmd === "jobs") for (const j of await q("SELECT id, kind, status, title, usd, created_at FROM jobs ORDER BY id DESC LIMIT 30")) out(`${j.id}\t${j.kind}\t${j.status}\t$${Number(j.usd).toFixed(4)}\t${j.title}`);
   else if (cmd === "job") out(await one("SELECT * FROM jobs WHERE id = $1", [a]));
-  else if (cmd === "credits") out(await q("SELECT tool, count(*)::int calls, round(sum(credits)::numeric, 2) credits FROM credit_log WHERE at > now() - interval '30 days' GROUP BY tool ORDER BY 3 DESC"));
+  else if (cmd === "spending") out(await q("SELECT what, count(*)::int calls, round(sum(usd)::numeric, 4) usd FROM spending WHERE at > now() - interval '30 days' GROUP BY what ORDER BY 3 DESC"));
   else if (cmd === "sql") { if (!/^\s*(select|with)\b/i.test(a || "")) throw new Error("sql: SELECT only"); out(await q(a)); }
-  else out("commands: projects | add | domain | keywords | serp | gap | links | linkgap | mentions | local | track | ranks | audit | ai | gsc | token | jobs | job | credits | sql");
+  else out("commands: projects | add | domain | keywords | serp | gap | links | linkgap | mentions | local | track | ranks | audit | ai | gsc | token | jobs | job | spending | sql");
 } catch (e) { process.stderr.write(`error: ${e.message}\n`); process.exitCode = 1; }
 await pool.end();

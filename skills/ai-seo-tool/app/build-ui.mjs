@@ -1,4 +1,4 @@
-// Builds public/index.html from ui/: the clay-tables stylesheet + icons (same design system) and this app's CSS, markup and script.
+// Builds public/index.html from ui/: the clay-tables stylesheet + icons (same design system), this app's CSS, markup and script, and the prices.
 import { readFileSync, writeFileSync } from "node:fs";
 const r = (f) => readFileSync(new URL(`./ui/${f}`, import.meta.url), "utf8");
 const page = `<!doctype html>
@@ -17,6 +17,7 @@ ${r("extra.css")}
 ${r("body.html")}
 <script>
 ${r("icons.js")}
+${readFileSync(new URL("./lib/prices.mjs", import.meta.url), "utf8").replace(/^export /gm, "")}
 ${r("app.js")}
 </script>
 </body>

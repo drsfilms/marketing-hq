@@ -1,5 +1,5 @@
 // Read-only smoke test, run inside the deployed image:
-//   graphed exec --project <slug> --account <act> -- node smoke.mjs
+//   node smoke.mjs
 // Starts a second copy of the server with the worker off, calls the read endpoints, writes nothing.
 import { spawn } from "node:child_process";
 
@@ -18,8 +18,9 @@ try {
   const projects = await get("/api/projects");
   await check("projects", async () => `${projects.length} projects`);
   await check("jobs", async () => `${(await get("/api/jobs")).length} recent jobs`);
-  await check("credits", async () => { const c = await get("/api/credits"); return `${c.d30.toFixed(2)} credits in 30 days`; });
-  await check("warehouse sources", async () => { const s = await get("/api/warehouse/sources"); return `${s.gsc.length} Search Console sites, ${s.ga4.length} GA4 properties`; });
+  await check("spending", async () => { const c = await get("/api/spending"); return `$${c.d30.toFixed(3)} in 30 days`; });
+  await check("busy", async () => { const b = await get("/api/busy"); if (typeof b.busy !== "boolean") throw new Error("no answer"); return String(b.busy); });
+  await check("google sources", async () => { const s = await get("/api/google/sources"); return s.connected === false ? "no Google login" : `${s.gsc.length} Search Console sites, ${s.ga4.length} GA4 properties`; });
   await check("keyword lists", async () => `${(await get("/api/lists")).length} lists`);
   await check("agent tokens + tools", async () => { const t = await get("/api/tokens"); if (t.tools.length < 15) throw new Error("tools"); return `${t.tokens.length} tokens, ${t.tools.length} MCP tools`; });
   await check("mcp refuses without a token", async () => { const r = await fetch(base + "/mcp", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) }); if (r.status !== 401) throw new Error(`/mcp → ${r.status}`); return "401"; });

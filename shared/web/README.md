@@ -12,6 +12,8 @@ Every web app in this repository runs the same way on Cloudflare:
 | `app.mjs` | the only command: `prepare`, `test`, `dev`, `deploy`, `secret`, `call` |
 | `client/index.js` | `run()` and `runFirst()` for Monid, `llm()` and `ask()` for AI Gateway. The JavaScript twin of `shared/monid.py` |
 | `client/steps.js` | common lookups (search, news, company, people, emails, phones …), each with its backup endpoints |
+| `client/seo.js` | Google results, keywords, rankings, backlinks, Lighthouse, and questions to ChatGPT, Perplexity, Gemini, Claude and others |
+| `client/google.js` | Search Console and Google Analytics 4 from Google's own APIs. Free, read-only |
 | `client/files.js` | files an app keeps: R2 on Cloudflare, a folder elsewhere; `share()` makes a link for outside tools |
 | `client/images.js` | make, edit and cut out images: Venice credits first, then Monid, each model with a backup |
 | `../models.json` | which image model each step uses, and the order of the providers. Shared with the Python skills |
@@ -96,10 +98,26 @@ const { output: email } = await runFirst([
   step. To use other models in one project, put a `marketing-models.json` with only the keys that differ in its folder and
   run `app.mjs` from there: `{"steps": {"ad.final": {"model": "krea-3"}}, "providers": ["monid"]}`.
 - Look in `steps.js` before mapping an endpoint yourself. Every route of a step answers in the same shape.
+- `@app/client/seo` and `@app/client/steps` give the routes of a lookup; pass them to `runFirst()` or `lookup()`. A market is
+  `{ country: "us", language: "en" }` everywhere. `askAssistant("chatgpt", question, market)` asks the assistant with web
+  search on and returns its answer and its sources; `ASSISTANTS` lists them with their prices.
+- `@app/client/google`: `searchAnalytics(site, …)` and `analyticsReport(property, …)`. They need `GOOGLE_CREDENTIALS` in the
+  app's `env`; `connected()` says whether it is there. See [Google](#google-search-console-and-analytics).
 - `llm()` takes one model or a list of them, and returns `usd`, worked out from the tokens. `ask()` is the short form for
   a prompt in, text or JSON out. `watch()` is `ask()` with videos, sound, images or YouTube links.
 - An error is a `CallError` with `retry`, `code`, `providerStatus` and what the failed call cost.
 - Look up a new endpoint's schema and price with Monid's `/v1/discover` and `/v1/inspect` first. Both are free.
+
+## Google Search Console and Analytics
+
+`GOOGLE_CREDENTIALS` is one JSON text: a service account key, or a person's sign-in (`authorized_user`). It is optional, and
+one key serves every app. To make a service account key:
+
+1. In a Google Cloud project, turn on the **Google Search Console API**, the **Google Analytics Data API** and the **Google
+   Analytics Admin API**. Create a service account without any role, and a JSON key for it.
+2. Add its address as a user of the site in Search Console (**Settings**, **Users and permissions**, Restricted is enough),
+   and as a **Viewer** of the GA4 property.
+3. `app.mjs secret <app dir> GOOGLE_CREDENTIALS < key.json`, then delete the file.
 
 ## First deploy of an app
 
@@ -118,7 +136,7 @@ A later `deploy` replaces the container when no work is running in it.
 ## Tests
 
 ```sh
-cd shared/web && node --test client/index.test.js client/steps.test.js client/files.test.js client/images.test.js worker/worker.test.js
+cd shared/web && node --test client/index.test.js client/steps.test.js client/files.test.js client/images.test.js client/seo.test.js client/google.test.js worker/worker.test.js
 ```
 
 They are offline and free.
