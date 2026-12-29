@@ -1,6 +1,6 @@
 ---
 name: ai-story-shorts
-description: "When the user wants a short animated story video, or asks to turn a true story, a legend or a 'crazy facts about…' topic into a 30–60 second vertical cartoon: faceless story shorts, animated history, this hand-inked cel style. Fact-checks the story, writes a fast narrated script, designs an original cast, makes one GPT Image 2.5 still per shot, animates each with Seedance 2.5, and edits it with a narrator voice, word-timed captions, whip transitions, music and a few sound effects. Every vendor call goes through Graphed Tools. For talking-head ads, see ugc-video. Also /graphed:ai-story-shorts."
+description: "When the user wants a short animated story video, or asks to turn a true story, a legend or a 'crazy facts about…' topic into a 30–60 second vertical cartoon: faceless story shorts, animated history, this hand-inked cel style. Fact-checks the story, writes a fast narrated script, designs an original cast, makes one GPT Image 2.5 still per shot, animates each with Seedance 2.5, and edits it with a narrator voice, word-timed captions, whip transitions, music and a few sound effects. Every outside call goes through Monid. For talking-head ads, see ugc-video. Also /ai-story-shorts."
 argument-hint: "<story, person or topic> [length] [reference video]"
 ---
 
@@ -8,15 +8,11 @@ argument-hint: "<story, person or topic> [length] [reference video]"
 
 Story → script + fact check → `story.json` → character sheets → one still per shot (GPT Image 2.5) → one clip per still (Seedance 2.5, 480p) → voice, word times, music → edit → `out/<slug>.mp4`.
 
-A 35-second short is about 15 shots and costs about 900–1,000 Graphed credits (about $9–10). About 85% of that is Seedance.
+A 35-second short is about 15 shots. At Monid's live prices on 2026-12-29 the bundled example (35 s, 15 shots) comes to about **$9.20** with the defaults, or about **$6.50** with `--model seedance-2.5-flash`. About 85% is Seedance. `make.py estimate` gives today's price for the story at hand.
 
-## Account and project
+## Money
 
-Use the person logged into the Graphed CLI. Do not hardcode an account id or a project slug.
-
-- One account: use it. More than one: ask which account, then pass `--account`.
-- One project on that account: use it. More than one: ask which project, then pass `--project`. The project only holds the files the tools read (stills, voice). Any project works.
-- `make.py` remembers the account and project in `~/.config/graphed/ai-story-shorts.json`. `--account` / `--project` or `GRAPHED_ACCOUNT` / `GRAPHED_PROJECT` win over the saved choice.
+Paid calls are billed in US dollars to the Monid wallet. **Never spend without a yes:** run `estimate`, tell the user the dollars, wait, then pass the amount they agreed to as `--max-cost`. It is the total for the short, with what it has cost already. The script stops before a paid step that would go over it, and also when the wallet cannot cover the rest.
 
 ## 1. Pick the story and check the facts
 
@@ -67,22 +63,23 @@ Rules:
 ## 4. Estimate, then make the character sheets
 
 ```bash
-python3 <skill>/scripts/make.py estimate shorts/<slug>
-python3 <skill>/scripts/make.py sheets shorts/<slug>
+python3 <skill>/scripts/make.py estimate shorts/<slug>                 # free: live prices, step by step, and the wallet balance
+python3 <skill>/scripts/make.py sheets shorts/<slug> --max-cost <dollars>
 ```
 
-Tell the user the estimate before any paid step. `sheets` makes one model sheet per character (GPT Image 2.5, about 7 credits each) in `sheets/`. Show them to the user. If a design is wrong, change its description in `story.json`, delete that sheet, and run `sheets` again.
+Tell the user the estimate and wait for a yes before any paid step. If the wallet is close to the estimate, say so: a redone shot costs about $0.60. `sheets` makes one model sheet per character (GPT Image 2.5, about $0.12 each) in `sheets/`. Show them to the user. If a design is wrong, change its description in `story.json`, delete that sheet, and run `sheets` again.
 
 ## 5. Run
 
 ```bash
-python3 <skill>/scripts/make.py run shorts/<slug>
+python3 <skill>/scripts/make.py run shorts/<slug> --max-cost <dollars>
 ```
 
-This runs in order: voice (MiniMax via fal) → word times (`graphed:transcription`) → shot times → stills → clips (4 shots at a time) → music (ElevenLabs via fal) → edit. It takes 15–30 minutes. Run it in the background and tell the user it is working.
+This runs in order: voice (MiniMax speech-02-hd) → word times (ElevenLabs Scribe) → shot times → stills → clips (4 shots at a time) → music (ElevenLabs) → edit. It takes 15–30 minutes. Run it in the background and tell the user it is working.
 
-- Finished steps are cached. If anything fails, run the same command again: it only redoes what is missing.
-- `--res 720p` for sharper clips (about 2.2× the Seedance cost). `--parallel N` to change how many shots run at once.
+- Finished steps are cached. If anything fails, run the same command again: it only redoes what is missing. A run that was still going at Monid is picked up again, not paid twice.
+- `--res 720p` for sharper clips and `--model seedance-2.5-flash` for cheaper ones. Run `estimate` with the same flags to see the price. `--quality medium` makes cheaper stills.
+- `--parallel N` to change how many shots run at once.
 
 ## 6. Check it before you hand it over
 
@@ -92,10 +89,10 @@ Open `out/contact-sheet.jpg` (a frame every 2 seconds) and look at every frame:
 - Text or letters on screen, a lead who looks different from his sheet, or a shot that does not match its line.
 
 ```bash
-python3 <skill>/scripts/make.py redo shorts/<slug> s04 s09
+python3 <skill>/scripts/make.py redo shorts/<slug> s04 s09 --max-cost <new total>
 ```
 
-`redo` deletes those shots' stills and clips, makes them again, and re-edits. Each redone shot costs about 50 credits at 480p.
+`redo` deletes those shots' stills and clips, makes them again, and re-edits. Each redone shot costs about $0.60 at 480p, so ask first. `--max-cost` counts what the short has cost so far.
 
 Tell the user what came out weaker than planned and give them the MP4 path: `shorts/<slug>/out/<slug>.mp4`.
 
@@ -106,9 +103,9 @@ If the user gives a video in the style they want, look at frames from it, but **
 ## Known limits
 
 - GPT Image rate-limits at about 30 calls at once ("call frequency is too high"). The script retries with a back-off. Do not run more than about 20 shots across all shorts at the same time.
-- Seedance on BytePlus sometimes answers "Internal Server Error" for a still with many people in it. The script tries that shot again (up to 5 times, with a back-off). Failed runs bill nothing. If a shot still fails, simplify the still (fewer people) and `redo` it.
+- Seedance on BytePlus sometimes answers "Internal Server Error" for a still with many people in it. The script tries that shot again (up to 5 times, with a back-off). `costs.jsonl` shows what each try really cost. If a shot still fails, simplify the still (fewer people) and `redo` it.
 - First-frame Seedance needs the `adaptive` ratio; a fixed 9:16 is refused. The stills are already 9:16.
-- Storage links last at most 1 hour, so the script uploads and signs each still right before its clip.
+- Stills and audio go to the vendors as signed links from Monid's file system (`shared/monid.py upload`). The links last a day; a later run signs new ones.
 - A shot shorter than 4 seconds still renders 4 seconds of video (the minimum), so many very short shots raise the cost.
 - Captions use Arial Rounded Bold on a Mac and DejaVu Sans Bold on Linux.
 
@@ -116,10 +113,7 @@ If the user gives a video in the style they want, look at frames from it, but **
 
 | Need | Install |
 |---|---|
-| Graphed CLI, logged in, with credits | `npm install -g @graphed-inc/cli` · `graphed login` |
+| Monid API key and wallet balance | a network secret for `api.monid.ai`, or `MONID_API_KEY` in the environment. Never write the key in a file |
+| `shared/monid.py` | in this repository. If only this skill folder is installed, set `MARKETING_SKILLS_SHARED` to the folder that holds `monid.py` |
 | Python 3 with numpy and pillow | `pip3 install numpy pillow` (the script checks before any paid call) |
 | ffmpeg + ffprobe | `brew install ffmpeg` |
-
-## About Graphed
-
-Graphed is a marketing cloud. It includes the infrastructure for an agent to do marketing: a data warehouse, data pipelines, a Postgres database, cron jobs, runtime servers, a tool catalog, custom domains, and internal app tooling.

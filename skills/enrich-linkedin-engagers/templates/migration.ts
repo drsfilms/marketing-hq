@@ -26,7 +26,6 @@ export async function up(db: Kysely<unknown>): Promise<void> {
     .addColumn("excluded", "integer", (col) => col.notNull().defaultTo(0))
     .addColumn("not_found", "integer", (col) => col.notNull().defaultTo(0))
     .addColumn("skipped_urn", "integer", (col) => col.notNull().defaultTo(0))
-    .addColumn("millionverifier_run_id", "text")
     .addColumn("last_error", "text")
     .addColumn("created_at", "timestamptz", (col) =>
       col.notNull().defaultTo(sql`now()`),
