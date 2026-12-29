@@ -1,15 +1,13 @@
-import { projectSlug } from "./config";
-
 // "Ask your agent" in the top bar copies this. The app has no chat: the user's coding agent
-// (Claude Code, Cursor) queries the project Postgres with `graphed exec`.
-export function agentPrompt(slug = projectSlug() || "ad-spy"): string {
-  return `I have an Ad Spy app deployed on Graphed (project "${slug}"). Query its Postgres to answer my questions about competitor ads and positioning gaps.
+// (Claude Code, Cursor) queries the app's Postgres through its read-only SQL route.
+export function agentPrompt(origin = "http://localhost:3000"): string {
+  return `I have an Ad Spy app at ${origin}. Query its Postgres to answer my questions about competitor ads and positioning gaps.
 
-Run read-only SQL with:
-graphed exec --project ${slug} -- node cli.mjs sql "select hook, angle, days_running from ads order by days_running desc nulls last limit 10"
+Run read-only SQL (one SELECT) from the marketing-hq repo. CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET hold the app's Access service token:
+node shared/web/app.mjs call ${origin}/api/sql POST '{"sql":"select hook, angle, days_running from ads order by days_running desc nulls last limit 10"}'
 
-If the exec log prints nothing, add --key out/result.json and fetch it with:
-graphed storage download out/result.json . --project ${slug}
+On a machine that has the app's DATABASE_URL, this does the same in the app folder:
+node cli.mjs sql "select count(*) from ads"
 
 Tables:
 - brands(id, name, domain, fb_page_id, google_domain, linkedin_company_id, last_pulled_at)

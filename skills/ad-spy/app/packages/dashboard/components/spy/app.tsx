@@ -221,7 +221,8 @@ export function SpyApp() {
             Pulls daily at 6am MT · last {ago(state?.totals.last_pull)}
             <br />
             {state?.totals.queued ? `${state.totals.queued} ads being analyzed · ` : ""}
-            {Number(state?.totals.credits || 0).toFixed(1)} credits used
+            ${Number(state?.totals.usd || 0).toFixed(2)} spent
+            {state?.spending.over ? <><br />Daily limit of ${state.spending.limit} reached. Work goes on when 24 hours have passed.</> : null}
           </div>
         </div>
       </aside>

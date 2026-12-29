@@ -144,7 +144,7 @@
       "name": "ad-spy",
       "version": "0.2.0",
       "path": "skills/ad-spy",
-      "summary": "Deploy a hosted ad spy app: daily Meta, Google and LinkedIn ad library pulls, creatives in project storage, Gemini transcripts and tags in Postgres, a screenshot and conversion grade of every landing page competitor ads point to, and a persona-matrix heat map of customer demand vs competitor ads",
+      "summary": "Deploy a hosted ad spy app: daily Meta, Google and LinkedIn ad library pulls, creatives in R2, Gemini transcripts and tags in Postgres, a screenshot and conversion grade of every landing page competitor ads point to, and a persona-matrix heat map of customer demand vs competitor ads",
       "thumbnails": {
         "light": "thumbnails/light.webp",
         "dark": "thumbnails/dark.webp"
@@ -214,7 +214,7 @@
       "name": "ai-ad-studio",
       "version": "0.1.0",
       "path": "skills/ai-ad-studio",
-      "summary": "Deploy a layered static ad generator and editor: product images + a one-line brief, Claude plans the copy and layout, Nano Banana makes a text-free scene with the real product, then a clean background plate (Nano Banana edit) and BiRefNet split it into background, product cutout and live text layers (headline with highlights, benefits row, CTA); also splits a finished flat ad into the same layers. Canvas editor: move, scale, rotate, per-line text and colors, Rewrite with AI, remove background, 1:1 / 4:5 / 9:16, compare original, Export PNG",
+      "summary": "Deploy a layered static ad generator and editor: product images + a one-line brief, Claude plans the copy and layout, Seedream 5.5 or Nano Banana makes a text-free scene with the real product, then Seedream Layers splits it into background, product cutout and live text layers (headline with highlights, benefits row, CTA); also splits a finished flat ad into the same layers. Canvas editor: move, scale, rotate, per-line text and colors, Rewrite with AI, remove background, 1:1 / 4:5 / 9:16, compare original, Export PNG",
       "thumbnails": {
         "light": "thumbnails/light.webp",
         "dark": "thumbnails/dark.webp"

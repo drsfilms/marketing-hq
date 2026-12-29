@@ -61,7 +61,7 @@ export interface AdRow {
   language: string | null;
   duration_seconds: number | null;
   analyzed_at: Date | null;
-  credits: number;
+  usd: number;
   heartbeat_at: Date | null;
   first_seen_at: Date;
   last_seen_at: Date;
@@ -74,7 +74,7 @@ export interface PullRow {
   status: string;
   seen: number;
   new_ads: number;
-  credits: number;
+  usd: number;
   error: string | null;
   started_at: Date;
   finished_at: Date | null;
@@ -89,7 +89,7 @@ export interface MarketRow {
   stage: string;
   progress: unknown;
   error: string | null;
-  credits: number;
+  usd: number;
   heartbeat_at: Date | null;
   created_at: Date;
   finished_at: Date | null;
@@ -159,7 +159,7 @@ export interface BriefRow {
   status: string;
   content: unknown;
   error: string | null;
-  credits: number;
+  usd: number;
   created_at: Date;
 }
 
@@ -188,7 +188,7 @@ export interface LandingPageRow {
   score: number | null;
   message_match: number | null;
   summary: string | null;
-  credits: number;
+  usd: number;
   heartbeat_at: Date | null;
   analyzed_at: Date | null;
   created_at: Date;
@@ -200,7 +200,7 @@ export interface LpReportRow {
   pages: number;
   content: unknown;
   error: string | null;
-  credits: number;
+  usd: number;
   created_at: Date;
 }
 

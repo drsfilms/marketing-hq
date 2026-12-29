@@ -305,8 +305,8 @@ async function readAnswer({ json, maxTokens }, call) {
 export const WATCH = ["google/gemini-3.8-flash", "google/gemini-3.5-flash"];
 
 /**
- * `ask` for media: `media` is a list of { data: Buffer, type } (video, audio, image) or { youtube: url }. The same answer
- * as `ask`. Only Gemini takes video, in its own request shape. One request holds about 20 MB, and base64 adds a third, so
+ * `ask` for media: `media` is a list of { data: Buffer, type } (video, audio, image) or { youtube: url, seconds } (the
+ * first 180 seconds, unless told otherwise, because an hour of video costs about $0.80). The same answer as `ask`. Only Gemini takes video, in its own request shape. One request holds about 20 MB, and base64 adds a third, so
  * keep the files together under 14 MB.
  */
 export async function watch({ system, prompt, media, model = WATCH, maxTokens = 8000, json = false, budget }) {
@@ -317,7 +317,7 @@ export async function watch({ system, prompt, media, model = WATCH, maxTokens = 
     ...(about && { systemInstruction: { parts: [{ text: about }] } }),
     contents: [{ role: "user", parts: [
       ...media.map((m) => (m.youtube
-        ? { fileData: { fileUri: m.youtube, mimeType: "video/mp4" } }
+        ? { fileData: { fileUri: m.youtube, mimeType: "video/mp4" }, videoMetadata: { startOffset: "0s", endOffset: `${m.seconds || 180}s` } }
         : { inlineData: { mimeType: m.type, data: Buffer.from(m.data).toString("base64") } })),
       { text: prompt },
     ] }],

@@ -1,5 +1,4 @@
-// Read-only smoke test, run inside the deployed image:
-//   graphed exec --project <slug> --account <act> -- node smoke.mjs
+// Read-only smoke test of a built image: docker run --rm <image> node smoke.mjs
 // Starts a second copy of the server with the worker off, calls the read endpoints, writes
 // nothing, and prints SMOKE ALL PASS.
 import { spawn } from "node:child_process";
@@ -26,7 +25,7 @@ const check = async (name, fn) => {
 };
 const get = async (path, opts) => {
   const r = await fetch(base + path, opts);
-  if (!r.ok && r.status !== 302) throw new Error(`${path} → ${r.status}`);
+  if (!r.ok) throw new Error(`${path} → ${r.status}`);
   return r.headers.get("content-type")?.includes("json") ? r.json() : r;
 };
 
@@ -42,6 +41,9 @@ try {
     const h = await (await get("/")).text();
     if (!h.includes("<title>Ad Spy</title>")) throw new Error("page");
   });
+  await check("busy", async () => {
+    if ((await get("/api/busy")).busy !== false) throw new Error("busy without a worker");
+  });
   let first = null;
   await check("state", async () => {
     const s = await get("/api/state");
@@ -56,14 +58,9 @@ try {
   });
   await check("media", async () => {
     if (!first) return "no stored media yet";
-    const r = await fetch(base + first.thumb.url, { redirect: "manual" });
-    if (r.status === 302) {
-      const m = await fetch(r.headers.get("location"));
-      if (!m.ok) throw new Error(`presigned → ${m.status}`);
-      return `302 → ${m.headers.get("content-type")}`;
-    }
-    if (!r.ok) throw new Error(`${r.status}`);
-    return r.headers.get("content-type");
+    const r = await fetch(base + first.thumb.url, { headers: { range: "bytes=0-99" } });
+    if (r.status !== 206) throw new Error(`${r.status}`);
+    return `${r.headers.get("content-type")}, ${r.headers.get("content-range")}`;
   });
   await check("thumbnail", async () => {
     if (!first || !first.thumb.src) return "no stored media yet";

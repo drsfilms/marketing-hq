@@ -5,8 +5,7 @@
 // coverage = how hard competitor ads already push it (sum of ad_tags strength; distinct ads shown)
 // gap      = demand_norm × (1 − coverage_norm): loud with customers, quiet in the ads.
 import { q, one, pool } from "./db/sql";
-import { llm, usageCredits, writerModel } from "./tools";
-import { parseJson } from "./analyze";
+import { ask, BEST, Budget } from "@app/client";
 
 export const currentMarket = () => one("SELECT * FROM markets ORDER BY id DESC LIMIT 1");
 
@@ -84,11 +83,15 @@ export async function cell(marketId, p, t, f = {}) {
 }
 
 // Write ad concepts for one cell (background; the UI polls the brief row).
+let writing = 0;
+export const briefing = () => writing > 0;
+
 export async function startBrief(marketId, p, t) {
   const b = await one("INSERT INTO briefs (market_id, persona_id, theme_id) VALUES ($1,$2,$3) RETURNING id", [marketId, p, t]);
+  writing++;
   writeBrief(b.id, marketId, p, t).catch(async (e) => {
-    await pool.query("UPDATE briefs SET status = 'error', error = $2 WHERE id = $1", [b.id, String(e.message || e).slice(0, 400)]);
-  });
+    await pool.query("UPDATE briefs SET status = 'error', error = $2, usd = $3 WHERE id = $1", [b.id, String(e.message || e).slice(0, 400), e.usd || 0]);
+  }).catch((e) => console.error("concepts:", e.message)).finally(() => { writing--; });
   return b.id;
 }
 
@@ -101,9 +104,8 @@ async function writeBrief(id, marketId, p, t) {
     `SELECT DISTINCT ON (a.id) b.name brand, a.hook, a.angle, a.creative_style FROM ad_tags t JOIN ads a ON a.id = t.ad_id JOIN brands b ON b.id = a.brand_id
      WHERE t.market_id = $1 AND (t.persona_id = $2 OR t.theme_id = $3) AND a.hook IS NOT NULL ORDER BY a.id, t.strength DESC LIMIT 25`, [marketId, p, t]);
   const styles = await q("SELECT creative_style k, count(*)::int n FROM ads WHERE creative_style IS NOT NULL GROUP BY 1 ORDER BY 2 DESC LIMIT 6");
-  const res = await llm().chat.completions.create({
-    model: writerModel(), temperature: 0.7, max_tokens: 5000, response_format: { type: "json_object" },
-    messages: [{ role: "user", content: `You are a direct-response creative strategist. Write ad concepts for an OPEN position in the market.
+  const { data: content, usd } = await ask({ model: BEST, maxTokens: 12_000, json: true, budget: new Budget(0.5),
+    prompt: `You are a direct-response creative strategist. Write ad concepts for an OPEN position in the market.
 
 Our company: ${prof.name} — ${prof.one_liner} (${m.url})
 What it does: ${(prof.jobs || []).join("; ")}
@@ -120,12 +122,9 @@ Most common competitor formats: ${styles.map((s) => `${s.k} (${s.n})`).join(", "
 
 Write 3 distinct concepts. Use the customers' own words in hooks. Each must be something no competitor ad above says.
 Prefer at least one format competitors rarely use.
-Return JSON {"positioning":"one sentence: the open position to own","concepts":[{"title":"","format":"e.g. UGC talking head / static / carousel / founder video","hook":"first line or first 3 seconds, verbatim","angle":"","script":["4-7 short lines: VO / on-screen beats"],"visual":"what we see","cta":"","why_open":"why competitors leave this open, in one line","customer_words":["2-3 exact phrases from the quotes it uses"]}]}` }],
-  });
-  const content = parseJson(res.choices?.[0]?.message?.content);
-  const credits = usageCredits(res.usage);
-  await pool.query("UPDATE briefs SET status = 'done', content = $2, credits = $3 WHERE id = $1", [id, JSON.stringify(content), credits]);
-  await pool.query("UPDATE markets SET credits = credits + $2 WHERE id = $1", [marketId, credits]);
+Return JSON {"positioning":"one sentence: the open position to own","concepts":[{"title":"","format":"e.g. UGC talking head / static / carousel / founder video","hook":"first line or first 3 seconds, verbatim","angle":"","script":["4-7 short lines: VO / on-screen beats"],"visual":"what we see","cta":"","why_open":"why competitors leave this open, in one line","customer_words":["2-3 exact phrases from the quotes it uses"]}]}` });
+  await pool.query("UPDATE briefs SET status = 'done', content = $2, usd = $3 WHERE id = $1", [id, JSON.stringify(content), usd]);
+  await pool.query("UPDATE markets SET usd = usd + $2 WHERE id = $1", [marketId, usd]);
 }
 
 export const brief = (id) => one("SELECT id, status, content, error FROM briefs WHERE id = $1", [id]);

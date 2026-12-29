@@ -192,6 +192,7 @@ test("watch sends a video the way Gemini takes it, reads its answer and its pric
   const { parts } = calls[0].body.input.contents[0];
   assert.deepEqual(parts[0], { inlineData: { mimeType: "video/mp4", data: "dg==" } });
   assert.equal(parts[1].fileData.fileUri, "https://youtu.be/x");
+  assert.equal(parts[1].videoMetadata.endOffset, "180s");
   assert.equal(parts[2].text, "p");
   answers = [says("cut", "MAX_TOKENS")];
   await assert.rejects(watch({ prompt: "p", media: [] }), (e) => /tokens/.test(e.message) && e.usd > 0);

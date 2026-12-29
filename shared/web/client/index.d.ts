@@ -81,7 +81,7 @@ export const WATCH: string[];
 export function watch(options: {
   system?: string;
   prompt: string;
-  media: Array<{ data: Uint8Array; type: string } | { youtube: string }>;
+  media: Array<{ data: Uint8Array; type: string } | { youtube: string; seconds?: number }>;
   model?: string | string[];
   maxTokens?: number;
   json?: boolean;

@@ -185,7 +185,7 @@ function Details({ ad, onToast }: { ad: AdDetail; onToast: (message: string) => 
         {ad.variants ? <><div className="k">Variations</div><div>{ad.variants}</div></> : null}
         {ad.regions.length ? <><div className="k">Regions</div><div>{ad.regions.join(", ")}</div></> : null}
         <div className="k">Found</div><div>{dateLabel(ad.firstSeen)} · seen {ago(ad.lastSeen)}</div>
-        <div className="k">Analyzed</div><div>{ad.analyzedAt ? `${dateLabel(ad.analyzedAt)} · ${Number(ad.credits).toFixed(2)} credits` : "–"}</div>
+        <div className="k">Analyzed</div><div>{ad.analyzedAt ? `${dateLabel(ad.analyzedAt)} · $${Number(ad.usd).toFixed(4)}` : "–"}</div>
         <div className="k">Ad ID</div><div><code>{ad.id}</code></div>
         <div className="k">Link</div><div className="break"><a href={adLink(ad.id)}>{adLink(ad.id)}</a></div>
       </div>

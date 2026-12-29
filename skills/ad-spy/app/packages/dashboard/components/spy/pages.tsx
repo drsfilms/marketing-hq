@@ -424,7 +424,7 @@ export function PageDrawer({
                       <Chips title="Claims" items={a.key_claims} />
                       <Chips title="Objections handled" items={a.objections_handled} />
                       <div className="desc mt16">
-                        Analyzed {dateLabel(page.analyzedAt)} · {Number(page.credits).toFixed(2)} credits ·{" "}
+                        Analyzed {dateLabel(page.analyzedAt)} · ${Number(page.usd).toFixed(3)} ·{" "}
                         <button className="linkish" type="button" onClick={() => reanalyze().catch((error: Error) => onToast(error.message))}>analyze again</button>
                       </div>
                     </>
