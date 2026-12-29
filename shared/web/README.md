@@ -13,7 +13,8 @@ Every web app in this repository runs the same way on Cloudflare:
 | `client/index.js` | `run()` and `runFirst()` for Monid, `llm()` and `ask()` for AI Gateway. The JavaScript twin of `shared/monid.py` |
 | `client/steps.js` | common lookups (search, news, company, people, emails, phones …), each with its backup endpoints |
 | `client/files.js` | files an app keeps: R2 on Cloudflare, a folder elsewhere; `share()` makes a link for outside tools |
-| `client/images.js` | make, edit and cut out images, each with a backup model |
+| `client/images.js` | make, edit and cut out images: Venice credits first, then Monid, each model with a backup |
+| `../models.json` | which image model each step uses, and the order of the providers. Shared with the Python skills |
 | `worker/` | the Worker and the container's life. Copied into `<app>/.cloudflare` when it is needed |
 | `template/` | the smallest app that works. Copy it to start a new one |
 
@@ -58,6 +59,9 @@ themselves. `packages/client` and `.cloudflare` are generated: they are in `.git
 `api.monid.ai` and to this account's AI Gateway pass through the Worker, which adds the key. An app that asks for one of
 them in `env` is refused.
 
+`VENICE_API_KEY` is optional and works the same way, for apps that make images. Its Venice membership credits are used
+first. Without it, or when the credits are used up, the same step goes on with Monid.
+
 `AI_GATEWAY_TOKEN` is a Cloudflare API token with the AI Gateway permissions only. Set `AI_GATEWAY_ID` in `vars` to use a
 gateway other than `default`, and set a spending limit on that gateway in the dashboard.
 
@@ -87,7 +91,10 @@ const { output: email } = await runFirst([
 - `lookup()` is `runFirst()` with a miss given back as `null`.
 - `@app/client/files`: `put`, `get`, `open` (for a media route, with ranges), `remove`. The container's own disk is lost when
   it stops, so keep nothing there. `share(key)` gives a tool that fetches its input a signed link; `unshare(key)` ends it.
-- `@app/client/images`: `image()` and `cutout()`. Seedream 5.5 first, Nano Banana 2.1 as its backup, or the other way round.
+- `@app/client/images`: `makeImage({ step: "ad.draft", prompt, images, width, height })` and `cutout()`. The step's model is
+  in `shared/models.json`. It is tried on every provider in order, then its backup model is. A content refusal stops the
+  step. To use other models in one project, put a `marketing-models.json` with only the keys that differ in its folder and
+  run `app.mjs` from there: `{"steps": {"ad.final": {"model": "krea-3"}}, "providers": ["monid"]}`.
 - Look in `steps.js` before mapping an endpoint yourself. Every route of a step answers in the same shape.
 - `llm()` takes one model or a list of them, and returns `usd`, worked out from the tokens. `ask()` is the short form for
   a prompt in, text or JSON out. `watch()` is `ask()` with videos, sound, images or YouTube links.
@@ -111,7 +118,7 @@ A later `deploy` replaces the container when no work is running in it.
 ## Tests
 
 ```sh
-cd shared/web && node --test client/index.test.js client/steps.test.js client/files.test.js worker/worker.test.js
+cd shared/web && node --test client/index.test.js client/steps.test.js client/files.test.js client/images.test.js worker/worker.test.js
 ```
 
 They are offline and free.

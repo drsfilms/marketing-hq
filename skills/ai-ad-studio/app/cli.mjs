@@ -3,15 +3,15 @@
 // Commands:
 //   list                                     the latest ads (id, status, stage, cost, title)
 //   show <id>                                one ad: brief, plan, layers, original image key, error
-//   generate "<brief>" [--refs k1,k2] [--aspect 1:1|4:5|9:16] [--model seedream-5.5|nano-banana-2.1]
+//   generate "<brief>" [--refs k1,k2] [--aspect 1:1|4:5|9:16] [--model seedream-5.5|nano-banana-3|krea-3|nano-banana-2.1]
 //   split <uploads/key> [--model …]          split an uploaded flat ad into layers (size = the ad's own)
 //   retry <id>  |  delete <id>
 //   cost                                     US dollars spent, all ads
 //   sql "<select …>"                         read-only query
 // The web service's worker picks up a queued ad within 2 s. Upload images first with scripts/upload.mjs.
 import { pool, q, one, migrate, readOnly } from "./lib/db.mjs";
-import { DEFAULT_MODEL, SIZES } from "./lib/pipeline.mjs";
-import { AD_LIMIT, estimate, IMAGE_MODELS } from "./lib/tools.mjs";
+import { SIZES } from "./lib/pipeline.mjs";
+import { AD_LIMIT, DEFAULT_MODEL, estimate, IMAGE_MODELS } from "./lib/tools.mjs";
 
 const [cmd, ...rest] = process.argv.slice(2);
 const flags = {}, args = [];
@@ -22,7 +22,7 @@ for (let i = 0; i < rest.length; i++) {
 const KEY = /^uploads\/[\w.-]+$/;
 const out = (x) => console.log(typeof x === "string" ? x : JSON.stringify(x, null, 2));
 const fail = (m) => { console.error(m); process.exitCode = 1; };
-const cost = (model, about) => `about $${estimate(model, about).toFixed(2)}, at most $${AD_LIMIT.toFixed(2)}`;
+const cost = async (model, about) => `about $${(await estimate(model, about)).toFixed(2)}, at most $${AD_LIMIT.toFixed(2)}`;
 
 await migrate();
 try {
@@ -46,7 +46,7 @@ try {
     else {
       const a = await one(`INSERT INTO ads (title, mode, prompt, refs, aspect, model, status, stage) VALUES ($1,'generate',$2,$3,$4,$5,'queued','Waiting') RETURNING id`,
         [prompt.slice(0, 60) || "New ad", prompt.slice(0, 2000), JSON.stringify(refs.slice(0, 6)), aspect, model]);
-      console.log(`queued ad ${a.id} (${aspect}, ${model}, ${cost(model, { refs: refs.length })}). Watch: node cli.mjs show ${a.id}`);
+      console.log(`queued ad ${a.id} (${aspect}, ${model}, ${await cost(model, { refs: refs.length })}). Watch: node cli.mjs show ${a.id}`);
     }
   } else if (cmd === "split") {
     const key = args[0];
@@ -54,7 +54,7 @@ try {
     else {
       const model = IMAGE_MODELS[flags.model] ? flags.model : DEFAULT_MODEL;
       const a = await one(`INSERT INTO ads (title, mode, source_key, model, status, stage) VALUES ('Split ad','split',$1,$2,'queued','Waiting') RETURNING id`, [key, model]);
-      console.log(`queued split ${a.id} (${model}, ${cost(model, { mode: "split" })}). Watch: node cli.mjs show ${a.id}`);
+      console.log(`queued split ${a.id} (${model}, ${await cost(model, { mode: "split" })}). Watch: node cli.mjs show ${a.id}`);
     }
   } else if (cmd === "retry") {
     const r = await q("UPDATE ads SET status='queued', stage='Waiting', error=null, tries=tries+1 WHERE id=$1 AND status='error' RETURNING id", [Number(args[0])]);
@@ -68,6 +68,6 @@ try {
     // read-only transaction, one statement: a write inside a WITH or after a semicolon fails
     try { out(await readOnly(String(args[0] || ""))); } catch (e) { fail("read-only query failed: " + e.message); }
   } else {
-    console.log("commands: list | show <id> | generate \"<brief>\" [--refs k1,k2] [--aspect 4:5] [--model nano-banana-2.1] | split <key> [--model nano-banana-2.1] | retry <id> | delete <id> | cost | sql \"<select>\"");
+    console.log("commands: list | show <id> | generate \"<brief>\" [--refs k1,k2] [--aspect 4:5] [--model nano-banana-3] | split <key> [--model nano-banana-3] | retry <id> | delete <id> | cost | sql \"<select>\"");
   }
 } finally { await pool.end?.().catch(() => {}); }

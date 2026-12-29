@@ -25,7 +25,32 @@ export function prepare(dir) {
   rmSync(to, { recursive: true, force: true });
   mkdirSync(to, { recursive: true });
   for (const f of ["package.json", "index.js", "index.d.ts", "steps.js", "steps.d.ts", "files.js", "files.d.ts", "images.js", "images.d.ts"]) cpSync(join(HERE, "client", f), join(to, f));
+  writeFileSync(join(to, "models.json"), JSON.stringify(models(), null, 2) + "\n");
   writeFileSync(join(to, "README.md"), NOTE);
+}
+
+/** shared/models.json with the nearest marketing-models.json, from the current folder upwards, laid over it. */
+export function models(from = process.cwd()) {
+  const all = JSON.parse(readFileSync(join(HERE, "../models.json"), "utf8"));
+  let dir = resolve(from);
+  while (!existsSync(join(dir, "marketing-models.json"))) {
+    if (dirname(dir) === dir) return all;
+    dir = dirname(dir);
+  }
+  const { steps = {}, models: more = {}, ...rest } = JSON.parse(readFileSync(join(dir, "marketing-models.json"), "utf8"));
+  Object.assign(all, rest);
+  for (const [name, part] of Object.entries(more)) all.models[name] = { ...all.models[name], ...part };
+  for (const [name, part] of Object.entries(steps)) {
+    const old = { ...all.steps[name] };
+    if (part.model) delete old.resolution; // the old model's resolution may not exist on the new one
+    all.steps[name] = { ...old, ...part };
+  }
+  const wrong = [
+    ...Object.entries(all.steps).filter(([, s]) => !all.models[s.model]).map(([n, s]) => `step ${n}: unknown model ${s.model}`),
+    ...Object.entries(all.models).filter(([, m]) => m.fallback && !all.models[m.fallback]).map(([n, m]) => `model ${n}: unknown fallback ${m.fallback}`),
+  ];
+  if (wrong.length) throw new Error(`${join(dir, "marketing-models.json")}: ${wrong.join("; ")}`);
+  return all;
 }
 
 export function readApp(dir) {

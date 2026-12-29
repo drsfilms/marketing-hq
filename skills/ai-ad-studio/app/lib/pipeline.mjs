@@ -5,12 +5,11 @@
 // (lib/mask.mjs) + live text layers.
 import sharp from "sharp";
 import { randomUUID } from "node:crypto";
-import { AD_LIMIT, askJson, Budget, cutSubject, IMAGE_MODELS, makeImage, READER } from "./tools.mjs";
+import { AD_LIMIT, askJson, Budget, cutSubject, DEFAULT_MODEL, IMAGE_MODELS, makeImage, READER } from "./tools.mjs";
 import { q } from "./db.mjs";
 import * as store from "./storage.mjs";
 import { heroCutout, placed } from "./mask.mjs";
 
-export const DEFAULT_MODEL = "seedream-5.5";
 export const FONTS = ["Montserrat", "Anton", "Bebas Neue", "Oswald", "Inter", "Poppins", "Archivo Black", "Playfair Display", "DM Serif Display", "Caveat"];
 export const SIZES = { "1:1": [1080, 1080], "4:5": [1080, 1350], "9:16": [1080, 1920] };
 
@@ -108,7 +107,7 @@ export async function runAd(ad, save, budget = new Budget(AD_LIMIT)) {
   const scene = await step("scene", split ? "Removing the text" : "Generating the scene", async (o) => {
     const images = [];
     for (const key of refs) images.push(await link(key));
-    const buf = await makeImage({ model, prompt: split ? NO_TEXT : plan.scene, images, width, height }, o);
+    const buf = await makeImage({ model, prompt: split ? NO_TEXT : plan.scene, images, width, height, keepShape: split }, o);
     return { key: await keep("scene", buf) };
   });
   const sceneBuf = await read(scene.key);
@@ -125,7 +124,7 @@ export async function runAd(ad, save, budget = new Budget(AD_LIMIT)) {
       });
       // The backup for the cutout gives no background, so an image model removes the product from the scene.
       const plate = cut.base ? { key: cut.base } : await step("plate", "Cleaning the background", async (o) => {
-        const buf = await makeImage({ model, prompt: withoutProduct(product), images: [await link(scene.key)], width: sm.width, height: sm.height }, o);
+        const buf = await makeImage({ model, prompt: withoutProduct(product), images: [await link(scene.key)], width: sm.width, height: sm.height, keepShape: true }, o);
         return { key: await keep("plate", buf) };
       });
       plateBuf = await sharp(await read(plate.key)).resize(sm.width, sm.height, { fit: "fill" }).png().toBuffer();

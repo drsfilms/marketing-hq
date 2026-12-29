@@ -75,6 +75,7 @@ assert.equal((await fetch(base_ + "/media/uploads/none.png")).status, 404);
   const real = globalThis.fetch;
   const log = [];
   let down = [];
+  const spec = (id, usd) => ({ id, model_spec: { pricing: { resolutions: { "1K": { usd }, "2K": { usd } }, inputImages: { included: 0, additional: { usd: 0.012 } } }, constraints: { aspectRatios: ["1:1", "3:4", "9:16"] } } });
   const files = { "https://img.test/scene": scene, "https://img.test/plate": plate, "https://img.test/layer": box, "https://img.test/cut": cut };
   const plan = { title: "Mug sale", product: "the orange mug", scene: "A mug. No text.", accent: "#ff0000", blocks: [{ name: "Headline", kind: "stack", box: [50, 100, 250, 900], items: [{ text: "BUY [NOW]", size: 60 }] }] };
   const answers = {
@@ -91,7 +92,13 @@ assert.equal((await fetch(base_ + "/media/uploads/none.png")).status, 404);
     if (u.startsWith("http://127.0.0.1")) return real(url, init);
     if (files[u]) return new Response(files[u]);
     if (u.startsWith("https://up.test/")) return new Response(null);
+    if (u.includes("api.venice.ai/api/v1/models")) return Response.json({ data: ["seedream-v5-5", "nano-banana-3"].map((m, i) => spec(m + (u.endsWith("inpaint") ? "-edit" : ""), [0.03, 0.14][i])) });
     const b = JSON.parse(init.body);
+    if (u.includes("api.venice.ai")) {
+      log.push({ endpoint: `/venice/${b.modelId || b.model}`, body: b });
+      if (down.includes("venice")) return Response.json({ error: "Insufficient balance" }, { status: 402 });
+      return new Response(/^Remove the orange mug/.test(b.prompt) ? plate : scene, { headers: { "content-type": "image/png" } });
+    }
     if (u.includes("chat/completions")) {
       log.push({ llm: b.model, images: b.messages.at(-1).content.filter?.((x) => x.type === "image_url").length || 0 });
       const text = /Rewrite the copy/.test(JSON.stringify(b.messages)) ? { options: [["GET [IT]"], ["a", "b"]] } : plan;
@@ -111,7 +118,7 @@ assert.equal((await fetch(base_ + "/media/uploads/none.png")).status, 404);
 
   let ad = await finished(await start({ mode: "generate", prompt: "Mug ad", refs: [up.body.key], aspect: "1:1" }));
   assert.equal(ad.status, "done", ad.error);
-  assert.deepEqual(paid(), ["seedream-5.5", "seedream-5.5-layers"]);
+  assert.deepEqual(paid(), ["seedream-v5-5-edit", "seedream-5.5-layers"]);
   assert.deepEqual(ad.doc.layers.map((l) => l.name), ["Background", "Orange mug", "Headline"]);
   assert.equal(ad.warning, null); assert.equal(ad.title, "Mug sale");
   assert.ok(Math.abs(ad.doc.layers[1].x - 140 * 2.7) < 8 && Math.abs(ad.doc.layers[1].w - 120 * 2.7) < 14, "the product stays where it was");
@@ -119,21 +126,34 @@ assert.equal((await fetch(base_ + "/media/uploads/none.png")).status, 404);
   assert.equal(log.find((c) => c.llm).images, 1);
   assert.equal(log.filter((c) => c.endpoint === "/rm").length, 2, "both outside copies are removed");
   assert.equal((await j("/api/busy")).body.busy, false);
-  ok("generate: plan, scene, layers");
+  ok("generate: plan, scene on Venice, layers");
 
-  down = ["bytedance"]; forgetHealth();
+  const { models } = (await j("/api/config")).body;
+  assert.deepEqual(models.slice(0, 2).map((m) => [m.id, m.label, m.usd, m.perRef]), [["seedream-5.5", "Seedream 5.5 (draft)", 0.118, 0.012], ["nano-banana-3", "Nano Banana 3 (final)", 0.228, 0.012]]);
+  ad = await finished(await start({ mode: "generate", prompt: "Mug ad", model: "nano-banana-3" }));
+  assert.equal(ad.status, "done", ad.error);
+  assert.deepEqual([paid()[0], log.find((c) => c.endpoint?.startsWith("/venice")).body.resolution], ["nano-banana-3", "2K"]);
+  ok("the final model, and the prices of both");
+
+  down = ["venice"]; forgetHealth();
+  ad = await finished(await start({ mode: "generate", prompt: "Mug ad", refs: [up.body.key] }));
+  assert.equal(ad.status, "done", ad.error);
+  assert.deepEqual(paid(), ["seedream-v5-5-edit", "seedream-5.5", "seedream-5.5-layers"]);
+  ok("no Venice credits: the same model on Monid");
+
+  down = ["venice", "bytedance"]; forgetHealth();
   ad = await finished(await start({ mode: "generate", prompt: "Mug ad", refs: [up.body.key] }));
   assert.equal(ad.status, "done", ad.error);
   assert.ok(["nano-banana-2.1-edit", "remove-background"].every((e) => paid().includes(e)), paid().join());
-  assert.equal(ad.doc.layers[1].name, "Orange mug"); assert.ok(ad.usd < 0.4);
+  assert.equal(ad.doc.layers[1].name, "Orange mug"); assert.ok(ad.usd < 0.5);
   ok("backups: Nano Banana for the images, Topaz for the cutout");
 
-  down = ["bytedance", "gemini"]; forgetHealth();
+  down = ["venice", "bytedance", "gemini"]; forgetHealth();
   const id = await start({ mode: "generate", prompt: "Mug ad" });
   ad = await finished(id);
   assert.equal(ad.status, "error"); assert.equal(ad.plan.title, "Mug sale");
   const failedKey = log.find((c) => c.endpoint?.endsWith("seedream-5.5")).key;
-  down = []; forgetHealth(); log.length = 0;
+  down = ["venice"]; forgetHealth(); log.length = 0;
   await post(`/api/ads/${id}/retry`);
   await new Promise((s) => setTimeout(s, 30));
   ad = await finished(id);
@@ -171,10 +191,11 @@ assert.equal((await fetch(base_ + "/media/uploads/none.png")).status, 404);
 {
   const { execFileSync } = await import("node:child_process");
   const { rmSync } = await import("node:fs");
-  const env = { ...process.env, PGLITE_DIR: "./.data/test-cli" };
+  // no network: without Venice's price list the price is Monid's
+  const env = { ...process.env, PGLITE_DIR: "./.data/test-cli", NODE_OPTIONS: "--import=data:text/javascript,globalThis.fetch=async()=>{throw(new(Error)('offline'))}" };
   rmSync("./.data/test-cli", { recursive: true, force: true });
   const cli = (...a) => execFileSync("node", ["cli.mjs", ...a], { env }).toString();
-  assert.match(cli("generate", "Travel mug Christmas ad", "--aspect", "4:5"), /queued ad 1 \(4:5, seedream-5.5, about \$0\.11, at most \$0\.40/);
+  assert.match(cli("generate", "Travel mug Christmas ad", "--aspect", "4:5"), /queued ad 1 \(4:5, seedream-5.5, about \$0\.11, at most \$0\.50/);
   assert.match(cli("split", "uploads/flat.png"), /queued split 2/);
   assert.throws(() => execFileSync("node", ["cli.mjs", "split", "../etc/x"], { env, stdio: "pipe" }));
   for (const bad of ["delete from ads", "with gone as (delete from ads returning *) select * from gone", "select 1; delete from ads"])

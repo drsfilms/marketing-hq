@@ -141,7 +141,7 @@ const overBudget = (b) => new CallError(`the spending limit of $${b.limit.toFixe
 // rows does not wait for the same dead endpoint a hundred times.
 const health = new Map();
 const nameOf = (r) => `${r.provider} ${r.endpoint} ${r.label || r.body?.route || ""}`.trim();
-const isDown = (r) => (health.get(nameOf(r))?.until || 0) > Date.now();
+const isDown = (r) => Math.max(health.get(nameOf(r))?.until || 0, health.get(r.provider)?.until || 0) > Date.now();
 function report(r, ok) {
   const h = health.get(nameOf(r)) || { fails: 0, until: 0 };
   h.fails = ok ? 0 : h.fails + 1;
@@ -156,22 +156,26 @@ export const forgetHealth = () => health.clear();
  * dearer than its limit, or answers something unusable. Returns { output, usd, runId, route }.
  *
  * routes   [{ provider, endpoint, body, query, path, maxCost, pick, label, timeout, weakMiss }]. `pick(output)` turns the
- *          provider's answer into the shape the app uses, and throws when it cannot.
+ *          provider's answer into the shape the app uses, and throws when it cannot. A route that is not on Monid has
+ *          `send({ timeout })` → { output, usd } instead of a body. `refused` is a pattern: an error that matches it is a
+ *          content refusal, and no other endpoint is asked.
  * budget   a Budget. An endpoint that no longer fits is skipped; when none fits the error has code "BUDGET".
  * timeout  seconds for each endpoint.
  *
  * A provider's 404 ("no such person") is an answer, so it is thrown right away like run() does. On a route with
- * `weakMiss` it is not trusted: the next route is asked.
+ * `weakMiss` it is not trusted: the next route is asked. After an error with code "PROVIDER_OUT" (no key, no credits)
+ * every route of that provider is passed over, and stays at the back of the queue for ten minutes.
  */
 export async function runFirst(routes, { key = randomUUID(), budget = new Budget(), timeout = 120 } = {}) {
   const order = [...routes].sort((a, b) => isDown(a) - isDown(b));
+  const out = new Set();
   let failure, noMatch, paid = 0;
   for (const r of order) {
-    if (!budget.fits(r.maxCost)) continue;
+    if (out.has(r.provider) || !budget.fits(r.maxCost)) continue;
     budget.held += r.maxCost;
     let cost = 0;
     try {
-      const got = await run(r.provider, r.endpoint, {
+      const got = r.send ? await r.send({ timeout: r.timeout || timeout }) : await run(r.provider, r.endpoint, {
         body: r.body, query: r.query, path: r.path, maxCost: r.maxCost, key: `${key}|${nameOf(r)}`, timeout: r.timeout || timeout,
       });
       cost = got.usd;
@@ -181,6 +185,14 @@ export async function runFirst(routes, { key = randomUUID(), budget = new Budget
     } catch (e) {
       // A call that was given up on may still be charged, so it counts in full.
       if (e instanceof CallError) cost = e.code === "WAIT_TIMEOUT" || e.code === "UNREACHABLE" ? r.maxCost : e.usd;
+      if (r.refused?.test(e.message)) Object.assign(e, { fatal: true, code: "REFUSED" });
+      if (e.code === "PROVIDER_OUT") {
+        out.add(r.provider);
+        health.set(r.provider, { until: Date.now() + 600_000 });
+        console.warn(e.message);
+        failure ||= e;
+        continue;
+      }
       const miss = e.providerStatus === 404;
       if (!e.fatal) report(r, miss);
       if (e.fatal || (miss && !r.weakMiss)) throw Object.assign(e, { usd: paid + cost });

@@ -61,10 +61,12 @@ export function triggers(jobs) {
 export const isPublic = (path, patterns = []) => patterns.some((p) => new RegExp(p).test(path));
 
 /** The hosts whose requests leave through the Worker so it can add a key the container never sees. */
-export const KEYED_HOSTS = ["api.monid.ai", "api.cloudflare.com"];
+export const KEYED_HOSTS = ["api.monid.ai", "api.cloudflare.com", "api.venice.ai"];
 export function credential(url, env) {
   if (url.protocol !== "https:") return undefined;
   if (url.hostname === "api.monid.ai") return env.MONID_API_KEY;
+  // Making images and video only: this key must not read or change the Venice account.
+  if (url.hostname === "api.venice.ai" && /^\/api\/v1\/(image|video)\//.test(url.pathname)) return env.VENICE_API_KEY;
   // Only the AI Gateway paths: this token must not reach the rest of the Cloudflare API.
   const ai = `/client/v4/accounts/${env.CLOUDFLARE_ACCOUNT_ID}/ai/`;
   if (url.hostname === "api.cloudflare.com" && env.CLOUDFLARE_ACCOUNT_ID && (url.pathname.startsWith(`${ai}v1/`) || url.pathname === `${ai}run`)) return env.AI_GATEWAY_TOKEN;
@@ -103,7 +105,7 @@ export async function fileRequest(bucket, request) {
   return new Response(file.body, { status: 206, headers: { ...headers, "content-length": String(end - offset + 1), "content-range": `bytes ${offset}-${end}/${file.size}` } });
 }
 
-/** What the container gets: the names listed in app.json, plus what every app needs. Never the two keys above. */
+/** What the container gets: the names listed in app.json, plus what every app needs. Never the keys above. */
 export function containerEnv(env, app) {
   const out = {
     PORT: String(app.port),
@@ -132,7 +134,7 @@ export function problems(app) {
     try { new RegExp(p); } catch { out.push(`publicPaths: "${p}" is not a regular expression`); }
     if (!p.startsWith("^/")) out.push(`publicPaths: "${p}" must start with ^/`);
   }
-  for (const secret of ["MONID_API_KEY", "AI_GATEWAY_TOKEN", "CLOUDFLARE_API_TOKEN"]) {
+  for (const secret of ["MONID_API_KEY", "AI_GATEWAY_TOKEN", "VENICE_API_KEY", "CLOUDFLARE_API_TOKEN"]) {
     if (app.env?.includes(secret)) out.push(`env: ${secret} stays in the Worker, do not pass it to the container`);
   }
   for (const name of app.required || []) if (!app.env?.includes(name)) out.push(`required: ${name} is not listed in env`);

@@ -46,6 +46,10 @@ export interface Route<T = any> {
   /** Do not trust a "not found" of this route: ask the next one. */
   weakMiss?: boolean;
   timeout?: number;
+  /** Sends the request itself, for a provider that is not on Monid. */
+  send?: (options: { timeout: number }) => Promise<{ output: any; usd: number; runId?: string }>;
+  /** An error that matches is a content refusal: no other route is asked. */
+  refused?: RegExp;
 }
 /** Asks the routes in order until one answers. */
 export function runFirst<T = any>(

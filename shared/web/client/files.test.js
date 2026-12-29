@@ -6,8 +6,7 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { fileRequest } from "../worker/lib.js";
 import { download, get, linkIn, open, put, remove, share, unshare } from "./files.js";
-import { cutout, image, seedreamSize } from "./images.js";
-import { Budget, forgetHealth, runFirst, timing } from "./index.js";
+import { timing } from "./index.js";
 
 timing.second = 0;
 const dir = mkdtempSync(join(tmpdir(), "files-"));
@@ -94,36 +93,4 @@ test("links and downloads", async () => {
   assert.equal((await download("https://dl.test/ok")).toString(), "bytes");
   await assert.rejects(download("https://dl.test/gone"), /404/);
   await assert.rejects(download("https://dl.test/ok", { maxBytes: 2 }), /too large/);
-});
-
-test("images: the exact shape, and the other model when one is down", async () => {
-  assert.equal(seedreamSize(1080, 1350), "1080x1350");
-  for (const [w, h] of [[400, 400], [4000, 3000], [300, 1200]]) {
-    const [a, b] = seedreamSize(w, h).split("x").map(Number);
-    assert.ok(a * b >= 921_600 && a * b <= 2_601_123 && Math.abs(a / b - w / h) < 0.01, `${a}x${b}`);
-  }
-  answer = () => ({ data: [{ url: "https://dl.test/s" }] });
-  const routes = image({ prompt: "x", images: ["https://a.test/1.png"], width: 1080, height: 1350 });
-  assert.deepEqual((await runFirst(routes)).output, { url: "https://dl.test/s" });
-  assert.equal(calls.at(-1).body.size, "1080x1350");
-  down = ["bytedance"];
-  answer = () => ({ image: { download_link: "https://dl.test/n" } });
-  const r = await runFirst(routes, { budget: new Budget(0.2) });
-  assert.equal(r.route.endpoint, "/v1/image/nano-banana-2.1-edit");
-  assert.equal(calls.at(-1).body.aspect_ratio, "4:5");
-  assert.equal(image({ model: "nano-banana-2.1", prompt: "x" })[0].endpoint, "/v1/image/nano-banana-2.1");
-  assert.throws(() => image({ model: "other", prompt: "x" }), /no such image model/);
-  down = [];
-  forgetHealth();
-});
-
-test("cutout: a layer with its place and the empty picture, or Topaz", async () => {
-  const layer = { z_index: 1, url: "https://dl.test/layer", bounding_box: { absolute: [10, 20, 30, 40], normalized: [100, 200, 300, 400] }, name: "wallet" };
-  answer = () => ({ data: [{ z_index: 0, url: "https://dl.test/base" }, layer] });
-  const routes = cutout({ image: "https://a.test/1.png", subject: "the wallet", width: 1080, height: 1080 });
-  assert.deepEqual((await runFirst(routes)).output, { url: "https://dl.test/layer", box: [0.1, 0.2, 0.3, 0.4], base: "https://dl.test/base" });
-  answer = (body) => (body.image_url ? { download_url: "https://dl.test/t" } : { data: [{ z_index: 0, url: "https://dl.test/base" }] });
-  const r = await runFirst(routes);
-  assert.deepEqual(r.output, { url: "https://dl.test/t" });
-  assert.equal(r.route.provider, "topaz");
 });

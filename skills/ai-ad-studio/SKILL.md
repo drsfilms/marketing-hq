@@ -1,6 +1,6 @@
 ---
 name: ai-ad-studio
-description: "When the user wants a static ad they can edit, or asks to make a Facebook, Instagram or Meta ad from product photos and a one-line brief, to split a finished ad into layers, or for an AdCreative.ai or Canva-style ad maker: layered static ads, editable AI ads, product ads for a sale or a holiday. Deploys AI Ad Studio on the user's own Cloudflare account: a model plans the copy and layout, Seedream 5.5 or Nano Banana 2.1 makes a text-free scene with the real product, and the app splits it into a clean background, a product cutout and live text layers (headline, benefits, CTA) in a browser editor that exports a PNG. About $0.11 an ad, paid through Monid: say the cost and get a yes before the first one. For ad ideas from a brand's Ad Library, see static-ads; for competitors' ads, see ad-spy."
+description: "When the user wants a static ad they can edit, or asks to make a Facebook, Instagram or Meta ad from product photos and a one-line brief, to split a finished ad into layers, or for an AdCreative.ai or Canva-style ad maker: layered static ads, editable AI ads, product ads for a sale or a holiday. Deploys AI Ad Studio on the user's own Cloudflare account: a model plans the copy and layout, Seedream 5.5 (drafts) or Nano Banana 3 (finals) makes a text-free scene with the real product, and the app splits it into a clean background, a product cutout and live text layers (headline, benefits, CTA) in a browser editor that exports a PNG. About $0.12 a draft and $0.24 a final, paid with Venice credits and Monid: say the cost and get a yes before the first one. For ad ideas from a brand's Ad Library, see static-ads; for competitors' ads, see ad-spy."
 argument-hint: "[product images + brief, e.g. \"~/Desktop/mug.jpg, Facebook ad for Christmas, 4:5\" | a flat ad to split]"
 ---
 
@@ -8,8 +8,9 @@ argument-hint: "[product images + brief, e.g. \"~/Desktop/mug.jpg, Facebook ad f
 
 A static ad app the agent deploys to the user's own Cloudflare account. One small Node process serves the editor and the
 JSON API and makes the ads (up to 3 at once). Postgres holds the ads (each ad is one JSON document of layers); the app's
-own R2 bucket holds every image. The app sits behind Cloudflare Access, with no public paths. Images are billed in US
-dollars to the Monid wallet, language models to Cloudflare's AI Gateway.
+own R2 bucket holds every image. The app sits behind Cloudflare Access, with no public paths. Images are paid with Venice
+membership credits while there are any, then with US dollars from the Monid wallet; language models go to Cloudflare's AI
+Gateway.
 
 `<skill-dir>` is this skill's own directory and `<repo>` is the root of the skills repository. The base that every web app
 shares is in `<repo>/shared/web`; its [README](../../shared/web/README.md) explains `app.mjs` and `app.json`.
@@ -28,6 +29,7 @@ $RUN deploy $APP                                   # after the user's yes
 printf %s "$DATABASE_URL" | $RUN secret $APP DATABASE_URL
 printf %s "$MONID_API_KEY" | $RUN secret $APP MONID_API_KEY
 printf %s "$AI_GATEWAY_TOKEN" | $RUN secret $APP AI_GATEWAY_TOKEN
+printf %s "$VENICE_API_KEY" | $RUN secret $APP VENICE_API_KEY         # optional: use Venice credits first
 ```
 
 Never print a secret or write it into a file. Turn on Cloudflare Access for the Worker; until then it answers 403. Do not
@@ -48,8 +50,10 @@ URL=https://<app>; $RUN call $URL/health; $RUN call $URL/api/config; $RUN call $
    images and writes the ad: a title, the copy blocks (headline lines with `[bracket]` words on a highlight box, a benefits
    row, a CTA) with a box for each on a 0-1000 grid, an accent color, and a **text-free** scene prompt that keeps the text
    zones empty.
-2. **Scene.** Seedream 5.5 (or Nano Banana 2.1, if the user picks it) renders the scene with the reference images, so the
-   real product keeps its shape and color. Each model is the other's backup.
+2. **Scene.** The chosen image model renders the scene with the reference images, so the real product keeps its shape and
+   color: Seedream 5.5 for a draft (the default), Nano Banana 3 for the final version, or Krea 3. Each is made on Venice
+   first. When the credits are used up or Venice is down, Monid makes it: Seedream 5.5 itself, Nano Banana 2.1 in place of
+   Nano Banana 3, and Seedream 5.5 in place of Krea 3. Seedream 5.5 and Nano Banana 2.1 back each other up.
 3. **Split.** Seedream 5.5 Layers takes the scene apart in one call: the product on its own with its place in the picture,
    and the background with that place painted in. When it is down, Topaz cuts out every object of the scene and an image
    model removes the product to make the clean background.
@@ -64,18 +68,20 @@ colors, highlight boxes), the image model removes all the text, then steps 3-5. 
 
 ## Cost (say it before the first ad)
 
-The page shows the cost next to Generate. Prices are Monid's estimates of 2026-12-29, not yet compared with a paid run.
+The page shows the cost next to Generate, from Venice's live price list. The prices here are Venice's and Monid's list
+prices of 2026-12-29, not yet compared with a paid run. 100 Venice credits are $1.
 
 | Step | US dollars |
 |------|---------|
 | Plan the ad / read a flat ad | about 0.04 / 0.01 |
-| Seedream 5.5 image | 0.02, and 0.008 for each reference image |
-| Nano Banana 2.1 image, 1K | about 0.035 |
+| Seedream 5.5 image, 1K | 0.03, and 0.012 for each reference image (Monid: 0.02 and 0.008) |
+| Nano Banana 3 image, 2K | about 0.15 (Monid: Nano Banana 2.1, 0.075) |
+| Krea 3 image, 1K | 0.07, and 0.025 for each reference image (Monid: Seedream 5.5) |
 | Split into layers, or Remove background on an image layer | 0.048 (backup, Topaz: 0.10) |
 | Rewrite with AI (4 copy options) | about 0.01 |
-| **One ad** | **about 0.11 with Seedream, 0.13 with Nano Banana** |
+| **One ad** | **about 0.12 as a draft, 0.24 as a final** |
 
-One ad never spends more than $0.40, backups included (`AD_LIMIT` in `lib/tools.mjs`); a Retry gets a new limit.
+One ad never spends more than $0.50, credits and backups included (`AD_LIMIT` in `lib/tools.mjs`); a Retry gets a new limit.
 
 ## Default run
 
@@ -89,7 +95,7 @@ One ad never spends more than $0.40, backups included (`AD_LIMIT` in `lib/tools.
    APP_URL=$URL node $APP/scripts/upload.mjs ~/Desktop/mug.jpg ~/Desktop/logo.png       # prints the keys
    $RUN call $URL/api/ads '{"mode":"generate","prompt":"Travel mug Facebook ad for Christmas, 20% off","refs":["<key1>","<key2>"],"aspect":"4:5"}'
    ```
-   Add `"model":"nano-banana-2.1"` for the other model. Split a flat ad: upload it the same way, then
+   Add `"model":"nano-banana-3"` for the final version, or `"krea-3"`. Split a flat ad: upload it the same way, then
    `$RUN call $URL/api/ads '{"mode":"split","source":"<key>"}'`.
 4. **Wait** a few minutes an ad. `$RUN call $URL/api/ads` shows each ad's stage and cost; `$RUN call $URL/api/ads/<id>` shows
    the plan, the layers and any error. `$RUN call $URL/api/ads/<id>/retry POST` runs a failed ad again from the step that
@@ -132,8 +138,9 @@ model planned, once the web fonts have loaded.
   editor says why when the ad opens.
 - **Boxes stay inside the canvas.** Planned boxes are clamped to a 1.5% margin and grown to fit their text.
 - **Nothing finished is paid twice.** The plan and every finished image are saved at once, and a restarted ad or a Retry
-  goes on from there. Every image call has an idempotency key that starts with a hash of the app's own database, so a
-  worker restart replays an unfinished call and two installs on one Monid account never share results. Running ads with no
+  goes on from there. Every image call on Monid has an idempotency key that starts with a hash of the app's own database,
+  so a worker restart replays an unfinished call and two installs on one Monid account never share results. Venice has no
+  such key: an image that was being made there during a restart is made again. Running ads with no
   heartbeat for 2 minutes go back in the queue (checked every minute).
 - **Images leave the app only as signed links** that the image tools need: a copy in the Monid workspace's file space
   (free, 1 GB), removed when the ad is done or deleted. A failed ad keeps its links for the Retry, up to 7 days.
@@ -143,10 +150,12 @@ model planned, once the web fonts have loaded.
 - Image models keep the product close to the reference, not pixel-exact. Small text on the product (a logo, a label)
   can change. For an exact product, upload a clean cutout and place it with + Upload image.
 - The clean background is an AI edit: where the product stood, the background is painted in, and its edges can be soft.
-- Upload cap 25 MB; images are stored at most 2048 px. Seedream makes the scene at
-  the canvas size, Nano Banana at about 1K.
+- Upload cap 25 MB; images are stored at most 2048 px. A draft scene is about 1K, a
+  final one 2K. Seedream has no 4:5 on Venice, so a 4:5 draft is made at 3:4 and the canvas trims it.
 - English-first prompts. Other languages work for the copy but are not tested.
-- Models are set in `lib/tools.mjs` (planner, reader) and `shared/web/client/images.js` (images, with their backups).
+- The planner and the reader are set in `lib/tools.mjs`. The image models, their backups and the order of the providers are
+  in `shared/models.json` (steps `ad.draft` and `ad.final`); a `marketing-models.json` in the project's folder overrides it
+  at the next `deploy`. See [the client](../../shared/web/README.md#the-client).
 
 ## Data
 

@@ -10,8 +10,8 @@ import sharp from "sharp";
 import { q, one, migrate } from "./lib/db.mjs";
 import * as store from "./lib/storage.mjs";
 import { prepImage } from "./lib/image.mjs";
-import { runAd, release, rewriteCopy, removeBackground, DEFAULT_MODEL, SIZES } from "./lib/pipeline.mjs";
-import { AD_LIMIT, Budget, CUTOUT_USD, estimate, IMAGE_MODELS } from "./lib/tools.mjs";
+import { runAd, release, rewriteCopy, removeBackground, SIZES } from "./lib/pipeline.mjs";
+import { AD_LIMIT, Budget, CUTOUT_USD, DEFAULT_MODEL, estimate, IMAGE_MODELS } from "./lib/tools.mjs";
 
 const ROOT = dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 3000);
@@ -99,7 +99,12 @@ async function route(req, res) {
   }
 
   if (p === "/api/config" && m === "GET") {
-    return json(res, 200, { models: Object.entries(IMAGE_MODELS).map(([id, v]) => ({ id, label: v.label, usd: estimate(id), perRef: v.perInput })), cutout: CUTOUT_USD, limit: AD_LIMIT, sizes: SIZES });
+    const use = { "ad.draft": "draft", "ad.final": "final" };
+    const models = await Promise.all(Object.entries(IMAGE_MODELS).map(async ([id, v]) => {
+      const [usd, one, two] = await Promise.all([0, 1, 2].map((refs) => estimate(id, { refs })));
+      return { id, label: use[v.step] ? `${v.label} (${use[v.step]})` : v.label, usd, perRef: Math.round((two - one) * 1000) / 1000 };
+    }));
+    return json(res, 200, { models, cutout: CUTOUT_USD, limit: AD_LIMIT, sizes: SIZES });
   }
 
   // upload one image (raw body). Re-encoded + capped at 2048 px; returns its key and size.

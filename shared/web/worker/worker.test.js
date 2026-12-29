@@ -31,7 +31,7 @@ test("only listed paths are public", () => {
 });
 
 test("each key goes to its own host and path only", () => {
-  const env = { MONID_API_KEY: "m", AI_GATEWAY_TOKEN: "a", CLOUDFLARE_ACCOUNT_ID: "acc" };
+  const env = { MONID_API_KEY: "m", AI_GATEWAY_TOKEN: "a", VENICE_API_KEY: "v", CLOUDFLARE_ACCOUNT_ID: "acc" };
   const key = (u) => credential(new URL(u), env);
   assert.equal(key("https://api.monid.ai/v1/run"), "m");
   assert.equal(key("http://api.monid.ai/v1/run"), undefined);
@@ -41,6 +41,9 @@ test("each key goes to its own host and path only", () => {
   assert.equal(key("https://api.cloudflare.com/client/v4/accounts/acc/ai/run"), "a");
   assert.equal(key("https://api.cloudflare.com/client/v4/accounts/acc/ai/run/../models"), undefined);
   assert.equal(key("https://api.cloudflare.com/client/v4/accounts/other/ai/v1/messages"), undefined);
+  assert.equal(key("https://api.venice.ai/api/v1/image/multi-edit"), "v");
+  assert.equal(key("https://api.venice.ai/api/v1/image/../api_keys"), undefined);
+  assert.equal(key("https://api.venice.ai/api/v1/api_keys"), undefined);
 });
 
 test("the container never gets the keys", () => {
@@ -103,7 +106,7 @@ test("two first visits start one container, keys are intercepted before it start
   const w = world();
   const [a] = await Promise.all([visit(w), visit(w)]);
   assert.equal(await a.text(), "page /p");
-  assert.deepEqual(w.log, ["intercept api.monid.ai", "intercept api.cloudflare.com", "start"]);
+  assert.deepEqual(w.log, ["intercept api.monid.ai", "intercept api.cloudflare.com", "intercept api.venice.ai", "start"]);
   assert.equal(w.last.headers.get("x-forwarded-host"), "x.example.com");
   assert.equal(w.started.instance, "basic");
 });
