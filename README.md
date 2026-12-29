@@ -172,6 +172,11 @@ Each skill's description names the related skill to use instead, so your agent p
 <p><a href="skills/tam-database/SKILL.md"><b>TAM Database</b></a><br>Deploys one shared database of your target accounts. Import your list, and it keeps every value with its source and date, hides customers and open deals using HubSpot, ranks the accounts to work now, and only buys missing data after you approve the cost. Your team's agents read it through a simple API.</p>
 </td>
 </tr>
+<tr>
+<td width="33%" valign="top">
+<p><a href="skills/social-post/SKILL.md"><b>Social post</b></a><br>Schedules finished videos and images on TikTok, Instagram and your other social accounts. Your agent saves a draft, shows you exactly what will go out, and publishes only after you say yes.</p>
+</td>
+</tr>
 </table>
 
 <!-- catalog:end -->

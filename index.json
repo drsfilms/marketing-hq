@@ -249,6 +249,12 @@
         "light": "thumbnails/light.webp",
         "dark": "thumbnails/dark.webp"
       }
+    },
+    {
+      "name": "social-post",
+      "version": "0.1.0",
+      "path": "skills/social-post",
+      "summary": "Draft, preview, schedule and publish posts to TikTok, Instagram and other social accounts through Zernio, with an approval for every post"
     }
   ]
 }
