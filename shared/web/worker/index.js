@@ -2,7 +2,7 @@
 // `shared/web/app.mjs` copies it next to an app's app.json. Edit it here, never in the copy.
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import app from "./app.json";
-import { APP_HOST, FILES_HOST, SANDBOX_HOST, due, fileRequest, isPublic, withKey } from "./lib.js";
+import { APP_HOST, FILES_HOST, SANDBOX_HOST, due, fileRequest, inTime, isPublic, withKey } from "./lib.js";
 import { Runner } from "./runner.js";
 import { SandboxRunner } from "./sandbox.js";
 
@@ -12,7 +12,14 @@ export default {
   async fetch(request, env, ctx) {
     const headers = new Headers(request.headers);
     for (const name of ["x-forwarded-email", "x-sandbox"]) headers.delete(name); // only this Worker may say who is asking
-    if (!isPublic(new URL(request.url).pathname, app.publicPaths)) {
+    const path = new URL(request.url).pathname;
+    const [, late] = Object.entries(app.webhooks || {}).find(([pattern]) => isPublic(path, [pattern])) || [];
+    if (late) {
+      // The sender may hang up while the container starts. The body is read first, so the request still arrives.
+      const answer = container(env).fetch(new Request(request, { headers, body: request.body && (await request.arrayBuffer()) }));
+      return inTime(answer, late, ctx);
+    }
+    if (!isPublic(path, app.publicPaths)) {
       if (!ctx.access) return new Response("Turn on Cloudflare Access for this Worker to use the app.", { status: 403 });
       const email = (await ctx.access.getIdentity())?.email;
       if (email) headers.set("x-forwarded-email", email);

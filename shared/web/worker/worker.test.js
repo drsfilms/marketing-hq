@@ -1,7 +1,7 @@
 // Offline: node --test. The container is a fake; `app.mjs dev` runs the real one.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { containerEnv, credential, due, isPublic, parseCron, problems, triggers, withKey } from "./lib.js";
+import { containerEnv, credential, due, inTime, isPublic, parseCron, problems, triggers, withKey } from "./lib.js";
 import { Runner } from "./runner.js";
 import { SandboxRunner } from "./sandbox.js";
 
@@ -29,6 +29,22 @@ test("triggers cover every job's minute, also in half-hour time zones", () => {
 test("only listed paths are public", () => {
   assert.ok(isPublic("/v1/x", ["^/v1(/.*)?$"]));
   assert.ok(!isPublic("/api/v1/x", ["^/v1(/.*)?$"]) && !isPublic("/", undefined));
+});
+
+test("a webhook gets an answer in time, and the request goes on when the app is slow", async () => {
+  const kept = [], ctx = { waitUntil: (p) => kept.push(p) };
+  assert.equal(await (await inTime(Promise.resolve(new Response("ok")), 503, ctx, 50)).text(), "ok");
+  let done;
+  const slow = new Promise((r) => { done = r; });
+  assert.equal((await inTime(slow, 503, ctx, 5)).status, 503);
+  assert.equal((await inTime(slow, 200, ctx, 5)).status, 200);
+  done(new Response("late"));
+  assert.equal(await (await kept[1]).text(), "late");
+  await assert.rejects(inTime(Promise.reject(new Error("down")), 503, ctx, 50), /down/);
+  await kept.at(-1); // a failure is logged, never unhandled
+  const app = { slug: "a", port: 1, health: "/h" };
+  assert.deepEqual(problems({ ...app, webhooks: { "^/slack/events$": 503, "^/slack/actions$": 200 } }), []);
+  assert.match(problems({ ...app, webhooks: { "/x": 404 } }).join(), /must start with.*200 or 503/);
 });
 
 test("each key goes to its own host and path only", () => {

@@ -16,6 +16,15 @@ export function http(url: string, options: {
   hints?: Record<number, string>; until?: number;
 }): Promise<any>;
 
+export interface Endpoint {
+  provider: string; endpoint: string; description?: string; summary?: string; categories?: string[]; notes?: string[]; input?: any;
+  price?: { type: string; amount?: { value: number; currency: string }; [more: string]: any };
+}
+/** Search Monid's catalog. Free. */
+export function discover(query: string): Promise<Endpoint[]>;
+/** One endpoint's description, price and input schema. Free. */
+export function inspect(provider: string, endpoint: string): Promise<Endpoint>;
+
 export interface RunOptions {
   body?: Record<string, unknown>;
   query?: Record<string, unknown>;

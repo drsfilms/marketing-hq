@@ -55,6 +55,7 @@ themselves. `packages/client` and `.cloudflare` are generated: they are in `.git
 | `required` | the ones in `env` it cannot run without. Until they are set the app says so and does not start |
 | `vars` | values that are not secret |
 | `publicPaths` | regular expressions for paths without a login, such as webhooks. The app must check those requests itself |
+| `webhooks` | public paths whose sender waits only a few seconds, such as Slack's: `{"^/slack/events$": 503}`. When the app does not answer in 2.5 s because it is still starting, the sender gets that status and the request goes on. 503 for a sender that tries again (the app must drop repeats), 200 for one that does not |
 | `jobs` | `name`, `command`, `cron` in the job's own `timezone`, `timeoutSeconds`, `retries` |
 
 ## Keys
@@ -111,7 +112,7 @@ const { output: email } = await runFirst([
 - An error is a `CallError` with `retry`, `code`, `providerStatus` and what the failed call cost.
 - Files larger than 100 MB cannot come in one request. Take them in parts: `startParts()`, `putPart()`, `joinParts()` in
   `@app/client/files`.
-- Look up a new endpoint's schema and price with Monid's `/v1/discover` and `/v1/inspect` first. Both are free.
+- Look up a new endpoint's schema and price with `discover(query)` and `inspect(provider, endpoint)` first. Both are free.
 
 ## Sandboxes
 
@@ -153,7 +154,7 @@ one key serves every app. To make a service account key:
    dashboard, **Create PlanetScale**. One cluster can hold one database per app.
 3. `app.mjs deploy <app dir>`. The Worker answers 403 to everyone until the next step.
 4. Turn on the login: **Workers & Pages**, the Worker, its Access setting. Allow the people who may use the app.
-   With public paths, add a bypass for exactly those paths.
+   With public paths or webhooks, add a bypass for exactly those paths.
 5. Store the secrets with `app.mjs secret`: `DATABASE_URL`, `MONID_API_KEY`, and whatever else the app lists.
 6. For calls from a terminal, create an Access service token, add a **Service Auth** policy for it to the same Access
    application, and put it in `CF_ACCESS_CLIENT_ID` and `CF_ACCESS_CLIENT_SECRET`.

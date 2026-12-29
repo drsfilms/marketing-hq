@@ -1,7 +1,7 @@
 // Offline: node --test. Every request goes to a fake fetch.
 import assert from "node:assert/strict";
 import { beforeEach, test } from "node:test";
-import { ask, Budget, CallError, FAST, forgetHealth, llm, lookup, nothing, run, runFirst, timing, WATCH, watch } from "./index.js";
+import { ask, Budget, CallError, discover, FAST, forgetHealth, inspect, llm, lookup, nothing, run, runFirst, timing, WATCH, watch } from "./index.js";
 
 timing.second = 0;
 let calls, answers;
@@ -25,6 +25,13 @@ test("sends the limit, polls a slow run, returns output and real cost", async ()
   assert.deepEqual(calls[0].body, { provider: "p", endpoint: "/e", input: { body: { a: 1 }, queryParams: { q: 2 } }, maxCost: 0.05 });
   assert.equal(calls[1].url, "https://api.monid.ai/v1/runs/r1");
   assert.equal(calls[0].headers.authorization, undefined); // the Worker adds it
+});
+
+test("the catalog is searched and read without a run", async () => {
+  answers = [[200, { results: [{ provider: "p", endpoint: "/e" }] }], [200, { provider: "p", endpoint: "/e", input: {} }]];
+  assert.equal((await discover("search")).length, 1);
+  assert.equal((await inspect("p", "/e")).endpoint, "/e");
+  assert.deepEqual(calls.map((c) => c.url.split("/").pop()), ["discover", "inspect"]);
 });
 
 test("no limit, no call", async () => {

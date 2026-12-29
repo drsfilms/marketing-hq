@@ -64,6 +64,12 @@ const monid = (method, path, body, headers, until) => http(MONID + path, {
   hints: { 401: ". No valid Monid key: set the MONID_API_KEY secret.", 402: ". Top up at https://app.monid.ai/wallet" },
 });
 
+/** Search Monid's catalog → [{ provider, endpoint, description, price, … }]. Free. */
+export const discover = async (query) => (await monid("POST", "/v1/discover", { query })).results || [];
+
+/** One endpoint's description, price and input schema. Free. */
+export const inspect = (provider, endpoint) => monid("POST", "/v1/inspect", { provider, endpoint });
+
 /**
  * Start a Monid run, wait for it, return { output, usd, runId }.
  *

@@ -60,6 +60,17 @@ export function triggers(jobs) {
 
 export const isPublic = (path, patterns = []) => patterns.some((p) => new RegExp(p).test(path));
 
+/**
+ * The app's answer to a webhook if it comes within `ms`, else an empty answer with the status `late` while the request
+ * goes on. For senders that wait only a few seconds, such as Slack, when the container has to start first.
+ */
+export async function inTime(answer, late, ctx, ms = 2500) {
+  ctx.waitUntil(answer.catch((e) => console.error(`webhook: ${e.message}`)));
+  let timer;
+  const slow = new Promise((r) => { timer = setTimeout(r, ms); }).then(() => new Response(null, { status: late, headers: { "retry-after": "10" } }));
+  return Promise.race([answer, slow]).finally(() => clearTimeout(timer));
+}
+
 /** The hosts whose requests leave through the Worker so it can add a key the container never sees. */
 const PROVIDERS = "gateway.ai.cloudflare.com"; // AI Gateway's Anthropic and OpenAI addresses, for coding agents
 export const KEYED_HOSTS = ["api.monid.ai", "api.cloudflare.com", PROVIDERS, "api.venice.ai"];
@@ -166,6 +177,11 @@ export function problems(app) {
   for (const p of app.publicPaths || []) {
     try { new RegExp(p); } catch { out.push(`publicPaths: "${p}" is not a regular expression`); }
     if (!p.startsWith("^/")) out.push(`publicPaths: "${p}" must start with ^/`);
+  }
+  for (const [p, late] of Object.entries(app.webhooks || {})) {
+    try { new RegExp(p); } catch { out.push(`webhooks: "${p}" is not a regular expression`); }
+    if (!p.startsWith("^/")) out.push(`webhooks: "${p}" must start with ^/`);
+    if (late !== 200 && late !== 503) out.push(`webhooks: "${p}" needs 200 or 503, the answer while the app is still starting`);
   }
   for (const secret of ["MONID_API_KEY", "AI_GATEWAY_TOKEN", "VENICE_API_KEY", "CLOUDFLARE_API_TOKEN"]) {
     if (app.env?.includes(secret)) out.push(`env: ${secret} stays in the Worker, do not pass it to the container`);
