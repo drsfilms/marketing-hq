@@ -93,16 +93,21 @@ const samples = {
     { person: { email: "ann@a.com", email_status: "verified" } },
   ], (r) => r.email === "ann@a.com"],
   findPhone: [s.findPhone({ linkedin: "https://linkedin.com/in/ann" }), [{ phones: [{ phone: "+1 512 555 0100", status: "valid" }], emails: [], found: {} }, { found: true, data: { phone: "+1 512 555 0100" } }], (r) => r.phone.endsWith("0100")],
+  transcribe: [s.transcribe({ url: "https://f.com/a.mp3", seconds: 600, language: "en", speakers: true }), [
+    { text: "<|speaker:0|> Hello, Ann.", segments: [{ text: "Hello", start: 0.1, end: 0.4 }, { text: "Ann", start: 0.5, end: 0.9 }], speaker_turns: [{ speaker: "speaker:0", text: "Hello, Ann.", start: 0.1, end: 0.9 }] },
+    { text: "Hello, Ann.", words: [{ text: "Hello,", start: 0.1, end: 0.4, speaker_id: "speaker:0" }, { text: "Ann.", start: 0.5, end: 0.9, speaker_id: "speaker:0" }] },
+    { words: [{ text: "Hello,", type: "word", start: 0.1, end: 0.4, speaker_id: "speaker:0" }, { text: " ", type: "spacing", start: 0.4, end: 0.5 }, { text: "Ann.", type: "word", start: 0.5, end: 0.9, speaker_id: "speaker:0" }] },
+  ], (r) => r.words.length === 2 && r.words[0].word === "Hello," && r.words[1].word === "Ann." && r.words[1].start === 0.5 && r.words[1].speaker === "speaker:0" && r.seconds === 600],
 };
 
 for (const [name, [routes, outputs, right]] of Object.entries(samples)) {
-  test(`${name}: every route reads its provider's answer into the same shape`, () => {
+  test(`${name}: every route reads its provider's answer into the same shape`, async () => {
     assert.equal(routes.length, outputs.length);
     for (const [i, r] of routes.entries()) {
       assert.ok(r.maxCost > 0 || /\/free\//.test(r.endpoint), `${r.provider} has a limit`);
-      const got = r.pick(outputs[i]);
+      const got = await r.pick(outputs[i]);
       assert.ok(right(got), `${r.provider} ${r.endpoint}: ${JSON.stringify(got)}`);
-      assert.throws(() => r.pick({ something: "else" }), `${r.provider} ${r.endpoint} accepts an answer it cannot read`);
+      await assert.rejects(async () => r.pick({ something: "else" }), `${r.provider} ${r.endpoint} accepts an answer it cannot read`);
     }
   });
 }
@@ -155,4 +160,21 @@ test("a search answer with Google's redirect links only goes to the backup", () 
   const pick = s.webSearch({ q: "x" })[0].pick;
   assert.equal(pick([{ items: [goto("https://www.google.com/goto?url=a"), goto("https://a.com/")] }]).length, 1);
   assert.throws(() => pick([{ items: [goto("https://www.google.com/goto?url=a")] }]), /redirect/);
+});
+
+test("transcription: who is asked first, what it may cost, long answers and quiet recordings", async () => {
+  const names = (o) => s.transcribe({ url: "u", ...o }).map((r) => r.provider);
+  assert.deepEqual(names({ seconds: 600 }), ["fishaudio", "elevenlabs"]);
+  assert.deepEqual(names({ seconds: 600, language: "zh" }), ["fishaudio", "opusclip", "elevenlabs"]);
+  assert.deepEqual(names({ seconds: 600, language: "en", fillers: true }), ["opusclip", "fishaudio", "elevenlabs"]);
+  assert.deepEqual(names({ seconds: 7200, language: "en", speakers: true }), ["elevenlabs", "opusclip"]);
+  const [opus, , eleven] = s.transcribe({ url: "u", seconds: 1800, language: "en", fillers: true });
+  assert.ok(opus.maxCost > 0.05 && opus.maxCost < 0.06 && eleven.maxCost > 0.11 && eleven.maxCost < 0.13);
+  assert.equal(opus.body.keep_fillers, true);
+  const [fish] = s.transcribe({ url: "u", seconds: 60 });
+  assert.deepEqual(fish.pick({ text: "", segments: [], speaker_turns: [] }).words, []);
+  assert.throws(() => fish.pick({ text: "<|speaker:0|> Hello.", segments: [] }), /word times/);
+  const real = globalThis.fetch;
+  globalThis.fetch = async () => new Response(JSON.stringify({ words: [{ text: "Hi", start: 1, end: 2 }] }));
+  try { assert.equal((await opus.pick({ download_link: "https://f.com/r.json" })).words[0].word, "Hi"); } finally { globalThis.fetch = real; }
 });

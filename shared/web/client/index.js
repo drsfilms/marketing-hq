@@ -182,7 +182,7 @@ export async function runFirst(routes, { key = randomUUID(), budget = new Budget
         body: r.body, query: r.query, path: r.path, maxCost: r.maxCost, key: `${key}|${nameOf(r)}`, timeout: r.timeout || timeout,
       });
       cost = got.usd;
-      const output = r.pick ? r.pick(got.output) : got.output;
+      const output = r.pick ? await r.pick(got.output) : got.output;
       report(r, true);
       return { output, usd: paid + cost, runId: got.runId, route: r };
     } catch (e) {

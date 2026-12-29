@@ -4,10 +4,11 @@
 //   await put("uploads/a.jpg", buffer);  const buffer = await get("uploads/a.jpg");
 //   const url = await share("uploads/a.jpg");   // a link other tools can fetch
 import { randomUUID } from "node:crypto";
-import { createReadStream } from "node:fs";
+import { createReadStream, createWriteStream } from "node:fs";
 import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { CallError, run, timing } from "./index.js";
 
 const TYPES = {
@@ -24,11 +25,11 @@ const check = (key) => {
 };
 const local = (key) => resolve(process.env.FILES_DIR || "./.data/files", check(key));
 
-async function remote(method, key, { body, headers } = {}) {
+async function remote(method, key, { body, headers, query = "" } = {}) {
   for (let n = 0; ; n++) {
     let r, why;
     try {
-      r = await fetch(`${process.env.FILES_URL}/${check(key)}`, { method, body, headers, signal: AbortSignal.timeout(300_000) });
+      r = await fetch(`${process.env.FILES_URL}/${check(key)}${query}`, { method, body, headers, signal: AbortSignal.timeout(300_000) });
       if (r.ok || r.status === 404 || r.status === 416) return r;
       why = `${r.status} ${(await r.text()).slice(0, 200)}`;
     } catch (e) { why = e.cause?.code || e.message; }
@@ -86,6 +87,59 @@ export async function open(key, { range } = {}) {
 export async function remove(key) {
   if (process.env.FILES_URL) await remote("DELETE", key);
   else await rm(local(key), { force: true });
+}
+
+// --- large files, in parts ---
+// A request through Cloudflare carries at most 100 MB, so a browser sends a video in pieces of PART bytes (the last one
+// may be smaller). The app keeps what `putPart` returns, for example in its database: that list finishes the file, and
+// says what is left to send after a lost connection.
+export const PART = 16 * 1024 * 1024;
+const partsDir = (id) => {
+  if (!/^[\w-]+$/.test(id)) throw new Error(`not an upload: ${id}`);
+  return resolve(process.env.FILES_DIR || "./.data/files", ".parts", id);
+};
+
+/** Start a file that arrives in parts → its upload id. */
+export async function startParts(key, type = typeOf(key)) {
+  if (process.env.FILES_URL) return (await (await remote("POST", key, { query: "?uploads", headers: { "content-type": type } })).json()).uploadId;
+  check(key);
+  const id = randomUUID();
+  await mkdir(partsDir(id), { recursive: true });
+  return id;
+}
+
+/** Store part `n` (from 1) → { part, etag, size }. Sending it again replaces it. */
+export async function putPart(key, id, n, data) {
+  if (!Number.isInteger(n) || n < 1 || n > 10_000) throw new Error(`not a part number: ${n}`);
+  if (process.env.FILES_URL) {
+    const r = await remote("PUT", key, { query: `?uploadId=${encodeURIComponent(id)}&part=${n}`, body: data });
+    return { part: n, etag: (await r.json()).etag, size: data.length };
+  }
+  await writeFile(resolve(partsDir(id), String(n)), data);
+  return { part: n, etag: String(n), size: data.length };
+}
+
+/** Join the parts. `parts` is the list of what `putPart` returned, one for each part. */
+export async function joinParts(key, id, parts) {
+  const list = [...parts].sort((a, b) => a.part - b.part);
+  if (!list.length || list.some((p, i) => p.part !== i + 1)) throw new Error("the upload is not complete: a part is missing");
+  if (process.env.FILES_URL) {
+    await remote("POST", key, { query: `?uploadId=${encodeURIComponent(id)}`, headers: { "content-type": "application/json" }, body: JSON.stringify(list.map((p) => ({ partNumber: p.part, etag: p.etag }))) });
+    return key;
+  }
+  const path = local(key);
+  await mkdir(dirname(path), { recursive: true });
+  await rm(`${path}.part`, { force: true });
+  for (const p of list) await pipeline(createReadStream(resolve(partsDir(id), String(p.part))), createWriteStream(`${path}.part`, { flags: "a" }));
+  await rename(`${path}.part`, path);
+  await dropParts(key, id);
+  return key;
+}
+
+/** Forget an upload that will not be finished. */
+export async function dropParts(key, id) {
+  if (process.env.FILES_URL) await remote("DELETE", key, { query: `?uploadId=${encodeURIComponent(id)}` });
+  else await rm(partsDir(id), { recursive: true, force: true });
 }
 
 const record = (key) => `shared/${key}.json`;

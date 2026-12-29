@@ -95,8 +95,20 @@ export const APP_HOST = "app.internal";
 /** Where the container finds its R2 bucket (`files` in app.json). The name exists only inside the container. */
 export const FILES_HOST = "files.internal";
 export async function fileRequest(bucket, request) {
-  const key = decodeURIComponent(new URL(request.url).pathname.slice(1));
+  const url = new URL(request.url), key = decodeURIComponent(url.pathname.slice(1));
   if (!key) return new Response("no file name", { status: 400 });
+  // A large file in parts: POST ?uploads, PUT ?uploadId=&part=, then POST ?uploadId= with the list, or DELETE ?uploadId=.
+  const uploadId = url.searchParams.get("uploadId");
+  if (request.method === "POST" && url.searchParams.has("uploads")) {
+    const upload = await bucket.createMultipartUpload(key, { httpMetadata: { contentType: request.headers.get("content-type") || "application/octet-stream" } });
+    return Response.json({ uploadId: upload.uploadId });
+  }
+  if (uploadId) {
+    const upload = bucket.resumeMultipartUpload(key, uploadId);
+    if (request.method === "PUT") return Response.json({ etag: (await upload.uploadPart(Number(url.searchParams.get("part")), request.body)).etag });
+    if (request.method === "POST") return Response.json({ size: (await upload.complete(await request.json())).size });
+    if (request.method === "DELETE") { await upload.abort(); return new Response(null, { status: 204 }); }
+  }
   if (request.method === "PUT") {
     await bucket.put(key, request.body, { httpMetadata: { contentType: request.headers.get("content-type") || "application/octet-stream" } });
     return new Response(null, { status: 204 });

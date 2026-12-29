@@ -109,6 +109,8 @@ const { output: email } = await runFirst([
 - `llm()` takes one model or a list of them, and returns `usd`, worked out from the tokens. `ask()` is the short form for
   a prompt in, text or JSON out. `watch()` is `ask()` with videos, sound, images or YouTube links.
 - An error is a `CallError` with `retry`, `code`, `providerStatus` and what the failed call cost.
+- Files larger than 100 MB cannot come in one request. Take them in parts: `startParts()`, `putPart()`, `joinParts()` in
+  `@app/client/files`.
 - Look up a new endpoint's schema and price with Monid's `/v1/discover` and `/v1/inspect` first. Both are free.
 
 ## Sandboxes
