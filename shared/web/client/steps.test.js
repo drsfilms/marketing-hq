@@ -47,6 +47,7 @@ const samples = {
     { people: [{ name: "Ann Lee", title: "CEO", linkedinUrl: "https://linkedin.com/in/ann", company: { name: "A", website: "https://a.com" } }] },
     { status: "found", company: { name: "A", domain: "a.com" }, data: [{ full_name: "Ann Lee", job_title: "CEO", linkedin_url: "https://linkedin.com/in/ann" }] },
   ], (r) => r[0].firstName === "Ann" && r[0].lastName === "Lee" && r[0].title === "CEO" && r[0].linkedin === "https://linkedin.com/in/ann" && r[0].company === "A" && r[0].domain === "a.com"],
+  previewPeople: [s.previewPeople({ titles: ["ceo"] }).map((r) => ({ ...r, maxCost: 1 })), [{ total_entries: 1, people: [{ id: "1", first_name: "Ann", last_name_obfuscated: "Le***e", title: "CEO", organization: { name: "A" } }] }], (r) => r[0].apolloId === "1" && r[0].company === "A"],
   linkedinProfile: [s.linkedinProfile("https://linkedin.com/in/ann"), Array(3).fill({ found: true, data: { firstName: "Ann", currentPosition: [{ position: "CEO", companyName: "A" }] } }), (r) => r.title === "CEO" && r.company === "A"],
   verifyEmail: [s.verifyEmail("a@a.com"), [{ email_status: "valid" }, { data: { status: "valid" } }], (r) => r === "ok"],
   findEmail: [s.findEmail({ firstName: "Ann", lastName: "Lee", domain: "a.com" }), [
@@ -94,6 +95,7 @@ test("a dead page is a failure, so the next reader is asked", () => {
 test("finders that cannot use what is known are left out", () => {
   assert.deepEqual(s.findEmail({ linkedin: "https://linkedin.com/in/ann" }).map((r) => r.provider), ["anymailfinder", "outbound.dev", "apollo"]);
   assert.deepEqual(s.findEmail({ firstName: "Ann" }), []);
+  assert.deepEqual(s.findEmail({ firstName: "Ann", lastName: "Lee", company: "A" }).map((r) => r.provider), ["anymailfinder", "datalegion", "outbound.dev", "apollo"]);
   assert.deepEqual(s.findPhone({ firstName: "Ann", lastName: "Lee", company: "A" }).map((r) => r.provider), ["outbound.dev"]);
   assert.deepEqual(s.findPeople({ about: "who run bakeries", countries: ["France"] }).map((r) => r.body.query), ["People who run bakeries in France"]);
 });

@@ -2,7 +2,7 @@
 
 import { createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode, type MouseEvent } from "react";
 import { api } from "./api";
-import { blankDraft, columnSig, defaultSteps, estimateDraft, fieldLabel, fmtCr, guessLocal, TYPE, visibleRows } from "./model";
+import { blankDraft, columnSig, defaultSteps, estimateDraft, fieldLabel, fmtUsd, guessLocal, TYPE, visibleRows } from "./model";
 import type {
   CellDetail, Changes, Column, ColumnConfig, DialogState, Draft, Drawer, Filter, MenuEntry, MenuState,
   Meta, PopState, Preset, Row, RowsPage, Sort, SourceRun, TableInfo, TableListItem, Toast,
@@ -19,7 +19,7 @@ type State = {
   filters: Filter[];
   hidden: Set<number>;
   sources: SourceRun[];
-  srcCredits: number;
+  srcUsd: number;
   focus: { r: string; c: number } | null;
   tableQuery: string;
   query: string;
@@ -32,7 +32,7 @@ type State = {
 
 const initial: State = {
   meta: null, tables: [], table: null, rows: [], since: null, selected: new Set(), sort: null, filters: [],
-  hidden: new Set(), sources: [], srcCredits: 0, focus: null, tableQuery: "", query: "", toasts: [],
+  hidden: new Set(), sources: [], srcUsd: 0, focus: null, tableQuery: "", query: "", toasts: [],
   dialog: null, menu: null, pop: null, drawer: null,
 };
 
@@ -75,11 +75,11 @@ function useActions(patch: (fn: (state: State) => State) => State, ref: { curren
     dialogResolve.current = null;
   };
 
-  const confirmCost = async (rows: number, total: number, what: string) => {
-    if (total < 1) return true;
+  const confirmCost = async (rows: number, usual: number, max: number, what: string) => {
+    if (usual < 0.01) return true;
     return ask({
       title: `Run ${what} on ${rows.toLocaleString()} rows?`,
-      desc: `Up to ≈${fmtCr(total)} credits ($${(total / 100).toFixed(2)}). Rows with empty inputs are skipped and cost nothing.`,
+      desc: `About ${fmtUsd(usual)}, never more than ${fmtUsd(Math.max(usual, max))}. Rows with empty inputs are skipped and cost nothing.`,
       input: false, value: "", ok: "Run", danger: false,
     });
   };
@@ -151,12 +151,12 @@ function useActions(patch: (fn: (state: State) => State) => State, ref: { curren
           return;
         }
         const before = ref.current.sources.filter((s) => s.status === "queued" || s.status === "running").map((s) => s.id);
-        const srcCredits = change.sources.reduce((sum, source) => sum + (source.credits || 0), 0);
+        const srcUsd = change.sources.reduce((sum, source) => sum + (source.usd || 0), 0);
         for (const source of change.sources) if (before.includes(source.id) && source.status === "done") toast(`Added ${source.added} leads`);
         for (const source of change.sources) if (before.includes(source.id) && source.status === "error") toast(`Find leads failed: ${source.error}`, 6000, true);
         const rowsChanged = change.rowCount !== ref.current.rows.length;
         const columnsChanged = change.columns.map((c) => `${c[0]}:${c[1]}:${c[2]}`).join("|") !== columnSig(ref.current.table.columns);
-        patch((s) => ({ ...s, since: change.now, sources: change.sources, srcCredits }));
+        patch((s) => ({ ...s, since: change.now, sources: change.sources, srcUsd }));
         if (rowsChanged || columnsChanged) {
           await refreshTable();
           await loadRows();
@@ -167,7 +167,7 @@ function useActions(patch: (fn: (state: State) => State) => State, ref: { curren
             if (!s.table) return s;
             let headChanged = false;
             const columns = s.table.columns.map((column) => {
-              const next = stats.get(column.id) || { column_id: column.id, queued: 0, running: 0, errors: 0, filled: 0, credits: 0 };
+              const next = stats.get(column.id) || { column_id: column.id, queued: 0, running: 0, errors: 0, filled: 0, usd: 0 };
               if (JSON.stringify(next) !== JSON.stringify(column.stats)) { headChanged = true; return { ...column, stats: next }; }
               return column;
             });
@@ -399,7 +399,7 @@ function useActions(patch: (fn: (state: State) => State) => State, ref: { curren
       if (!preset) return;
       const inputs = id === "custom" ? {} : await api<Record<string, string>>(`/api/tables/${table.id}/guess?preset=${id}`);
       const config: ColumnConfig = id === "custom"
-        ? { preset: "custom", tool: "", body: "{\n  \n}", rate: 0 }
+        ? { preset: "custom", tool: "", body: "{\n  \"body\": {}\n}", maxUsd: 0.01 }
         : { preset: id, inputs };
       const draft = blankDraft("enrich", config, preset.name.replace(/\s*\(.*\)$/, ""), false, preset.outputs.map((_, i) => i < 3));
       patch((s) => ({ ...s, drawer: { kind: "column", draft, error: "", generating: false } }));
@@ -469,15 +469,15 @@ function useActions(patch: (fn: (state: State) => State) => State, ref: { curren
     },
     runColumn: async (column: Column, mode: "all" | "empty" | "first10") => {
       if (column.perRow) {
-        const est = await api<{ rows: number; total: number }>(`/api/columns/${column.id}/estimate?mode=${mode}`);
-        if (!(await confirmCost(est.rows, est.total, `"${column.name}"`))) return;
+        const est = await api<{ rows: number; total: number; max: number }>(`/api/columns/${column.id}/estimate?mode=${mode}`);
+        if (!(await confirmCost(est.rows, est.total, est.max, `"${column.name}"`))) return;
       }
       const result = await api<{ queued: number }>(`/api/columns/${column.id}/run`, { body: { mode } });
       toast(`Queued ${result.queued.toLocaleString()} cells`);
       void poll(true);
     },
     runRows: async (column: Column, ids: string[], counted = false) => {
-      if (!(await confirmCost(ids.length, (column.perRow || 0) * ids.length, `"${column.name}"`))) return;
+      if (!(await confirmCost(ids.length, (column.perRow || 0) * ids.length, (column.maxPerRow || 0) * ids.length, `"${column.name}"`))) return;
       const result = await api<{ queued: number }>(`/api/columns/${column.id}/run`, { body: { rowIds: ids } });
       toast(counted ? `Queued ${result.queued.toLocaleString()} cells` : `Queued ${result.queued} cells`);
       void poll(true);
@@ -534,7 +534,7 @@ function useActions(patch: (fn: (state: State) => State) => State, ref: { curren
     setInspectQuery: (query: string) => patch((s) => s.drawer?.kind === "inspect" ? { ...s, drawer: { ...s.drawer, query } } : s),
     rerunCell: async (rowId: string, colId: number) => {
       const column = ref.current.table?.columns.find((item) => item.id === colId);
-      if (column && !(await confirmCost(1, column.perRow || 0, `"${column.name}"`))) return;
+      if (column && !(await confirmCost(1, column.perRow || 0, column.maxPerRow || 0, `"${column.name}"`))) return;
       await api(`/api/cells/${rowId}/${colId}/run`, { body: {} });
       patch((s) => ({ ...s, drawer: null, focus: null }));
       toast("Queued 1 cell");
@@ -567,8 +567,8 @@ function useActions(patch: (fn: (state: State) => State) => State, ref: { curren
       if (drawer?.kind !== "sources" || !table || !meta) return;
       const source = meta.sources.find((item) => item.id === drawer.sourceId);
       if (!source) return;
-      const max = Number(drawer.values.limit || drawer.values.max || drawer.values.perPage || 0);
-      if (source.rateUnit !== "search" && !(await confirmCost(max, source.rate * max, source.name))) return;
+      const max = Math.min(100, Number(drawer.values.limit) || 25);
+      if (source.rateUnit !== "search" && !(await confirmCost(max, source.rate * max, source.maxRate * max, source.name))) return;
       await api(`/api/tables/${table.id}/sources`, { body: { source: source.id, input: drawer.values } });
       patch((s) => ({ ...s, drawer: null, focus: null }));
       toast("Finding leads. Rows appear when the search finishes.");

@@ -104,7 +104,7 @@
       "name": "enrichment-tables",
       "version": "0.1.1",
       "path": "skills/enrichment-tables",
-      "summary": "Deploy a hosted Clay-style enrichment table: lead search, email/phone waterfalls verified with MillionVerifier, company data, AI web research, formulas, HTTP columns, CSV",
+      "summary": "Deploy a hosted Clay-style enrichment table: lead search, verified email and phone waterfalls, company data, AI web research, formulas, HTTP columns, CSV",
       "thumbnails": {
         "light": "thumbnails/light.webp",
         "dark": "thumbnails/dark.webp"

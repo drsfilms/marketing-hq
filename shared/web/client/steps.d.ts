@@ -42,6 +42,7 @@ export interface Person {
 }
 export const LEVELS: string[];
 export function findPeople(o: { domains?: string[]; titles?: string[]; levels?: string[]; countries?: string[]; sizes?: string[]; about?: string; limit?: number }): Route<Person[]>[];
+export function previewPeople(o: { domains?: string[]; titles?: string[]; countries?: string[]; limit?: number }): Route<Array<{ apolloId: string; firstName?: string; lastName?: string; title?: string; company?: string }>>[];
 export interface Profile {
   firstName: string; lastName?: string; headline?: string; about?: string; location?: string; followers?: number; title?: string; company?: string;
   companyLinkedin?: string; url: string; raw: any;
@@ -50,8 +51,8 @@ export function linkedinProfile(url: string): Route<Profile | null>[];
 
 export type EmailStatus = "ok" | "catch_all" | "unknown" | "invalid" | "disposable";
 export function verifyEmail(email: string): Route<EmailStatus>[];
-export interface Who { firstName?: string; lastName?: string; name?: string; domain?: string; company?: string; linkedin?: string }
-export interface FoundEmail { email: string; status?: EmailStatus; title?: string; company?: string; domain?: string; linkedin?: string }
+export interface Who { firstName?: string; lastName?: string; name?: string; domain?: string; company?: string; linkedin?: string; apolloId?: string }
+export interface FoundEmail { email: string; status?: EmailStatus; name?: string; title?: string; company?: string; domain?: string; linkedin?: string }
 export type Finder = "anymailfinder" | "datalegion" | "outbound" | "hunter" | "apollo";
 /** One finder's route, or null when it cannot use what is known about the person. */
 export const EMAIL: Record<Finder, (p: Who) => Route<FoundEmail | null> | null>;

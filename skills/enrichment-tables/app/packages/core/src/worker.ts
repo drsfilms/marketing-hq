@@ -4,14 +4,14 @@
 //   {{Column}} inputs are always final before a dependent column reads them.
 // - When a cell finishes (or a text cell is edited), every auto-run column that reads that
 //   column is queued for the same row: Clay's "auto-update".
-// - Every Graphed Tools call uses the key ct-<instance>-<row>-<col>-a<attempt>. A deploy that
-//   kills a run mid-flight requeues it (stale heartbeat) with the same attempt, so the replay
-//   returns the finished vendor run for free.
+// - Every paid lookup uses the key ct-<instance>-<row>-<col>-a<attempt>. A deploy that kills a
+//   run mid-flight requeues it (stale heartbeat) with the same attempt, so the replay returns
+//   the finished run for free.
 import { coreEnv } from "./config";
 import { pool, q, one, instanceId, rowContexts, queueCells, insertRows, settleCell } from "./tables";
 import { deps, getPath } from "./template";
 import { runCell } from "./runner";
-import { tool, lanes } from "./tools";
+import { Budget, lanes, runFirst } from "./tools";
 import { sourceById } from "./presets";
 
 function laneCount(): number {
@@ -75,7 +75,7 @@ async function process1(cell: { row_id: string | number; column_id: number; atte
     r = await runCell(col, ctx.get(String(cell.row_id)), key);
   } catch (e) {
     const message = e instanceof Error ? e.message : String(e);
-    r = { status: "error", display: "", value: null, credits: 0, error: message.slice(0, 1000) };
+    r = { status: "error", display: "", value: null, usd: Number((e as { usd?: number }).usd) || 0, error: message.slice(0, 1000) };
   } finally { clearInterval(beat); }
   let value = r.value;
   if (value !== null && value !== undefined) {
@@ -83,9 +83,9 @@ async function process1(cell: { row_id: string | number; column_id: number; atte
     if (s.length > 400_000) value = { truncated: true, preview: s.slice(0, 20000) };
   }
   // A rerun flag means an input changed while this attempt was in flight. settleCell then
-  // keeps the credits and queues a new attempt instead of saving the stale value.
+  // keeps what was spent and queues a new attempt instead of saving the stale value.
   const how = await settleCell(cell.row_id, col.id, cell.attempt, {
-    status: r.status, display: r.display ?? "", value, error: ("error" in r ? r.error : null) || ("note" in r ? r.note : null) || null, credits: r.credits || 0,
+    status: r.status, display: r.display ?? "", value, error: ("error" in r ? r.error : null) || ("note" in r ? r.note : null) || null, usd: r.usd || 0,
   });
   if (how === "saved" && r.status !== "error") await cascade(col.table_id, [col.name], [cell.row_id]);
 }
@@ -93,26 +93,27 @@ async function process1(cell: { row_id: string | number; column_id: number; atte
 // ---------- lead sources (Find people / companies) ----------
 async function processSource(src: SourceJob): Promise<void> {
   const def = sourceById[src.source];
+  const budget = new Budget();
   try {
     if (!def) throw new Error(`unknown source ${src.source}`);
     const inst = await instanceId();
-    const result = await tool(def.tool, def.body(src.input || {}), `ct-${inst}-src${src.id}`);
-    const items = def.items(result);
-    const objs = items.map((it) => {
+    const routes = def.routes(src.input || {});
+    budget.limit = routes.reduce((sum, r) => sum + r.maxCost, 0);
+    const { output: items } = await runFirst(routes, { key: `ct-${inst}-src${src.id}`, budget, timeout: 300 });
+    const objs = items.map((it: unknown) => {
       const o: Record<string, string> = {};
-      for (const [col, path] of Object.entries(def.columns as unknown as Record<string, string>)) {
+      for (const [col, path] of Object.entries(def.columns)) {
         const v = getPath(it, path);
         if (v != null && v !== "") o[col] = typeof v === "object" ? JSON.stringify(v) : String(v);
       }
       return o;
-    }).filter((o) => Object.keys(o).length);
+    }).filter((o: Record<string, string>) => Object.keys(o).length);
     const ids = await insertRows(src.table_id, objs, src.id);
     await queueNewRows(src.table_id, ids);
-    const credits = def.rateUnit === "search" ? def.rate : def.rate * items.length;
     const added = await one("SELECT count(*)::int n FROM rows WHERE table_id = $1 AND source_key LIKE $2", [src.table_id, `${src.id}:%`]);
-    await pool.query("UPDATE sources SET status = 'done', added = $2, credits = $3, heartbeat_at = NULL WHERE id = $1", [src.id, added.n, credits]);
+    await pool.query("UPDATE sources SET status = 'done', added = $2, usd = $3, heartbeat_at = NULL WHERE id = $1", [src.id, added.n, budget.usd]);
   } catch (e) {
-    await pool.query("UPDATE sources SET status = 'error', error = $2 WHERE id = $1", [src.id, String(e instanceof Error ? e.message : e).slice(0, 1000)]);
+    await pool.query("UPDATE sources SET status = 'error', error = $2, usd = $3 WHERE id = $1", [src.id, String(e instanceof Error ? e.message : e).slice(0, 1000), budget.usd]);
   }
 }
 

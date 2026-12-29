@@ -1,11 +1,10 @@
 // HTTP API for the spreadsheet. Next.js route handlers call handleApi.
 import { pool, q, one, columnsOf, queueCells, setText, insertRows, nextPositionAfter, changedCells } from "./tables";
 import { cascade, queueNewRows } from "./worker";
-import { publicPresets, publicSources, byId, sourceById, guessInputs } from "./presets";
+import { publicPresets, publicSources, byId, customRoute, sourceById, guessInputs } from "./presets";
 import { parseCsv, toCsv, leafPaths, renameTokens, deps } from "./template";
-import { estimate, compileFormula } from "./runner";
-import { llm, MODELS, DEFAULT_MODEL, usageCredits } from "./tools";
-import { projectSlug } from "./config";
+import { cellLimit, estimate, compileFormula } from "./runner";
+import { Budget, llm, MODELS, DEFAULT_MODEL, modelsFor } from "./tools";
 import { agentPrompt } from "./prompt";
 
 const TYPES = ["text", "formula", "enrich", "waterfall", "ai", "http"];
@@ -15,6 +14,7 @@ export type ColumnConfig = {
   preset?: string;
   tool?: string;
   body?: string;
+  maxUsd?: number | string;
   steps?: { preset?: string }[];
   prompt?: string;
   url?: string;
@@ -141,7 +141,7 @@ async function columnStats(tableId: number) {
        count(*) FILTER (WHERE c.status = 'running')::int AS running,
        count(*) FILTER (WHERE c.status = 'error')::int   AS errors,
        count(*) FILTER (WHERE c.status = 'done' AND coalesce(c.display, '') <> '')::int AS filled,
-       coalesce(sum(c.credits), 0)::float AS credits
+       coalesce(sum(c.usd), 0)::float AS usd
      FROM cells c JOIN columns col ON col.id = c.column_id
      WHERE col.table_id = $1 GROUP BY c.column_id`, [tableId]);
 }
@@ -155,8 +155,8 @@ async function tableInfo(id: number) {
   return {
     ...t, rowCount: n,
     columns: cols.map((c) => ({
-      ...c, deps: deps(c.config, names).filter((d) => d !== c.name), perRow: estimate(c),
-      stats: stats.get(c.id) || { queued: 0, running: 0, errors: 0, filled: 0, credits: 0 },
+      ...c, deps: deps(c.config, names).filter((d) => d !== c.name), perRow: estimate(c), maxPerRow: cellLimit(c),
+      stats: stats.get(c.id) || { queued: 0, running: 0, errors: 0, filled: 0, usd: 0 },
     })),
   };
 }
@@ -168,8 +168,9 @@ export function validateColumn(type: string, config: ColumnConfig | undefined) {
   if (type === "enrich") {
     if (!byId[config.preset || ""]) bad("pick an enrichment");
     if (config.preset === "custom") {
-      if (!config.tool) bad("custom tool: enter a tool id");
-      try { JSON.parse(config.body || "{}"); } catch (e) { bad(`custom tool body is not JSON: ${(e as Error).message}`); }
+      let input;
+      try { input = JSON.parse(config.body || "{}"); } catch (e) { bad(`custom endpoint: the input is not JSON: ${(e as Error).message}`); }
+      try { customRoute(config.tool, input, config.maxUsd); } catch (e) { bad((e as Error).message); }
     }
   }
   if (type === "waterfall") {
@@ -179,6 +180,7 @@ export function validateColumn(type: string, config: ColumnConfig | undefined) {
   }
   if (type === "ai" && !String(config.prompt || "").trim()) bad("AI column needs a prompt");
   if (type === "http" && !String(config.url || "").trim()) bad("HTTP column needs a URL");
+  if (config.maxUsd !== undefined && config.maxUsd !== "" && !(Number(config.maxUsd) >= 0)) bad("maxUsd is the most one row may cost, in dollars");
   if (config.runIf) { try { compileFormula(config.runIf); } catch (e) { bad(`run condition: ${(e as Error).message}`); } }
   return config;
 }
@@ -200,13 +202,15 @@ async function runMode(colId: number, run: string) {
 // ---------- routes ----------
 route("GET", "/health", async () => ({ ok: true }));
 
-route("GET", "/api/meta", async () => {
-  const slug = projectSlug();
-  return {
-    presets: publicPresets(), sources: publicSources(), models: MODELS, defaultModel: DEFAULT_MODEL,
-    slug, agentPrompt: agentPrompt(slug),
-  };
-});
+route("GET", "/api/meta", async (_, __, url) => ({
+  presets: publicPresets(), sources: publicSources(), models: MODELS, defaultModel: DEFAULT_MODEL,
+  agentPrompt: agentPrompt(url.origin),
+}));
+
+// The Worker keeps the container up while this is true.
+route("GET", "/api/busy", async () => one(
+  `SELECT EXISTS (SELECT 1 FROM cells WHERE status IN ('queued', 'running'))
+       OR EXISTS (SELECT 1 FROM sources WHERE status IN ('queued', 'running')) AS busy`));
 
 route("GET", "/api/tables", async () => q(
   `SELECT t.*, (SELECT count(*)::int FROM rows r WHERE r.table_id = t.id) AS "rowCount"
@@ -262,7 +266,7 @@ route("GET", "/api/tables/:id/changes", async ({ id }, _, url) => {
   const page = await changedCells(Number(id), url.searchParams.get("since"), 20000);
   const stats = await columnStats(Number(id));
   const { n } = await one("SELECT count(*)::int n FROM rows WHERE table_id = $1", [id]);
-  const sources = await q("SELECT id, source, status, error, added, credits, created_at FROM sources WHERE table_id = $1 ORDER BY id DESC LIMIT 10", [id]);
+  const sources = await q("SELECT id, source, status, error, added, usd, created_at FROM sources WHERE table_id = $1 ORDER BY id DESC LIMIT 10", [id]);
   const columns = (await columnsOf(Number(id))).map((c) => [c.id, c.name, c.position]);
   return {
     now: page.now, more: page.more, rowCount: n, stats, sources, columns,
@@ -376,8 +380,8 @@ route("GET", "/api/columns/:id/estimate", async ({ id }, _, url) => {
      WHERE r.table_id = $1 ${mode === "empty" ? "AND (c.row_id IS NULL OR c.status IN ('error','skipped') OR coalesce(c.display,'') = '')" : ""}`,
     [col.table_id, col.id]);
   if (mode === "first10") n = Math.min(10, n);
-  const per = estimate(col);
-  return { rows: n, perRow: per, total: Math.round(per * n * 100) / 100 };
+  const cents = (usd: number) => Math.ceil(usd * 100 - 1e-9) / 100;
+  return { rows: n, perRow: estimate(col), total: cents(estimate(col) * n), max: cents(cellLimit(col) * n) };
 });
 
 route("POST", "/api/columns/:id/run", async ({ id }, b) => {
@@ -420,8 +424,8 @@ route("GET", "/api/tables/:id/guess", async ({ id }, _, url) => {
 // "Generate formula with AI": plain-English description → JS expression.
 route("POST", "/api/ai/formula", async (_, b) => {
   const names = (await columnsOf(Number(b.tableId))).map((c) => c.name);
-  const res = await llm().chat.completions.create({
-    model: DEFAULT_MODEL, max_tokens: 400, temperature: 0,
+  const res = await llm({
+    model: modelsFor(), max_tokens: 4000,
     messages: [{ role: "system", content:
       `Write ONE JavaScript expression for a spreadsheet formula column. Reply with the expression only, no code fences.
 Reference columns as {{Column Name}} (the cell text) or {{Column Name.path.to.field}} (a field inside a JSON cell).
@@ -431,9 +435,9 @@ String methods toUpperCase, toLowerCase, trim, slice, includes, startsWith, ends
 Return "" when inputs are empty. One expression: comparisons, &&, ||, and ternaries are fine.
 No statements, semicolons, loops, arrow functions, or global objects.` },
     { role: "user", content: String(b.description || "").slice(0, 2000) }],
-  });
-  const expr = String(res.choices[0].message.content || "").trim().replace(/^```\w*\n?|```$/g, "").trim();
-  return { expr, credits: usageCredits(res.usage) };
+  }, { budget: new Budget(0.05) });
+  const expr = String(res.choices?.[0]?.message?.content || "").trim().replace(/^```\w*\n?|```$/g, "").trim();
+  return { expr, usd: res.usd };
 });
 
 route("GET", "/api/health", async () => ({ ok: true }));

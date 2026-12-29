@@ -24,7 +24,8 @@ export const OPS: [string, string][] = [
   ["error", "has error"],
 ];
 
-export const fmtCr = (n: number) => n < 0.01 && n > 0 ? "<0.01" : (Math.round(n * 100) / 100).toLocaleString();
+/** US dollars. Small unit prices keep their digits: $0.0039, $0.02, $1.35 */
+export const fmtUsd = (n: number) => `$${n > 0 && n < 0.1 ? Number(n.toPrecision(2)) : n.toLocaleString("en-US", { minimumFractionDigits: n ? 2 : 0, maximumFractionDigits: 2 })}`;
 
 export function isUrl(value: string): boolean {
   return /^https?:\/\/\S+$/.test(value);
@@ -90,9 +91,12 @@ export function visibleRows(rows: Row[], query: string, filters: Filter[], sort:
 export function estimateDraft(draft: Draft, presets: Preset[]): number {
   const cfg = draft.config;
   const preset = (id: string | undefined) => presets.find((item) => item.id === id);
-  if (draft.type === "enrich") return cfg.preset === "custom" ? Number(cfg.rate) || 0 : preset(cfg.preset)?.rate || 0;
-  if (draft.type === "waterfall") return (cfg.steps || []).reduce((sum, step) => sum + (preset(step.preset)?.rate || 0), 0) + (cfg.verify ? 0.046 : 0);
-  if (draft.type === "ai") return cfg.web ? 2.5 : String(cfg.model).includes("sonnet") ? 0.6 : 0.1;
+  if (draft.type === "enrich") return cfg.preset === "custom" ? Number(cfg.maxUsd) || 0 : preset(cfg.preset)?.rate || 0;
+  if (draft.type === "waterfall") return (cfg.steps || []).reduce((sum, step) => sum + (preset(step.preset)?.rate || 0), 0) + (cfg.verify ? preset("verify_email")?.rate || 0 : 0);
+  if (draft.type === "ai") {
+    const best = String(cfg.model).includes("sonnet");
+    return cfg.web ? (best ? 0.08 : 0.012) : best ? 0.01 : 0.0005;
+  }
   return 0;
 }
 
@@ -131,8 +135,8 @@ export type LibraryItem = {
 
 export function libraryItems(presets: Preset[]): LibraryItem[] {
   const items: LibraryItem[] = [
-    { tab: "ai", icon: "ai", name: "Use AI", desc: "Prompt an LLM per row: classify, summarize, write first lines.", cost: "≈0.1 cr", act: "start", type: "ai" },
-    { tab: "ai", icon: "search", name: "AI web research agent", desc: "Searches Google and reads pages, then answers. Output fields become columns.", cost: "≈2.5 cr", act: "start", type: "ai", web: true },
+    { tab: "ai", icon: "ai", name: "Use AI", desc: "Prompt an LLM per row: classify, summarize, write first lines.", cost: "≈$0.0005", act: "start", type: "ai" },
+    { tab: "ai", icon: "search", name: "AI web research agent", desc: "Searches Google and reads pages, then answers. Output fields become columns.", cost: "≈$0.012", act: "start", type: "ai", web: true },
     { tab: "people", icon: "waterfall", name: "Find work email (waterfall)", desc: "Tries providers in order until one finds a verified email.", cost: "pay per step", act: "start", type: "waterfall", kind: "email" },
     { tab: "people", icon: "waterfall", name: "Find mobile phone (waterfall)", desc: "Tries phone providers in order until one finds a number.", cost: "pay per step", act: "start", type: "waterfall", kind: "phone" },
   ];
@@ -145,7 +149,7 @@ export function libraryItems(presets: Preset[]): LibraryItem[] {
       name: preset.name,
       desc: preset.desc,
       tool: preset.tool,
-      cost: preset.id === "custom" ? "varies" : !preset.rate ? "free" : preset.rate < 0.01 ? "<0.01 cr" : `${fmtCr(preset.rate)} cr`,
+      cost: preset.id === "custom" ? "varies" : preset.rate ? fmtUsd(preset.rate) : "free",
       act: "preset",
       preset: preset.id,
     });

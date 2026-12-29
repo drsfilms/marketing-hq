@@ -27,7 +27,10 @@ export const unreadable = (o, what) => {
 export const domainOf = (v) => {
   const s = String(v || "").trim().toLowerCase();
   if (!s) return "";
-  try { return new URL(/^[a-z]+:\/\//.test(s) ? s : `https://${s}`).hostname.replace(/^www\./, ""); } catch { return ""; }
+  try {
+    const host = new URL(/^[a-z]+:\/\//.test(s) ? s : `https://${s}`).hostname.replace(/^www\./, "");
+    return host.includes(".") ? host : ""; // "n/a" is not a domain
+  } catch { return ""; }
 };
 const clean = (o) => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined && v !== null && v !== ""));
 // A list from an answer. Rows without the field that makes them useful mean that the shape has changed.
@@ -292,6 +295,19 @@ export function findPeople({ domains = [], titles = [], levels = [], countries =
   ];
 }
 
+/**
+ * The same from Apollo, free, but the last names are masked and there are no links →
+ * [{ apolloId, firstName, lastName, title, company }]. EMAIL.apollo reveals one person by `apolloId`.
+ */
+export const previewPeople = ({ domains = [], titles = [], countries = [], limit = 25 }) => [{
+  provider: "apollo", endpoint: "/mixed_people/api_search", maxCost: 0,
+  query: {
+    per_page: Math.min(limit, 100), page: 1, ...(titles.length && { "person_titles[]": titles }), ...(countries.length && { "person_locations[]": countries }),
+    ...(domains.length && { "q_organization_domains_list[]": domains.map(domainOf).filter(Boolean) }),
+  },
+  pick: (o) => list(o?.people, (r) => ({ apolloId: r.id, firstName: r.first_name, lastName: r.last_name_obfuscated, title: r.title, company: r.organization?.name }), "apolloId"),
+}];
+
 /** A LinkedIn profile → { firstName, lastName, headline, about, location, followers, title, company, companyLinkedin, url, raw } */
 export function linkedinProfile(url) {
   const pick = (o) => {
@@ -351,19 +367,19 @@ export const EMAIL = {
     const status = first(o, "found.status", "emails.0.status", "emails.0.validation");
     return typeof e === "string" && e.includes("@") ? clean({ email: e, status: status === "valid" ? "ok" : status === "catch-all" ? "catch_all" : undefined }) : null;
   }),
-  // $0.0245, charged per call.
-  hunter: (p) => (named(p) ? { provider: "hunterio", endpoint: "/email-finder", query: { first_name: p.firstName, last_name: p.lastName, ...(p.domain ? { domain: domainOf(p.domain) } : { company: p.company }) }, maxCost: cost(0.0245), pick: (o) => {
+  // $0.0245, charged per call. Only with a domain: from a company name it can pick another company and still say "valid".
+  hunter: (p) => (named(p) && p.domain ? { provider: "hunterio", endpoint: "/email-finder", query: { first_name: p.firstName, last_name: p.lastName, domain: domainOf(p.domain) }, maxCost: cost(0.0245), pick: (o) => {
     if (!o?.data) unreadable(o, "data");
     const d = o.data;
     return d.email ? clean({ email: d.email, status: HUNTER[d.verification?.status], title: d.position, company: d.company, domain: d.domain, linkedin: d.linkedin_url }) : null;
   } } : null),
   // $0.026. Also gives the person's title and employer.
   apollo: (p) => {
-    const by = p.linkedin ? { linkedin_url: p.linkedin } : named(p) ? { first_name: p.firstName, last_name: p.lastName, ...(p.domain ? { domain: domainOf(p.domain) } : { organization_name: p.company }) } : null;
+    const by = p.apolloId ? { id: p.apolloId } : p.linkedin ? { linkedin_url: p.linkedin } : named(p) ? { first_name: p.firstName, last_name: p.lastName, ...(p.domain ? { domain: domainOf(p.domain) } : { organization_name: p.company }) } : null;
     return by && { provider: "apollo", endpoint: "/people/match", query: by, maxCost: cost(0.026), pick: (o) => {
       if (!o || !("person" in o)) unreadable(o, "person");
       const m = o.person;
-      return m?.email && !/not_unlocked/.test(m.email) ? clean({ email: m.email, status: m.email_status === "verified" ? "ok" : undefined, title: m.title, company: m.organization?.name, domain: m.organization?.primary_domain, linkedin: m.linkedin_url }) : null;
+      return m?.email && !/not_unlocked/.test(m.email) ? clean({ email: m.email, status: m.email_status === "verified" ? "ok" : undefined, name: m.name, title: m.title, company: m.organization?.name, domain: m.organization?.primary_domain, linkedin: m.linkedin_url }) : null;
     } };
   },
 };

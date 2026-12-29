@@ -1,8 +1,8 @@
-// Terminal access to the cloud tables (run with `graphed exec --project <slug> -- node cli.mjs …`).
-// The web service's worker does the work; this only reads and writes rows in Postgres.
+// Terminal access to the tables, for a scheduled job or a local database. A deployed app is driven over its HTTP API
+// (`shared/web/app.mjs call`). The web server's worker does the work; this only reads and writes rows in Postgres.
 //
 //   node cli.mjs tables                         list tables
-//   node cli.mjs columns <table>                columns with progress + credits
+//   node cli.mjs columns <table>                columns with progress + cost
 //   node cli.mjs status <table>                 same, plus the latest lead searches
 //   node cli.mjs csv <table>                    CSV to stdout
 //   node cli.mjs import <table|new:Name> <file> import a CSV file (path inside the container: pipe with -)
@@ -65,11 +65,11 @@ try {
     const stats = new Map((await q(
       `SELECT column_id, count(*) FILTER (WHERE status='queued')::int q, count(*) FILTER (WHERE status='running')::int r,
               count(*) FILTER (WHERE status='error')::int e, count(*) FILTER (WHERE status='done' AND coalesce(display,'')<>'')::int f,
-              coalesce(sum(credits),0)::float cr
+              coalesce(sum(usd),0)::float usd
        FROM cells WHERE column_id IN (SELECT id FROM columns WHERE table_id = $1) GROUP BY column_id`, [id])).map((s) => [s.column_id, s]));
     for (const c of await columnsOf(id)) {
-      const s = stats.get(c.id) || { q: 0, r: 0, e: 0, f: 0, cr: 0 };
-      out(`${c.id}\t${c.type}\t${c.name}\tfilled ${s.f}  queued ${s.q}  running ${s.r}  errors ${s.e}  credits ${s.cr.toFixed(2)}  (≈${estimate(c)}/row)${c.auto_run ? "  auto" : ""}`);
+      const s = stats.get(c.id) || { q: 0, r: 0, e: 0, f: 0, usd: 0 };
+      out(`${c.id}\t${c.type}\t${c.name}\tfilled ${s.f}  queued ${s.q}  running ${s.r}  errors ${s.e}  spent $${s.usd.toFixed(3)}  (≈$${estimate(c)}/row)${c.auto_run ? "  auto" : ""}`);
     }
     if (cmd === "status") {
       for (const s of await q("SELECT id, source, status, added, error FROM sources WHERE table_id = $1 ORDER BY id DESC LIMIT 5", [id]))
@@ -100,7 +100,7 @@ try {
     if (!sourceById[b]) throw new Error(`unknown source ${b}`);
     const id = await tableRef(a);
     const sourceId = await queueSource(id, b, stringFields(c, "lead search input"));
-    out(`table ${id}: queued ${b} as source ${sourceId}. Rows appear when the web worker finishes.`);
+    out(`table ${id}: queued ${b} as source ${sourceId}. Rows appear when the web server's worker finishes.`);
   } else if (cmd === "column") {
     const id = await tableId(a);
     const type = b || "text";

@@ -37,7 +37,7 @@ export interface CellsTable {
   error: string | null;
   attempt: Generated<number>;
   billed_attempt: Generated<number>;
-  credits: Generated<number>;
+  usd: Generated<number>;
   rerun: Generated<boolean>;
   updated_at: Generated<Date>;
   heartbeat_at: Date | null;
@@ -51,7 +51,7 @@ export interface SourcesTable {
   status: Generated<string>;
   error: string | null;
   added: Generated<number>;
-  credits: Generated<number>;
+  usd: Generated<number>;
   created_at: Generated<Date>;
   heartbeat_at: Date | null;
 }

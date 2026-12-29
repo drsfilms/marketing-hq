@@ -8,7 +8,7 @@ export type Stats = {
   running: number;
   errors: number;
   filled: number;
-  credits: number;
+  usd: number;
 };
 
 export type ColumnConfig = {
@@ -16,7 +16,7 @@ export type ColumnConfig = {
   preset?: string;
   tool?: string;
   body?: string;
-  rate?: number;
+  maxUsd?: number | string;
   pick?: string;
   inputs?: Record<string, string>;
   kind?: string;
@@ -40,6 +40,7 @@ export type Column = {
   position: number;
   auto_run: boolean;
   perRow: number;
+  maxPerRow: number;
   config: ColumnConfig;
   stats: Stats;
 };
@@ -78,7 +79,10 @@ export type Preset = {
   category: string;
   kind?: string;
   tool?: string;
+  /** US dollars per row: the usual price, the most it can be, and the most as a waterfall step. */
   rate: number;
+  limit: number;
+  stepLimit: number;
   local?: boolean;
   pick?: string[];
   inputs: PresetInput[];
@@ -89,7 +93,9 @@ export type LeadSource = {
   id: string;
   name: string;
   desc: string;
+  /** US dollars: the usual price of one person or search, and the most it can be. */
   rate: number;
+  maxRate: number;
   rateUnit: string;
   inputs: { key: string; label: string; default?: string }[];
   columns: Record<string, string>;
@@ -102,7 +108,6 @@ export type Meta = {
   sources: LeadSource[];
   models: ModelOption[];
   defaultModel: string;
-  slug: string;
   agentPrompt: string;
 };
 
@@ -112,7 +117,7 @@ export type SourceRun = {
   status: string;
   error: string | null;
   added: number;
-  credits: number;
+  usd: number;
 };
 
 export type CellPath = { path: string; list?: boolean; value?: Json };
@@ -121,7 +126,7 @@ export type CellDetail = {
   display?: string;
   status?: string;
   error?: string;
-  credits?: number;
+  usd?: number;
   value?: Json;
   paths?: CellPath[];
 };
