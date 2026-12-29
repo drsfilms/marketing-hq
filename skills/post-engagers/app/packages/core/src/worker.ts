@@ -1,31 +1,27 @@
 // Background worker: one job at a time. Stages run in order and the job row records which
-// stage is done, so a restart (deploy, crash) resumes where it stopped. Every Graphed Tools call
+// stage is done, so a restart (deploy, crash) resumes where it stopped. Every Monid call
 // carries an idempotency key, so a resumed stage replays finished runs instead of paying again.
 // Scrape pages and profile batches commit their rows together with that progress, so a replay
-// does not add people, comments, or credits a second time.
+// does not add people, comments, or cost a second time.
 //
-//   reactions → comments → profiles (harvest) → emails (waterfall + Million Verifier) → done
+//   reactions → comments → profiles → emails (waterfall + Hunter verifier) → done
 import { coreEnv, numberEnv } from "./config";
 import { pool, refreshCounts, instanceId, saveScrapePage, profileBatchKey, PROFILE_BATCH, withTx, type JobRow } from "./store";
-import { graphed, tool, TOOLS, RATES } from "./tools";
+import { itemsOf, pool as lanes, tool, TOOLS, RATES, WIDTH, type Spend } from "./tools";
 import { emailWaterfall, enrichPeople } from "./enrich";
-import { parseReactions, reactionsTotal, parseComments, commentsSummary, flattenProfile } from "./parse";
+import { parseReactions, parseComments, flattenProfile } from "./parse";
 
 export { RATES, emailWaterfall };
 
-const PAGE = 100;
-const MAX_PAGES = 100; // 10k reactions / 10k comments per post
-const PARALLEL = 4;
+// The most each endpoint returns for one post. It has no second page, so a bigger post is cut here.
+export const ENGAGEMENT_CAP = 100;
+const BATCHES_AT_ONCE = 2;
 
 const STAGES = ["queued", "reactions", "comments", "profiles", "emails", "done"];
 const after = (job: JobRow, stage: string) => STAGES.indexOf(job.stage) >= STAGES.indexOf(stage);
 
 function refreshDays(): number {
   return numberEnv(coreEnv().PROFILE_REFRESH_DAYS, 30);
-}
-
-function harvestEmail(): boolean {
-  return emailWaterfall().includes("harvest");
 }
 
 const setJob = (id: number, fields: Record<string, unknown>) => {
@@ -35,35 +31,20 @@ const setJob = (id: number, fields: Record<string, unknown>) => {
     [id, ...keys.map((k) => fields[k])],
   );
 };
+// The `credits` column holds US dollars.
 const addCredits = (id: number, n: number) => pool.query("UPDATE jobs SET credits = credits + $2 WHERE id = $1", [id, n]);
 
-async function scrapeReactions(job: JobRow, key: string): Promise<void> {
-  for (let page = Number(job.reactions_page || 0) + 1; page <= MAX_PAGES; page++) {
-    const items = await tool(TOOLS.reactions, { post_urls: [job.post_url], page_number: page, reaction_type: "ALL", limit: PAGE }, `${key}-r${page}`);
-    const rows = parseReactions(items);
-    const raw = (items || []).filter((it: { reactor?: unknown }) => it && it.reactor).length;
-    const total = reactionsTotal(items);
-    await saveScrapePage(job.id, { kind: "reaction", rows, raw, credits: raw * RATES.engagement, page, total });
-    job.reactions_page = page;
-    await refreshCounts(job.id);
-    if (raw < PAGE || (total != null && page * PAGE >= total)) break;
-  }
-}
-
-async function scrapeComments(job: JobRow, key: string): Promise<void> {
-  for (let page = Number(job.comments_page || 0) + 1; page <= MAX_PAGES; page++) {
-    const items = await tool(TOOLS.comments, { postIds: [job.post_url], page_number: page, limit: PAGE }, `${key}-c${page}`);
-    const rows = parseComments(items);
-    const sum = commentsSummary(items);
-    await saveScrapePage(job.id, {
-      kind: "comment", rows, raw: rows.length, credits: rows.length * RATES.engagement, page,
-      total: sum && sum.totalComments != null ? sum.totalComments : null,
-    });
-    job.comments_page = page;
-    await refreshCounts(job.id);
-    const got = sum ? Number(sum.commentsExtracted || 0) : rows.filter((r: { isReply?: boolean }) => !r.isReply).length;
-    if (got < PAGE) break;
-  }
+async function scrapeEngagement(job: JobRow, key: string, kind: "reaction" | "comment"): Promise<void> {
+  if (Number(kind === "reaction" ? job.reactions_page : job.comments_page) > 0) return; // saved before a restart
+  const t = kind === "reaction" ? TOOLS.reactions : TOOLS.comments;
+  const spend: Spend = { usd: 0 };
+  const answer = await tool(t, { body: { url: job.post_url, limit: ENGAGEMENT_CAP } }, `${key}-${kind}`, spend)
+    .catch(async (e) => { await addCredits(job.id, spend.usd); throw e; });
+  if (answer === null) throw new Error("LinkedIn has no public post at this URL.");
+  const items = itemsOf(answer, t);
+  const rows = kind === "reaction" ? parseReactions(items) : parseComments(items);
+  await saveScrapePage(job.id, { kind, rows, raw: items.length, credits: spend.usd, page: 1, total: null });
+  await refreshCounts(job.id);
 }
 
 export interface ProfileBatch {
@@ -124,19 +105,17 @@ function asTextArray(value: unknown): string[] {
   return [];
 }
 
-// Save every profile in the batch, then mark the batch done and add its credits.
-// Either all of that commits, or the batch stays open and the credits are not counted.
-export async function applyProfileBatch(jobId: number, batch: ProfileBatch, items: Array<Record<string, unknown>> | null): Promise<void> {
+// Save every profile in the batch, then mark the batch done and add its cost.
+// Either all of that commits, or the batch stays open and the cost is not counted.
+export async function applyProfileBatch(jobId: number, batch: ProfileBatch, items: Array<Record<string, unknown>>, usd: number): Promise<void> {
   const ids = asTextArray(batch.urns);
-  const rate = harvestEmail() ? RATES.profileEmail : RATES.profile;
   await withTx(async (client) => {
     const seen = new Set<string>();
-    for (const x of items || []) {
-      const original = x.originalQuery as { profileId?: string } | undefined;
-      const urn = (x.id as string | undefined) || original?.profileId;
-      if (!urn || !ids.includes(urn)) continue;
+    for (const x of items) {
+      const urn = x.id as string;
+      if (!ids.includes(urn)) continue;
       seen.add(urn);
-      const p = flattenProfile({ ...x, id: urn });
+      const p = flattenProfile(x);
       await client.query(
         `UPDATE people SET data = $2::jsonb, name = COALESCE(NULLIF($3,''), name),
            headline = COALESCE(NULLIF($4,''), headline), profile_url = COALESCE(NULLIF($5,''), profile_url),
@@ -150,42 +129,22 @@ export async function applyProfileBatch(jobId: number, batch: ProfileBatch, item
     const { rowCount } = await client.query(
       "UPDATE profile_batches SET done = true WHERE job_id = $1 AND batch_key = $2 AND NOT done",
       [jobId, batch.batch_key]);
-    if (rowCount) await client.query("UPDATE jobs SET credits = credits + $2, heartbeat_at = now() WHERE id = $1", [jobId, seen.size * rate]);
+    if (rowCount) await client.query("UPDATE jobs SET credits = credits + $2, heartbeat_at = now() WHERE id = $1", [jobId, usd]);
   });
   await refreshCounts(jobId);
 }
 
-// Stop handing out more work after the first failure, and wait for the batches
-// already running before the caller marks the job failed.
-export async function runLanes<T>(items: T[], width: number, fn: (item: T) => Promise<void>): Promise<void> {
-  let next = 0;
-  let failed = false;
-  let error: unknown;
-  const lane = async () => {
-    while (true) {
-      if (failed) return;
-      const i = next++;
-      if (i >= items.length) return;
-      try {
-        await fn(items[i]);
-      } catch (e) {
-        failed = true;
-        error ??= e;
-        return;
-      }
-    }
-  };
-  const n = Math.min(width, items.length);
-  if (n > 0) await Promise.all(Array.from({ length: n }, lane));
-  if (failed) throw error;
-}
-
 async function scrapeProfiles(job: JobRow, key: string): Promise<void> {
-  const batches = await planProfileBatches(job);
-  const mode = harvestEmail() ? "Profile details + email search ($10 per 1k)" : "Profile details no email ($4 per 1k)";
-  await runLanes(batches, PARALLEL, async (batch) => {
-    const items = await tool(TOOLS.profiles, { profileScraperMode: mode, profileIds: batch.urns }, `${key}-p${batch.batch_key}`);
-    await applyProfileBatch(job.id, batch, items);
+  await lanes(await planProfileBatches(job), BATCHES_AT_ONCE, async (batch) => {
+    const { rows } = await pool.query<{ urn: string; profile_url: string | null }>("SELECT urn, profile_url FROM people WHERE urn = ANY($1)", [batch.urns]);
+    const spend: Spend = { usd: 0 };
+    const items: Array<Record<string, unknown>> = [];
+    await lanes(rows, WIDTH, async (p) => {
+      const url = p.profile_url || `https://www.linkedin.com/in/${p.urn}`;
+      const profile = await tool(TOOLS.profile, { body: { url } }, `${key}-p-${p.urn}`, spend);
+      if (profile?.firstName) items.push({ ...profile, id: p.urn });
+    }).catch(async (e) => { await addCredits(job.id, spend.usd); throw e; });
+    await applyProfileBatch(job.id, batch, items, spend.usd);
   });
 }
 
@@ -196,28 +155,31 @@ async function findEmails(job: JobRow, key: string): Promise<void> {
        WHERE jp.job_id = $1 AND p.profiled_at IS NOT NULL AND p.enriched_at IS NULL
        ORDER BY jp.commented DESC, p.urn LIMIT 50`, [job.id]);
     if (!rows.length) break;
-    const credits = await enrichPeople(rows, `${key}-e`, async (urn: string, r: { email?: string; source?: string | null; verify?: string | null; tried?: unknown; firmo?: Record<string, unknown> }) => {
-      const domain = r.email && !/@(gmail|googlemail|yahoo|hotmail|outlook|live|icloud|me|aol|proton|protonmail)\./i.test(r.email) ? r.email.split("@")[1] : null;
-      await pool.query(
-        `UPDATE people SET email = NULLIF($2,''), email_source = $3, email_verify = $4, enrich = $5::jsonb,
-           data = data || $6::jsonb || CASE WHEN $7::text IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('companyDomain', $7::text) END,
-           enriched_at = now(), updated_at = now()
-         WHERE urn = $1`,
-        [urn, r.email ?? "", r.source ?? null, r.verify ?? null, JSON.stringify(r.tried ?? {}), JSON.stringify(r.firmo ?? {}), domain]);
-    });
-    await addCredits(job.id, credits);
+    const spend: Spend = { usd: 0 };
+    try {
+      await enrichPeople(rows, `${key}-e`, spend, async (urn: string, r: { email: string; source: string | null; verify: string | null; tried: unknown; firmo: Record<string, unknown> }) => {
+        await pool.query(
+          `UPDATE people SET email = NULLIF($2,''), email_source = $3, email_verify = $4, enrich = $5::jsonb,
+             data = data || $6::jsonb,
+             enriched_at = now(), updated_at = now()
+           WHERE urn = $1`,
+          [urn, r.email, r.source, r.verify, JSON.stringify(r.tried), JSON.stringify(r.firmo)]);
+      });
+    } finally {
+      await addCredits(job.id, spend.usd); // also what was spent before a failure
+    }
     await refreshCounts(job.id);
   }
 }
 
-async function runJob(job: JobRow): Promise<void> {
+export async function runJob(job: JobRow): Promise<void> {
   const key = `pe-${instanceId}-${job.post_id}-j${job.id}-a${job.attempt}`;
   const beat = setInterval(() => pool.query("UPDATE jobs SET heartbeat_at = now() WHERE id = $1", [job.id]).catch(() => {}), 30_000);
   const next = async (stage: string) => { await setJob(job.id, { stage }); job.stage = stage; };
   try {
     if (!after(job, "reactions")) await next("reactions");
-    if (job.stage === "reactions") { await scrapeReactions(job, key); await next("comments"); }
-    if (job.stage === "comments") { await scrapeComments(job, key); await next("profiles"); }
+    if (job.stage === "reactions") { await scrapeEngagement(job, key, "reaction"); await next("comments"); }
+    if (job.stage === "comments") { await scrapeEngagement(job, key, "comment"); await next("profiles"); }
     if (job.stage === "profiles") { await scrapeProfiles(job, key); await next("emails"); }
     if (job.stage === "emails") { await findEmails(job, key); }
     await refreshCounts(job.id);
@@ -232,7 +194,7 @@ async function runJob(job: JobRow): Promise<void> {
   }
 }
 
-async function claim(): Promise<JobRow | undefined> {
+export async function claim(): Promise<JobRow | undefined> {
   const { rows } = await pool.query<JobRow>(
     `UPDATE jobs SET status = 'running', started_at = COALESCE(started_at, now()), heartbeat_at = now()
      WHERE id = (SELECT id FROM jobs
@@ -242,8 +204,13 @@ async function claim(): Promise<JobRow | undefined> {
   return rows[0];
 }
 
+// Asked by the Worker in front of the app (`busy` in app.json): true keeps the container from going to sleep.
+export async function jobsWaiting(): Promise<boolean> {
+  const { rows } = await pool.query("SELECT 1 FROM jobs WHERE status IN ('queued', 'running') LIMIT 1");
+  return rows.length > 0;
+}
+
 export function startWorker(): void {
-  if (!graphed.isConfigured()) console.warn("Graphed credentials missing: jobs will fail. Run under `graphed dev run` locally.");
   let busy = false;
   const tick = async () => {
     if (busy) return;

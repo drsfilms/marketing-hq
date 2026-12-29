@@ -1,6 +1,6 @@
 // @ts-nocheck
-// Pure parsing helpers: Graphed Tools output → engager rows and flat person records.
-// No I/O here, so test.mjs can run it against saved tool output.
+// Pure parsing helpers: provider answers → engager rows and flat person records. No I/O here.
+// Field names follow the output notes of Monid's inspect for the AnyAPI LinkedIn endpoints.
 
 // LinkedIn post URL → canonical post URL the scrapers accept. Accepts
 // linkedin.com/posts/<slug>-activity-<id>-xxxx, feed/update/urn:li:activity:<id>,
@@ -15,54 +15,40 @@ export function parsePostUrl(input) {
   try { path = decodeURIComponent(u.pathname); } catch { return null; }
   let m = path.match(/urn:li:(activity|ugcPost|share):(\d{16,22})/);
   if (m) return { postId: m[2], url: `https://www.linkedin.com/feed/update/urn:li:${m[1]}:${m[2]}/` };
-  m = path.match(/activity-(\d{16,22})/);
+  m = path.match(/(?:activity|ugcPost|share)-(\d{16,22})/i);
   if (m) return { postId: m[1], url: `https://www.linkedin.com${u.pathname}` };
   return null;
 }
 
 const clean = (u) => String(u || "").split("?")[0].replace(/\/$/, "");
 
-// Reactions actor rows → [{ urn, name, headline, profileUrl, reactionType }]
+const isPerson = (url) => /linkedin\.com\/in\//.test(url); // company pages react and comment too; skip them
+
+// Reactions → [{ urn, name, headline, profileUrl, reactionType }]
 export function parseReactions(items) {
   const out = [];
-  for (const it of items || []) {
-    const r = it && it.reactor;
-    if (!r || !r.urn) continue;
-    const url = clean(r.profile_url);
-    if (!/linkedin\.com\/in\//.test(url)) continue; // company pages react too; skip them
-    out.push({ urn: r.urn, name: r.name || "", headline: r.headline || "", profileUrl: url, reactionType: it.reaction_type || "LIKE" });
+  for (const it of items) {
+    const a = it?.actor;
+    const url = clean(a?.linkedinUrl);
+    if (!a?.id || !isPerson(url)) continue;
+    out.push({ urn: String(a.id), name: a.name || "", headline: a.position || "", profileUrl: url, reactionType: it.reactionType || "LIKE" });
   }
   return out;
 }
 
-export function reactionsTotal(items) {
-  for (const it of items || []) if (it && it._metadata && it._metadata.total_reactions != null) return Number(it._metadata.total_reactions);
-  return null;
-}
-
-// Comments actor rows → [{ urn, name, headline, profileUrl, comment, commentUrl, isReply }]
-// Includes nested replies. The last row is a summary object with no author.
+// Comments → [{ urn, name, headline, profileUrl, comment, commentUrl }]. Replies are not in this answer.
 export function parseComments(items) {
   const out = [];
-  const add = (c, isReply) => {
-    const a = c && c.author;
-    if (!a || !a.profile_id) return;
+  for (const it of items) {
+    const a = it?.actor;
+    const url = clean(a?.linkedinUrl);
+    if (!a?.id || !isPerson(url)) continue;
     out.push({
-      urn: a.profile_id, name: a.name || "", headline: a.headline || "", profileUrl: clean(a.profile_url),
-      comment: String(c.text || "").slice(0, 2000), commentUrl: c.comment_url || "", isReply,
+      urn: String(a.id), name: a.name || "", headline: a.position || "", profileUrl: url,
+      comment: String(it.commentary || "").slice(0, 2000), commentUrl: it.url || "",
     });
-  };
-  for (const it of items || []) {
-    if (!it || !it.author) continue;
-    add(it, false);
-    for (const r of it.replies || []) add(r, true);
   }
   return out;
-}
-
-export function commentsSummary(items) {
-  for (const it of items || []) if (it && it.summary) return it.summary;
-  return null;
 }
 
 // Seniority + function from a job title. Rough rules; good enough to filter on.
@@ -95,24 +81,22 @@ export function functionOf(title) {
   return "";
 }
 
-const FREE = /@(gmail|googlemail|yahoo|hotmail|outlook|live|icloud|me|aol|proton|protonmail|gmx|yandex|mail|zoho)\./i;
+const hostOf = (site) => {
+  const text = typeof site === "string" ? site : site?.url || site?.link || site?.website || "";
+  try { return new URL(/^https?:/i.test(text) ? text : `https://${text}`).hostname.replace(/^www\./, ""); } catch { return ""; }
+};
+const nameOf = (x) => String((typeof x === "string" ? x : x?.name || x?.language) || "").trim();
 
-// harvestapi~linkedin-profile-scraper row → flat person record (what the table and CSV show).
+// LinkedIn profile → flat person record (what the table and CSV show). `id` is the member id the app asked for.
 export function flattenProfile(x) {
-  const cur = (x.currentPosition && x.currentPosition[0]) || (x.experience && x.experience[0]) || {};
-  const loc = x.location || {};
-  const parsed = loc.parsed || {};
-  const emails = Array.isArray(x.emails) ? x.emails : [];
-  const best = emails.find((e) => e.status === "valid") || emails[0] || null;
-  const email = best ? String(best.email || "").toLowerCase() : "";
-  const site = (x.companyWebsites || []).map((w) => w.domain).find(Boolean) || "";
-  const domain = email && !FREE.test(email) ? email.split("@")[1] : site;
+  const cur = x.currentPosition?.[0] || x.experience?.[0] || {};
   const title = cur.position || "";
-  const span = (e) => [e.startDate && e.startDate.text, e.endDate && e.endDate.text].filter(Boolean).join(" – ");
+  const span = (e) => [e.startDate, e.endDate].filter(Boolean).join(" – ");
+  const place = typeof x.location === "string" ? x.location : "";
   return {
     urn: x.id,
     publicId: x.publicIdentifier || "",
-    profileUrl: x.linkedinUrl || (x.publicIdentifier ? `https://www.linkedin.com/in/${x.publicIdentifier}` : ""),
+    profileUrl: clean(x.url) || (x.publicIdentifier ? `https://www.linkedin.com/in/${x.publicIdentifier}` : ""),
     name: `${x.firstName || ""} ${x.lastName || ""}`.replace(/\s+/g, " ").trim(),
     firstName: String(x.firstName || "").trim(),
     lastName: String(x.lastName || "").trim(),
@@ -120,16 +104,16 @@ export function flattenProfile(x) {
     title,
     company: cur.companyName || "",
     companyLinkedin: cur.companyLinkedinUrl || "",
-    companyDomain: domain || "",
-    companySite: site,
-    industry: (x.industry && (x.industry.name || x.industry)) || "",
+    companyDomain: "", // filled by the email search
+    companySite: (x.websites || []).map(hostOf).find(Boolean) || "",
+    industry: nameOf(x.industry),
     seniority: seniorityOf(title),
     jobFunction: functionOf(title || x.headline),
-    location: loc.linkedinText || parsed.text || "",
-    city: parsed.city || "",
-    state: parsed.state || "",
-    country: parsed.country || "",
-    countryCode: loc.countryCode || parsed.countryCode || "",
+    location: place || [x.city, x.state, x.country].filter(Boolean).join(", "),
+    city: x.city || "",
+    state: x.state || "",
+    country: x.country || "",
+    countryCode: x.countryCode || "",
     followers: x.followerCount ?? null,
     connections: x.connectionsCount ?? null,
     openToWork: !!x.openToWork,
@@ -137,14 +121,10 @@ export function flattenProfile(x) {
     premium: !!x.premium,
     about: String(x.about || "").slice(0, 2000),
     experience: (x.experience || []).slice(0, 5).map((e) => `${e.position || ""} @ ${e.companyName || ""}${span(e) ? ` (${span(e)})` : ""}`).join("; "),
-    education: (x.education || []).slice(0, 3).map((e) => [[e.degree, e.fieldOfStudy].filter(Boolean).join(", "), e.schoolName].filter(Boolean).join(" @ ")).join("; "),
-    skills: (x.skills || []).slice(0, 15).map((s) => s.name).filter(Boolean).join(", "),
-    languages: (x.languages || []).map((l) => String(l.name || "").trim()).filter(Boolean).join(", "),
-    photo: x.photo || (x.profilePicture && x.profilePicture.url) || "",
-    email,
-    emailStatus: best ? best.status || "" : "",
-    emailQuality: best && best.qualityScore != null ? best.qualityScore : null,
-    emailCatchAll: best ? !!best.catchAllDomain : false,
+    education: (x.education || []).slice(0, 3).map((e) => [[e.degree, e.fieldOfStudy].filter(Boolean).join(", "), e.school].filter(Boolean).join(" @ ")).join("; "),
+    skills: (x.skills || []).slice(0, 15).map(nameOf).filter(Boolean).join(", "),
+    languages: (x.languages || []).map(nameOf).filter(Boolean).join(", "),
+    photo: x.photo || "",
   };
 }
 

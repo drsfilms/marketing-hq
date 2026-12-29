@@ -1,16 +1,16 @@
+import { writeFileSync } from "node:fs";
 import { coreEnv, numberEnv } from "./config";
 import { pool, migrate } from "./index";
 import { listPeople, insertManualJob, type JobRow } from "./store";
 import { parsePostUrl, toCsv } from "./parse";
 import { personRow, COLUMNS } from "./rows";
 import { checkProfile, checkDue, parseUsername, type TrackedProfile } from "./tracker";
-import { putObject } from "./storage";
 
 const args = process.argv.slice(2);
 const flag = (n: string, d?: string) => { const i = args.indexOf(`--${n}`); return i >= 0 ? args[i + 1] : d; };
 
 function line(j: JobRow): string {
-  return `#${j.id}  ${j.status.padEnd(7)} ${j.stage.padEnd(9)} engagements ${j.engagements}  people ${j.unique_people} (new ${j.new_people})  profiles ${j.profiles}  emails ${j.emails} (verified ${j.verified})  ≈${Number(j.credits).toFixed(0)} credits  ${j.source}  ${j.post_url}${j.error ? `\n    error: ${j.error}` : ""}`;
+  return `#${j.id}  ${j.status.padEnd(7)} ${j.stage.padEnd(9)} engagements ${j.engagements}  people ${j.unique_people} (new ${j.new_people})  profiles ${j.profiles}  emails ${j.emails} (verified ${j.verified})  $${Number(j.credits).toFixed(2)}  ${j.source}  ${j.post_url}${j.error ? `\n    error: ${j.error}` : ""}`;
 }
 function tline(t: TrackedProfile): string {
   const checked = t.last_checked_at ? new Date(t.last_checked_at).toISOString().slice(0, 16) : "never";
@@ -23,7 +23,7 @@ try {
   if (cmd === "add") {
     const post = parsePostUrl(sub);
     if (!post) throw new Error(`Not a LinkedIn post URL: ${sub}`);
-    const j = await insertManualJob(post.url, post.postId, Number(flag("cap", String(numberEnv(coreEnv().MAX_PROFILES_PER_JOB, 1000)))));
+    const j = await insertManualJob(post.url, post.postId, Number(flag("cap", String(numberEnv(coreEnv().MAX_PROFILES_PER_JOB, 50)))));
     console.log(line(j));
   } else if (cmd === "status") {
     const { rows } = sub
@@ -36,7 +36,7 @@ try {
     const { rows } = await pool.query<TrackedProfile>(
       `INSERT INTO tracked_profiles (username, backfill_days, max_profiles) VALUES ($1,$2,$3)
        ON CONFLICT (username) DO UPDATE SET active = true RETURNING *`,
-      [username, Number(flag("backfill", "7")), Number(flag("cap", "1000"))]);
+      [username, Number(flag("backfill", "7")), Number(flag("cap", String(numberEnv(coreEnv().MAX_PROFILES_PER_JOB, 50))))]);
     const t = rows[0];
     console.log(tline(t));
     console.log(await checkProfile(t));
@@ -54,14 +54,14 @@ try {
     const { rows } = await pool.query<TrackedProfile>("UPDATE tracked_profiles SET active = $2 WHERE id = $1 RETURNING *", [Number(arg), sub === "on"]);
     console.log(rows[0] ? tline(rows[0]) : `No tracked profile ${arg}`);
   } else if (cmd === "export") {
-    const key = flag("key");
-    if (!key) throw new Error("--key <storage key> is required, e.g. --key exports/job-1.csv");
+    const file = flag("out");
+    if (!file) throw new Error("--out <file.csv> is required");
     const rows = await listPeople(sub === "all" ? null : Number(sub), {
       sinceDays: Number(flag("since", "0")) || null, trackedId: Number(flag("tracked", "0")) || null });
-    await putObject(key, toCsv(rows.map(personRow), COLUMNS), "text/csv; charset=utf-8");
-    console.log(`EXPORTED ${rows.length} people → ${key}`);
+    writeFileSync(file, toCsv(rows.map(personRow), COLUMNS));
+    console.log(`${rows.length} people → ${file}`);
   } else {
-    console.log("usage: add <post-url> | status [id] | track add|list|check|on|off | export <id|all> --key <key>");
+    console.log("usage: add <post-url> | status [id] | track add|list|check|on|off | export <id|all> --out <file.csv>");
   }
 } finally {
   await pool.end();

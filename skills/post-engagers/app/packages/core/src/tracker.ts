@@ -5,10 +5,8 @@
 // engagement is in. Called by the daily "track" cron and by "Check now" in the UI.
 import { coreEnv, numberEnv } from "./config";
 import { pool, instanceId, queueTrackedJob } from "./store";
-import { tool, TOOLS } from "./tools";
+import { itemsOf, tool, TOOLS, type Spend } from "./tools";
 import { parsePostUrl } from "./parse";
-
-const POSTS_PER_CHECK = 20;
 
 export interface TrackedProfile {
   id: number;
@@ -33,12 +31,11 @@ export function parseUsername(input: string): string | null {
   return /^[a-z0-9][a-z0-9\-_%.]{1,99}$/i.test(u) && !u.startsWith("acoa") ? u : null;
 }
 
-const MAX_POST_PAGES = 15;
+const MAX_POST_PAGES = 6; // 50 posts each
 
-// Another page exists when this page was full and its oldest post is still inside the window.
-export function morePostPages(oldest: Date | null, count: number, since: Date, pageSize: number): boolean {
-  if (count < pageSize || !oldest) return false;
-  return oldest >= since;
+// Read on when there is another page and this one's oldest post is still inside the window.
+export function morePostPages(oldest: Date | null, cursor: string | null | undefined, since: Date): boolean {
+  return !!cursor && !!oldest && oldest >= since;
 }
 
 // The first check walks back through the backfill. After that, fetched_at is the
@@ -52,9 +49,15 @@ export function fetchSince(createdAt: Date, backfillDays: number, fetchedAt: Dat
   return recent > backfill ? recent : backfill;
 }
 
-function postedAtOf(it: { posted_at?: { timestamp?: string | number } }): Date | null {
-  return it.posted_at && it.posted_at.timestamp ? new Date(it.posted_at.timestamp) : null;
+interface FeedPost {
+  id?: string; url?: string; text?: string; type?: string;
+  author?: { handle?: string; name?: string; headline?: string };
+  engagement?: { reactions?: number; comments?: number };
+  createdUtc?: number; // seconds
 }
+
+const postedAtOf = (it: FeedPost): Date | null => (it.createdUtc ? new Date(it.createdUtc * 1000) : null);
+const byAuthor = (it: FeedPost, username: string) => String(it.author?.handle || "").toLowerCase() === username;
 
 // Posts saved while they were too new have no job yet. Once they are old enough,
 // queue them even if a later check no longer returns them on the first page.
@@ -75,7 +78,7 @@ export async function queueSavedPosts(tp: TrackedProfile, minAgeHours: number): 
   return queued;
 }
 
-export async function checkProfile(tp: TrackedProfile): Promise<{ username: string; posts?: number; queued?: number; error?: string }> {
+export async function checkProfile(tp: TrackedProfile): Promise<{ username: string; posts?: number; queued?: number; usd?: number; error?: string }> {
   const day = new Date().toISOString().slice(0, 13);
   const minAgeHours = numberEnv(coreEnv().TRACK_MIN_AGE_HOURS, 20);
   try {
@@ -85,52 +88,50 @@ export async function checkProfile(tp: TrackedProfile): Promise<{ username: stri
       tp.fetched_at ? new Date(tp.fetched_at) : null,
       minAgeHours,
     );
-    const items: Array<Record<string, any>> = [];
+    const posts = new Map<string, FeedPost>(); // pages can overlap
+    const spend: Spend = { usd: 0 };
+    let cursor: string | null | undefined;
     for (let page = 1; page <= MAX_POST_PAGES; page++) {
-      const pageItems: Array<{
-        url?: string; text?: string; post_type?: string;
-        author?: { username?: string; first_name?: string; last_name?: string; headline?: string };
-        urn?: { activity_urn?: string };
-        stats?: { total_reactions?: number; comments?: number };
-        posted_at?: { timestamp?: string | number };
-      }> = await tool(TOOLS.profilePosts, { username: tp.username, limit: POSTS_PER_CHECK, page_number: page },
-        `pe-${instanceId}-tp${tp.id}-${day}-p${page}`) || [];
-      items.push(...pageItems);
-      const dated = pageItems.map(postedAtOf).filter((d): d is Date => d instanceof Date && !Number.isNaN(d.getTime()));
-      const oldest = dated.length ? new Date(Math.min(...dated.map((d) => d.getTime()))) : null;
-      if (!morePostPages(oldest, pageItems.length, since, POSTS_PER_CHECK)) break;
+      const answer = await tool(TOOLS.profilePosts,
+        { body: { url: `https://www.linkedin.com/in/${encodeURIComponent(tp.username)}`, includeReposts: false, ...(cursor && { cursor }) } },
+        `pe-${instanceId}-tp${tp.id}-${day}-p${page}`, spend);
+      if (answer === null) throw new Error("LinkedIn has no public profile with this name.");
+      const before = posts.size;
+      const found: FeedPost[] = itemsOf(answer, TOOLS.profilePosts);
+      for (const it of found) posts.set(String(it.id || it.url), it);
+      const times = found.map((it) => postedAtOf(it)?.getTime()).filter((t): t is number => !!t);
+      cursor = answer.nextCursor;
+      if (posts.size === before || !morePostPages(times.length ? new Date(Math.min(...times)) : null, cursor, since)) break;
     }
+    const items = [...posts.values()];
     let queued = 0, seen = 0;
     for (const it of items) {
-      if (!it || !it.url) continue;
-      const author = it.author || {};
-      if (author.username && String(author.username).toLowerCase() !== tp.username) continue;
-      const post = parsePostUrl(it.url) || (it.urn && it.urn.activity_urn ? parsePostUrl(it.urn.activity_urn) : null);
+      if (it.author?.handle && !byAuthor(it, tp.username)) continue;
+      const post = parsePostUrl(it.url) || parsePostUrl(String(it.id || "").match(/\d{16,22}/)?.[0]);
       if (!post) continue;
       const postedAt = postedAtOf(it);
       if (!postedAt || postedAt < since) continue;
       seen++;
-      const st = it.stats || {};
       const { rows } = await pool.query(
         `INSERT INTO posts (post_id, tracked_id, url, posted_at, post_type, snippet, reactions, comments)
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
          ON CONFLICT (post_id) DO UPDATE SET reactions = EXCLUDED.reactions, comments = EXCLUDED.comments,
            tracked_id = COALESCE(posts.tracked_id, EXCLUDED.tracked_id)
          RETURNING *`,
-        [post.postId, tp.id, post.url, postedAt, it.post_type || null, String(it.text || "").slice(0, 280),
-         st.total_reactions ?? null, st.comments ?? null]);
+        [post.postId, tp.id, post.url, postedAt, it.type || null, String(it.text || "").slice(0, 280),
+         it.engagement?.reactions ?? null, it.engagement?.comments ?? null]);
       const row = rows[0] as { url: string };
       const ageH = (Date.now() - postedAt.getTime()) / 3600_000;
       if (ageH < minAgeHours) continue;
       queued += await queueTrackedJob(row.url, post.postId, tp.max_profiles, tp.id);
     }
     queued += await queueSavedPosts(tp, minAgeHours);
-    const a = items.find((it: { author?: { username?: string } }) => it && it.author && String(it.author.username || "").toLowerCase() === tp.username);
+    const author = items.find((it) => byAuthor(it, tp.username))?.author;
     await pool.query(
       `UPDATE tracked_profiles SET last_checked_at = now(), fetched_at = now(), last_error = NULL,
          name = COALESCE($2, name), headline = COALESCE($3, headline) WHERE id = $1`,
-      [tp.id, a ? `${a.author.first_name || ""} ${a.author.last_name || ""}`.trim() || null : null, a ? a.author.headline || null : null]);
-    return { username: tp.username, posts: seen, queued };
+      [tp.id, author?.name || null, author?.headline || null]);
+    return { username: tp.username, posts: seen, queued, usd: spend.usd };
   } catch (e) {
     const message = e instanceof Error ? e.message : String(e);
     await pool.query("UPDATE tracked_profiles SET last_checked_at = now(), last_error = $2 WHERE id = $1",
@@ -151,7 +152,7 @@ export async function claimDueProfile(): Promise<TrackedProfile | undefined> {
   return rows[0];
 }
 
-export async function checkDue(): Promise<Array<{ username: string; posts?: number; queued?: number; error?: string }>> {
+export async function checkDue(): Promise<Array<{ username: string; posts?: number; queued?: number; usd?: number; error?: string }>> {
   const out = [];
   for (;;) {
     const tp = await claimDueProfile();

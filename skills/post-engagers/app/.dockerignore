@@ -4,6 +4,6 @@
 dist
 .git
 .env*
-.graphed
+.cloudflare
 docker-compose.yml
 .data

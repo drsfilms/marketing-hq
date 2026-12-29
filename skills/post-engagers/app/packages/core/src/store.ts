@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { pool, withTx, type SqlClient } from "./db/sql";
 
-export const PROFILE_BATCH = 25;
+export const PROFILE_BATCH = 10;
 export { pool, withTx };
 
 export let instanceId = "";

@@ -1,0 +1,13 @@
+{
+  "slug": "my-app",
+  "name": "My App",
+  "port": 3000,
+  "health": "/api/health",
+  "busy": "/api/busy",
+  "size": "lite",
+  "env": [],
+  "publicPaths": ["^/webhooks/"],
+  "jobs": [
+    { "name": "daily", "command": "node job.mjs", "cron": "0 7 * * *", "timezone": "UTC", "timeoutSeconds": 600, "retries": 1 }
+  ]
+}

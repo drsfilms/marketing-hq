@@ -99,7 +99,7 @@ Each skill's description names the related skill to use instead, so your agent p
 </td>
 <td width="33%" valign="top">
 <a href="skills/post-engagers/SKILL.md"><picture><source media="(prefers-color-scheme: dark)" srcset="skills/post-engagers/thumbnails/dark.webp"><img src="skills/post-engagers/thumbnails/light.webp" alt="Post engagers" width="100%"></picture></a>
-<p><a href="skills/post-engagers/SKILL.md"><b>Post engagers</b></a><br>Deploys a LinkedIn lead tool for your team. Paste a post, or track a profile every day, and get everyone who reacted or commented, with their profile and a verified work email.</p>
+<p><a href="skills/post-engagers/SKILL.md"><b>Post engagers</b></a><br>Deploys a LinkedIn lead tool for your team. Paste a post, or track a profile every day, and get the people who reacted or commented, with their profile and a verified work email.</p>
 </td>
 </tr>
 <tr>

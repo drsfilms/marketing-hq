@@ -1,25 +1,25 @@
 // Copied by the "Ask your agent" button. The user pastes it to their agent.
-export function agentPrompt(slug: string): string {
-  const project = slug || "<project slug>";
+export function agentPrompt(origin: string): string {
+  const call = `node <marketing-skills>/shared/web/app.mjs call ${origin}`;
   return [
-    "You are setting up my Graphed Post Engagers app. Do the work yourself. Do not send me into the app to paste a URL and click Scrape engagers or Start tracking.",
+    "You are setting up my Post Engagers app. Do the work yourself. Do not send me into the app to paste a URL and click Scrape engagers or Start tracking.",
     "",
     "What this app is",
-    "It turns LinkedIn engagement into a verified lead list. A post URL pulls everyone who reacted or commented, one row per person, opens the profile, and finds a work email with GetLeads, then LeadMagic, then Apollo. MillionVerifier checks each email. A LinkedIn profile can be watched daily: each morning the app pulls that profile's new posts through the same pipeline. The list is searchable and exports to CSV. There is no LinkedIn login and no vendor keys. Scrapes bill this project's Graphed credits. One credit is one cent.",
+    "It turns LinkedIn engagement into a verified lead list. A post URL pulls the people who reacted or commented (up to 100 of each), one row per person, opens the profile, and finds a work email with Anymail Finder, then Apollo, then Hunter. Hunter checks each email. A LinkedIn profile can be watched daily: each morning the app pulls that profile's new posts through the same pipeline. The list is searchable and exports to CSV. There is no LinkedIn login. Lookups are paid in US dollars from the Monid wallet.",
     "",
-    `This project slug is ${project}. Find the account with \`graphed --format json accounts list\`, then confirm the project with \`graphed --format json projects list --account <account_id>\`. Use the post-engagers skill.`,
+    `The app runs at ${origin}. Use the post-engagers skill.`,
     "",
     "How to help me",
-    "First, in a few sentences, tell me what you can build here and ask what I want. If I already gave a LinkedIn post URL or a profile URL, queue that. Otherwise ask one question: a post to scrape once, or a profile to watch every morning.",
-    "The first scrape uses a profile cap of 25 unless I name a different cap. Tell me the cost before you queue it. Plan on about 1 to 1.5 credits per engager before email lookups, then about 0.9 to 3.5 more for each person who reaches Apollo or LeadMagic. Do not raise the cap, scrape a post with more than about 2,000 engagements, or track more than one profile until I agree.",
+    "First, in a few sentences, tell me what you can build here and ask what I want. If I already gave a LinkedIn post URL or a profile URL, use that. Otherwise ask one question: a post to scrape once, or a profile to watch every morning.",
+    "The first scrape uses a profile cap of 25 unless I name a different cap. Tell me the cost in dollars and wait for my yes before you queue anything. Plan on $0.01 per post, $0.004 per profile, and about $0.03 to $0.04 for each email that is found and checked: at most about $1 for 25 people in the usual case. Do not raise the cap or track more than one profile until I agree.",
     "",
-    `Commands, each run with \`graphed exec --project ${project} --account <account_id> --\` in front:`,
-    `node cli.mjs add "<post url>" --cap 25`,
-    "node cli.mjs track add https://www.linkedin.com/in/<user> --backfill 7 --cap 25",
-    "node cli.mjs status [job-id]",
-    "node cli.mjs track list",
-    "Poll `node cli.mjs status` until the job is done or failed. Adding a tracked profile starts its first check immediately.",
+    "Commands (<marketing-skills> is the folder of the skills repository; the login is a Cloudflare Access service token in CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET, never print it):",
+    `${call}/api/jobs '{"url":"<post url>","maxProfiles":25}'`,
+    `${call}/api/tracked '{"url":"https://www.linkedin.com/in/<user>","backfillDays":7,"maxProfiles":25}'`,
+    `${call}/api/jobs`,
+    `${call}/api/tracked`,
+    "Read /api/jobs until the job is done or failed. Adding a tracked profile starts its first check immediately.",
     "",
-    "When you are done, send me the app URL, what you queued, the job counters (people, emails, verified), and the credits you expect to spend.",
+    "When you are done, send me the app URL, what you queued, the job counters (people, emails, verified), and what it cost (usd).",
   ].join("\n");
 }

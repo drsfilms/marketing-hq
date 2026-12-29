@@ -1,12 +1,11 @@
 import assert from "node:assert/strict";
 import { agentPrompt } from "./prompt.ts";
 
-const text = agentPrompt("post-engagers");
+const text = agentPrompt("https://post-engagers.example.com");
 assert.match(text, /Do not send me into the app/);
 assert.match(text, /post to scrape once, or a profile to watch/);
 assert.match(text, /profile cap of 25/);
-assert.match(text, /node cli\.mjs add "<post url>" --cap 25/);
-assert.match(text, /node cli\.mjs track add https:\/\/www\.linkedin\.com\/in\/<user> --backfill 7 --cap 25/);
-assert.match(text, /slug is post-engagers/);
-assert.equal(agentPrompt("").includes("<project slug>"), true);
+assert.match(text, /wait for my yes before you queue/);
+assert.match(text, /app\.mjs call https:\/\/post-engagers\.example\.com\/api\/jobs '\{"url":"<post url>","maxProfiles":25\}'/);
+assert.match(text, /\/api\/tracked '\{"url":"https:\/\/www\.linkedin\.com\/in\/<user>","backfillDays":7,"maxProfiles":25\}'/);
 console.log("ok");

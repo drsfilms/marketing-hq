@@ -13,7 +13,7 @@
     "dev": "npm run -w @app/dashboard dev",
     "build": "npm run -w @app/dashboard build",
     "typecheck": "tsc --noEmit",
-    "test": "env -u DATABASE_URL -u REPLICA_DATABASE_URL PGLITE_DIR=memory tsx packages/core/src/parse.test.ts && env -u DATABASE_URL -u REPLICA_DATABASE_URL PGLITE_DIR=memory tsx packages/core/src/resume.test.ts && tsx packages/core/src/prompt.test.ts",
+    "test": "env -u DATABASE_URL -u REPLICA_DATABASE_URL PGLITE_DIR=memory tsx packages/core/src/parse.test.ts && env -u DATABASE_URL -u REPLICA_DATABASE_URL PGLITE_DIR=memory tsx packages/core/src/resume.test.ts && env -u DATABASE_URL -u REPLICA_DATABASE_URL PGLITE_DIR=memory tsx packages/core/src/pipeline.test.ts && tsx packages/core/src/prompt.test.ts",
     "db:migrate": "npm run -w @app/core db:migrate",
     "start": "npm run -w @app/dashboard start"
   },

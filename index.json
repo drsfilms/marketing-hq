@@ -94,7 +94,7 @@
       "name": "post-engagers",
       "version": "0.1.1",
       "path": "skills/post-engagers",
-      "summary": "Deploy a hosted LinkedIn post-engagers app: post or tracked-profile engagers, full profiles, GetLeads → LeadMagic → Apollo emails verified with MillionVerifier, table + CSV",
+      "summary": "Deploy a hosted LinkedIn post-engagers app: post or tracked-profile engagers, full profiles, Anymail Finder → Apollo → Hunter emails verified with Hunter, table + CSV",
       "thumbnails": {
         "light": "thumbnails/light.webp",
         "dark": "thumbnails/dark.webp"
