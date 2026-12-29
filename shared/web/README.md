@@ -1,0 +1,94 @@
+# Shared base for the web apps
+
+Every web app in this repository runs the same way on Cloudflare:
+
+- **One Worker** in front: login through Cloudflare Access, public paths, scheduled jobs, API keys.
+- **One container** behind it, built from the app's own Dockerfile. It starts on the first visit and stops when idle.
+- **Postgres** outside, reached with `DATABASE_URL`. The apps keep their SQL. PlanetScale works; so does any other Postgres.
+- **Monid** for every outside tool, and **Cloudflare AI Gateway** for language models, through one client.
+
+| Path | What it is |
+| --- | --- |
+| `app.mjs` | the only command: `prepare`, `test`, `dev`, `deploy`, `secret`, `call` |
+| `client/` | `run()` for Monid and `llm()` for AI Gateway. The JavaScript twin of `shared/monid.py` |
+| `worker/` | the Worker and the container's life. Copied into `<app>/.cloudflare` when it is needed |
+| `template/` | the smallest app that works. Copy it to start a new one |
+
+Node 20.12+ and Docker are needed. `app.mjs` fetches wrangler itself.
+
+## Commands
+
+```sh
+node shared/web/app.mjs test   <app dir>              # install, test and typecheck a copy; nothing is left behind
+node shared/web/app.mjs dev    <app dir>              # Worker + container on this machine, signed in as DEV_EMAIL
+node shared/web/app.mjs deploy <app dir> --dry-run    # build everything, upload nothing
+node shared/web/app.mjs deploy <app dir>              # ask the user first
+printf %s "$VALUE" | node shared/web/app.mjs secret <app dir> <NAME>
+node shared/web/app.mjs call   https://<app>/api/...  # signs in with a service token
+```
+
+`prepare` copies the client into `<app>/packages/client`, which npm needs before `npm install`. The other commands do it
+themselves. `packages/client` and `.cloudflare` are generated: they are in `.gitignore`, and edits there are lost.
+
+`dev` reads secrets from `<app>/.cloudflare/.dev.vars`. A paid call made from `dev` costs real money.
+
+## app.json
+
+| Field | Meaning |
+| --- | --- |
+| `slug`, `name` | the Worker's name and the title |
+| `port`, `health` | where the app listens, and a path that answers 200 once it is ready |
+| `busy` | a path that answers `{"busy": true}` while work goes on in the background. The container stays up until it is false |
+| `start` | a shell command to use instead of the image's `CMD`, for example `npm run db:migrate && exec node server.js` |
+| `size` | `lite` (256 MB), `basic` (1 GB, the default), `standard-1` (4 GB) and up |
+| `sleepMinutes` | idle time before the container stops; 10 by default |
+| `env` | names of secrets and variables the container may see |
+| `required` | the ones in `env` it cannot run without. Until they are set the app says so and does not start |
+| `vars` | values that are not secret |
+| `publicPaths` | regular expressions for paths without a login, such as webhooks. The app must check those requests itself |
+| `jobs` | `name`, `command`, `cron` in the job's own `timezone`, `timeoutSeconds`, `retries` |
+
+## Keys
+
+`MONID_API_KEY` and `AI_GATEWAY_TOKEN` are secrets of the Worker. The container never gets them: its requests to
+`api.monid.ai` and to this account's AI Gateway pass through the Worker, which adds the key. An app that asks for one of
+them in `env` is refused.
+
+`AI_GATEWAY_TOKEN` is a Cloudflare API token with the AI Gateway permissions only. Set `AI_GATEWAY_ID` in `vars` to use a
+gateway other than `default`, and set a spending limit on that gateway in the dashboard.
+
+## The client
+
+```js
+import { run, llm, CallError } from "@app/client";
+
+const { output, usd } = await run("provider", "/endpoint", { body: { ... }, maxCost: 0.01, key: "job-7-step-2" });
+const answer = await llm({ model: "...", messages: [...] });
+```
+
+- Every paid call names a limit in dollars. Monid refuses a dearer call without charging.
+- Every call carries an idempotency key. Pass your own `key` when a restart must not pay twice.
+- An error is a `CallError` with `retry`, `code`, `providerStatus` and what the failed call cost.
+- Look up a new endpoint's schema and price with Monid's `/v1/discover` and `/v1/inspect` first. Both are free.
+
+## First deploy of an app
+
+1. Ask the user. A deploy, a database and every paid call need their yes.
+2. Create the Postgres database and copy its connection string. On PlanetScale: **Hyperdrive** in the Cloudflare
+   dashboard, **Create PlanetScale**. One cluster can hold one database per app.
+3. `app.mjs deploy <app dir>`. The Worker answers 403 to everyone until the next step.
+4. Turn on the login: **Workers & Pages**, the Worker, its Access setting. Allow the people who may use the app.
+   With public paths, add a bypass for exactly those paths.
+5. Store the secrets with `app.mjs secret`: `DATABASE_URL`, `MONID_API_KEY`, and whatever else the app lists.
+6. For calls from a terminal, create an Access service token, add a **Service Auth** policy for it to the same Access
+   application, and put it in `CF_ACCESS_CLIENT_ID` and `CF_ACCESS_CLIENT_SECRET`.
+
+A later `deploy` replaces the container when no work is running in it.
+
+## Tests
+
+```sh
+cd shared/web && node --test client/index.test.js worker/worker.test.js
+```
+
+They are offline and free.

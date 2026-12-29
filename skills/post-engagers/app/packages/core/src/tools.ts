@@ -1,75 +1,88 @@
-// @ts-nocheck
-// Graphed Tools wrapper: start (with idempotency key) → wait → download. Every vendor call in the
-// app goes through here, billed to the Graphed account's credits.
-import { Graphed } from "@graphed-inc/sdk";
+// Every outside call of the app. They all go through the shared Monid client (packages/client, copied from
+// shared/web by app.mjs), carry an idempotency key and a spending limit, and return what they really cost.
+import { run, CallError } from "@app/client";
 
-export const graphed = new Graphed();
+interface Tool { provider: string; endpoint: string; maxCost: number; route?: string }
 
+// maxCost is the price from Monid's inspect (2026-12-29) plus a small margin. Monid refuses a dearer call for free.
+// One AnyAPI source everywhere: its member ids and URLs have to match from one step to the next.
+const ROUTE = "harvestapi";
 export const TOOLS = {
-  reactions: "apify:apimaestro~linkedin-post-reactions",
-  comments: "apify:apimaestro~linkedin-post-comments-replies-engagements-scraper-no-cookies",
-  profiles: "apify:harvestapi~linkedin-profile-scraper",
-  profilePosts: "apify:apimaestro~linkedin-profile-posts",
-  getleads: "getleads:enrich.from-linkedin",
-  leadmagic: "leadmagic:people.email-finder",
-  apollo: "apollo:people.bulk_match",
-  verify: "million-verifier:validate",
-};
+  reactions: { provider: "anyapi", endpoint: "/linkedin.post_reactions", route: ROUTE, maxCost: 0.005 },
+  comments: { provider: "anyapi", endpoint: "/linkedin.post_comments", route: ROUTE, maxCost: 0.005 },
+  profile: { provider: "anyapi", endpoint: "/linkedin.profile", route: ROUTE, maxCost: 0.005 },
+  profilePosts: { provider: "anyapi", endpoint: "/linkedin.profile_posts_full", route: ROUTE, maxCost: 0.007 },
+  anymailfinder: { provider: "anymailfinder", endpoint: "/find-email/person", maxCost: 0.022 },
+  hunter: { provider: "hunterio", endpoint: "/email-finder", maxCost: 0.027 },
+  apollo: { provider: "apollo", endpoint: "/people/match", maxCost: 0.03 },
+  verify: { provider: "hunterio", endpoint: "/email-verifier", maxCost: 0.015 },
+} satisfies Record<string, Tool>;
 
-// Credits per unit (1 credit = 1 cent), from `graphed tools catalog`. Used for the estimates in the UI.
+// US dollars, for the estimates in the UI. The spend that is recorded comes from Monid's own cost of each run.
 export const RATES = {
-  engagement: 0.575,   // per reaction or comment
-  profile: 0.414,      // harvest profile, no email
-  profileEmail: 1.15,  // harvest profile + email search (only when "harvest" is in the waterfall)
-  post: 0.575,         // per post returned by the profile-posts scraper
-  getleads: 0.000115,
-  leadmagic: 3.45,     // per email found
-  apollo: 0.92,        // per person matched
-  verify: 0.046,
+  post: 0.0077,      // one call for reactions, one for comments
+  profile: 0.004,
+  email: 0.032,      // anymailfinder's price for an email it finds, plus the check; a miss is free
 };
 
-const WAIT_SECONDS = 20 * 60;
-
-export async function tool(id: string, input: unknown, key?: string): Promise<any> {
-  const started = await graphed.tools.start(id, input, key ? { idempotencyKey: key } : {});
-  const run = await graphed.tools.wait(started.id, { timeoutSeconds: WAIT_SECONDS, pollMs: 3000 });
-  if (run.status !== "ready") throw new Error(`${id} ${run.status}: ${run.statusMessage || "no result"}`);
-  return graphed.tools.downloadResult(started.id, { timeoutMs: 5 * 60_000 });
-}
+// A call takes about 30 s at Monid, so people are looked up side by side.
+export const WIDTH = 10;
 
 export class ToolTransientError extends Error {
-  constructor(message) {
+  constructor(message: string) {
     super(message);
     this.name = "ToolTransientError";
   }
 }
 
-// A vendor 404 is a confirmed miss. Timeouts, credit errors, and failed runs are not:
-// callers must leave that lookup unfinished so a later job can try it again.
-export function confirmedMiss(e) {
-  if (e && e.name === "GraphedTimeoutError") return false;
-  if (e && typeof e.status === "number") return e.status === 404;
-  const msg = String(e && e.message || e);
-  return /\b404\b/.test(msg) || /\bnot[_ ]found\b/i.test(msg) || /\bno match\b/i.test(msg);
-}
+/** Adds up what a step spent, also when the step fails half-way. */
+export interface Spend { usd: number }
 
-export async function tryTool(id, input, key) {
+/** The provider answered "no such person". A timeout, an empty wallet or a failed run is not that. */
+export const confirmedMiss = (e: unknown): boolean => e instanceof CallError && e.providerStatus === 404;
+
+/**
+ * Returns the answer without its `data` envelope, or null for a confirmed miss. Anything else throws, so the lookup
+ * stays unfinished and a retry of the job can do it again.
+ */
+export async function tool(t: Tool, input: { body?: Record<string, unknown>; query?: Record<string, unknown> }, key: string, spend: Spend): Promise<any> {
+  const body = t.route ? { ...input.body, route: t.route } : input.body;
   try {
-    return await tool(id, input, key);
+    const r = await run(t.provider, t.endpoint, { ...input, ...(body && { body }), maxCost: t.maxCost, key, attempts: 2 });
+    spend.usd += r.usd;
+    return r.output?.data ?? r.output ?? null;
   } catch (e) {
-    const msg = String(e && e.message || e).slice(0, 200);
-    if (confirmedMiss(e)) {
-      console.warn(`${id}: no match (${msg})`);
-      return null;
-    }
-    console.warn(`${id}: transient failure (${msg})`);
-    throw new ToolTransientError(`${id}: ${msg}`);
+    if (e instanceof CallError) spend.usd += e.usd;
+    if (confirmedMiss(e)) return null;
+    const message = (e instanceof Error ? e.message : String(e)).slice(0, 300);
+    console.warn(`${t.provider}${t.endpoint}: ${message}`);
+    throw new ToolTransientError(message);
   }
 }
 
-// Run fn over items with at most n in flight.
-export async function pool(items, n, fn) {
+/** The list in an answer. A changed shape must fail the job, not look like a post without engagement. */
+export function itemsOf(answer: any, t: Tool): any[] {
+  if (Array.isArray(answer?.items)) return answer.items;
+  throw new Error(`${t.provider}${t.endpoint} answered without data.items: ${JSON.stringify(answer)?.slice(0, 200)}`);
+}
+
+// Run fn over items with at most n in flight. After a failure no new item starts, and the ones already running
+// finish first, so their results and their cost are not lost.
+export async function pool<T>(items: T[], n: number, fn: (item: T, i: number) => Promise<void>): Promise<void> {
   let next = 0;
-  const lane = async () => { while (next < items.length) { const i = next++; await fn(items[i], i); } };
+  let failed = false;
+  let error: unknown;
+  const lane = async () => {
+    while (!failed && next < items.length) {
+      const i = next++;
+      try {
+        await fn(items[i], i);
+      } catch (e) {
+        if (!failed) error = e;
+        failed = true;
+      }
+    }
+  };
   await Promise.all(Array.from({ length: Math.min(n, items.length) }, lane));
+  if (failed) throw error;
 }

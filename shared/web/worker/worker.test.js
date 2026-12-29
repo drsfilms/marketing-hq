@@ -1,0 +1,193 @@
+// Offline: node --test. The container is a fake; `app.mjs dev` runs the real one.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { containerEnv, credential, due, isPublic, parseCron, problems, triggers } from "./lib.js";
+import { Runner } from "./runner.js";
+
+test("cron runs at local time through daylight saving", () => {
+  const job = { cron: "0 7 * * *", timezone: "America/Denver" };
+  assert.ok(due(job, Date.UTC(2026, 0, 15, 14, 0))); // MST
+  assert.ok(due(job, Date.UTC(2026, 6, 15, 13, 0))); // MDT
+  assert.ok(!due(job, Date.UTC(2026, 6, 15, 14, 0)));
+  assert.ok(!due(job, Date.UTC(2026, 0, 15, 14, 1)));
+  const weekdays = { cron: "15 8-19 * * 1-5", timezone: "America/New_York" };
+  assert.ok(due(weekdays, Date.UTC(2026, 6, 13, 12, 15))); // Monday
+  assert.ok(!due(weekdays, Date.UTC(2026, 6, 12, 12, 15))); // Sunday
+  assert.ok(due({ cron: "0 5 * * 7" }, Date.UTC(2026, 6, 12, 5, 0)));
+  assert.ok(due({ cron: "0 0 1 * 1" }, Date.UTC(2026, 6, 13)) && due({ cron: "0 0 1 * 1" }, Date.UTC(2026, 6, 1)));
+});
+
+test("triggers cover every job's minute, also in half-hour time zones", () => {
+  assert.deepEqual(triggers([]), []);
+  assert.deepEqual(triggers([{ cron: "0 7 * * *", timezone: "America/Denver" }, { cron: "15 8-19 * * 1-5" }]), ["0,15 * * * *"]);
+  assert.deepEqual(triggers([{ cron: "0 7 * * *", timezone: "Asia/Kolkata" }]), ["30 * * * *"]);
+  assert.deepEqual([...parseCron("*/20 1,2-3 * * *").minute], [0, 20, 40]);
+  for (const bad of ["* * * *", "60 * * * *", "a * * * *", "*/0 * * * *", "5-1 * * * *"]) assert.throws(() => parseCron(bad), /cron/);
+});
+
+test("only listed paths are public", () => {
+  assert.ok(isPublic("/v1/x", ["^/v1(/.*)?$"]));
+  assert.ok(!isPublic("/api/v1/x", ["^/v1(/.*)?$"]) && !isPublic("/", undefined));
+});
+
+test("each key goes to its own host and path only", () => {
+  const env = { MONID_API_KEY: "m", AI_GATEWAY_TOKEN: "a", CLOUDFLARE_ACCOUNT_ID: "acc" };
+  const key = (u) => credential(new URL(u), env);
+  assert.equal(key("https://api.monid.ai/v1/run"), "m");
+  assert.equal(key("http://api.monid.ai/v1/run"), undefined);
+  assert.equal(key("https://api.monid.ai.evil.com/v1/run"), undefined);
+  assert.equal(key("https://api.cloudflare.com/client/v4/accounts/acc/ai/v1/messages"), "a");
+  assert.equal(key("https://api.cloudflare.com/client/v4/accounts/acc/ai/v1/../../workers/scripts"), undefined);
+  assert.equal(key("https://api.cloudflare.com/client/v4/accounts/other/ai/v1/messages"), undefined);
+});
+
+test("the container never gets the keys", () => {
+  const env = containerEnv({ MONID_API_KEY: "m", DATABASE_URL: "d", OTHER: "o" }, { port: 3000, env: ["DATABASE_URL", "MISSING"] });
+  assert.deepEqual(Object.keys(env).sort(), ["DATABASE_URL", "HOSTNAME", "NODE_EXTRA_CA_CERTS", "PORT"]);
+  assert.match(problems({ slug: "a", port: 1, health: "/h", env: ["MONID_API_KEY"] }).join(), /stays in the Worker/);
+});
+
+// --- the container's life, with a fake container and a fake clock ---
+
+const APP = { slug: "x", port: 3000, health: "/health", busy: "/api/busy", jobs: [{ name: "daily", command: "node cron.mjs", timeoutSeconds: 60, retries: 1 }] };
+function world({ app = APP, broken = false, env = {} } = {}) {
+  const w = { log: [], busy: false, exits: {}, data: new Map(), alarmAt: null };
+  const container = {
+    running: false, images: { app: "image-1" },
+    async interceptOutboundHttps(host) { w.log.push(`intercept ${host}`); },
+    async setInactivityTimeout() {},
+    start(o) { w.started = o; w.log.push("start"); container.running = true; w.exits = {}; },
+    signal() { w.log.push("signal"); container.running = false; },
+    async monitor() {},
+    async destroy() { w.log.push("destroy"); container.running = false; },
+    getTcpPort: () => ({
+      async fetch(url, init) {
+        const { pathname } = new URL(url);
+        if (broken) throw new Error("refused");
+        if (pathname === "/health") return new Response("ok");
+        if (pathname === "/api/busy") return Response.json({ busy: w.busy });
+        w.last = init;
+        return new Response(`page ${pathname}`);
+      },
+    }),
+    async exec([, , , , name, , command]) {
+      if (command) { w.log.push(`run ${name}`); return {}; }
+      return { output: async () => ({ stdout: new TextEncoder().encode(w.exits[name] ?? "") }) };
+    },
+  };
+  const storage = {
+    get: async (k) => w.data.get(k),
+    put: async (k, v) => { for (const [a, b] of typeof k === "string" ? [[k, v]] : Object.entries(k)) w.data.set(a, b); },
+    delete: async (k) => w.data.delete(k),
+    list: async ({ prefix }) => new Map([...w.data].filter(([k]) => k.startsWith(prefix))),
+    getAlarm: async () => w.alarmAt,
+    setAlarm: async (t) => { w.alarmAt = t; },
+  };
+  w.container = container;
+  w.ctx = { container, storage, exports: { Outbound: {} }, blockConcurrencyWhile: (f) => f() };
+  w.runner = (a = app, e = env) => (w.r = new Runner(w.ctx, e, a, async () => {}));
+  w.runner();
+  w.alarm = async () => { w.alarmAt = null; await w.r.alarm(); };
+  return w;
+}
+const visit = (w, path = "/p?q=1") => w.r.fetch(new Request(`https://x.example.com${path}`));
+const quiet = async (f) => {
+  const keep = { ...console };
+  console.error = console.log = console.warn = () => {};
+  try { return await f(); } finally { Object.assign(console, keep); }
+};
+
+test("two first visits start one container, keys are intercepted before it starts", async () => {
+  const w = world();
+  const [a] = await Promise.all([visit(w), visit(w)]);
+  assert.equal(await a.text(), "page /p");
+  assert.deepEqual(w.log, ["intercept api.monid.ai", "intercept api.cloudflare.com", "start"]);
+  assert.equal(w.last.headers.get("x-forwarded-host"), "x.example.com");
+  assert.equal(w.started.instance, "basic");
+});
+
+test("an idle app is left to sleep, a busy one is kept up and restarted if it dies", async () => {
+  const w = world();
+  await visit(w);
+  assert.ok(w.alarmAt);
+  await w.alarm();
+  assert.equal(w.alarmAt, null);
+  w.busy = true;
+  await visit(w);
+  await w.alarm();
+  assert.ok(w.alarmAt);
+  w.container.running = false;
+  await w.alarm();
+  assert.equal(w.log.filter((l) => l === "start").length, 2);
+  w.busy = false;
+  await w.alarm();
+  assert.equal(w.alarmAt, null);
+  w.container.running = false;
+  await w.alarm();
+  assert.equal(w.log.filter((l) => l === "start").length, 2);
+});
+
+test("a new image waits for running work, then replaces the container", async () => {
+  const w = world();
+  await visit(w);
+  w.container.images.app = "image-2";
+  w.busy = true;
+  await visit(w);
+  assert.ok(!w.log.includes("signal"));
+  w.busy = false;
+  await visit(w);
+  assert.equal(w.log.at(-1), "start");
+  assert.ok(w.log.includes("signal"));
+});
+
+test("a job runs once, is followed until it ends, and is retried once when it fails or is lost", async () => {
+  await quiet(async () => {
+    const w = world();
+    const runs = () => w.log.filter((l) => l === "run daily").length;
+    await w.r.schedule(["daily"]);
+    await w.alarm();
+    assert.equal(runs(), 1);
+    await w.r.schedule(["daily"]); // still running: skipped
+    await w.alarm();
+    assert.equal(runs(), 1);
+    w.exits.daily = "0\ndone";
+    await w.alarm();
+    assert.equal(w.alarmAt, null);
+
+    await w.r.schedule(["daily"]);
+    w.exits = {};
+    await w.alarm();
+    w.container.running = false; // the container died with the job in it
+    await w.alarm();
+    assert.equal(runs(), 3);
+    w.exits.daily = "1\nboom";
+    await w.alarm();
+    assert.equal(runs(), 3); // one retry only
+    assert.equal(w.alarmAt, null);
+  });
+});
+
+test("an app that cannot start answers 503 and is not restarted for ever", async () => {
+  await quiet(async () => {
+    const w = world({ broken: true });
+    let now = Date.now();
+    const real = Date.now;
+    Date.now = () => (now += 5000);
+    try {
+      assert.equal((await visit(w)).status, 503);
+      await w.r.schedule(["daily"]);
+      let alarms = 0;
+      while (w.alarmAt !== null && alarms < 20) { alarms++; await w.alarm(); }
+      assert.equal(alarms, 5);
+      assert.equal([...w.data.keys()].filter((k) => k.startsWith("job:")).length, 0);
+    } finally { Date.now = real; }
+  });
+});
+
+test("a missing required secret is named instead of starting without it", async () => {
+  const w = world({ app: { ...APP, env: ["DATABASE_URL"], required: ["DATABASE_URL"] } });
+  const r = await w.r.fetch(new Request("https://x.example/"));
+  assert.equal(r.status, 503);
+  assert.match(await r.text(), /DATABASE_URL/);
+  assert.ok(!w.log.includes("start"));
+});

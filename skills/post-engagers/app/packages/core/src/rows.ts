@@ -1,5 +1,5 @@
 // @ts-nocheck
-// Shared by server.mjs and cli.mjs: DB row → table/CSV row, and the CSV column list.
+// Shared by the API and cli.mjs: DB row → table/CSV row, and the CSV column list.
 // One row for the UI and CSV: profile fields from people.data, engagement fields from job_people.
 export function personRow(r) {
   const d = r.data || {};
@@ -16,8 +16,8 @@ export function personRow(r) {
     about: d.about || "", experience: d.experience || "", education: d.education || "",
     skills: d.skills || "", languages: d.languages || "", photo: d.photo || "",
     email: r.email || "",
-    emailVerify: r.email_verify || "",          // Million Verifier: ok | catch_all | unknown
-    emailSource: r.email_source || "",          // harvest | getleads | leadmagic | apollo
+    emailVerify: r.email_verify || "",          // ok | catch_all | unknown | webmail
+    emailSource: r.email_source || "",          // anymailfinder | hunter | apollo
     companySize: d.companySize || "",
     enriched: !!r.enriched_at,
     profileUrl: d.profileUrl || r.profile_url || "",
@@ -30,7 +30,7 @@ export function personRow(r) {
 
 export const COLUMNS = [
   ["Name", (r) => r.name], ["First name", (r) => r.firstName], ["Last name", (r) => r.lastName],
-  ["Email", (r) => r.email], ["Email verified (Million Verifier)", (r) => r.emailVerify], ["Email source", (r) => r.emailSource],
+  ["Email", (r) => r.email], ["Email verified", (r) => r.emailVerify], ["Email source", (r) => r.emailSource],
   ["Job title", (r) => r.title], ["Company", (r) => r.company], ["Company domain", (r) => r.companyDomain],
   ["Company LinkedIn", (r) => r.companyLinkedin], ["Company size", (r) => r.companySize], ["Industry", (r) => r.industry],
   ["Seniority", (r) => r.seniority], ["Job function", (r) => r.jobFunction], ["Headline", (r) => r.headline],

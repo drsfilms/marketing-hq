@@ -61,8 +61,8 @@
   "post-engagers": {
     "title": "Post engagers",
     "outcome": "Turn a LinkedIn post into leads",
-    "detail": "Profiles and verified emails for everyone who engaged.",
-    "summary": "Deploys a LinkedIn lead tool for your team. Paste a post, or track a profile every day, and get everyone who reacted or commented, with their profile and a verified work email.",
+    "detail": "Profiles and verified emails for the people who engaged.",
+    "summary": "Deploys a LinkedIn lead tool for your team. Paste a post, or track a profile every day, and get the people who reacted or commented, with their profile and a verified work email.",
     "themes": ["Outbound", "Social"]
   },
   "enrichment-tables": {
