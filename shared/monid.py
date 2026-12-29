@@ -178,6 +178,8 @@ def _run_once(provider, endpoint, inp, max_cost, state, print_, timeout, ledger)
         time.sleep(pause)
         pause = min(15, pause * 1.4)
         r = get(r["runId"])
+    if r.get("output") is None and r.get("cost") is None:
+        r = get(r["runId"])  # a replayed idempotency key answers without output, cost and providerResponse once the run is over
     if ledger:
         with open(ledger, "a") as f:
             f.write(json.dumps({"runId": r["runId"], "endpoint": f"{provider} {endpoint}", "status": r.get("status"),
