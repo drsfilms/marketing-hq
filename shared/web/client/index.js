@@ -138,7 +138,7 @@ export async function lookup(routes, options) {
 /** What a `pick` throws when the answer is an empty list: the same as a provider's 404. */
 export const nothing = (what = "no results") => new CallError(what, { providerStatus: 404 });
 
-const overBudget = (b) => new CallError(`the spending limit of $${b.limit.toFixed(2)} is reached ($${b.usd.toFixed(3)} spent)`, { code: "BUDGET", fatal: true });
+export const overBudget = (b) => new CallError(`the spending limit of $${b.limit.toFixed(2)} is reached ($${b.usd.toFixed(3)} spent)`, { code: "BUDGET", fatal: true });
 
 // Endpoints that failed three times in a row go to the back of the queue for ten minutes, so a job with a hundred
 // rows does not wait for the same dead endpoint a hundred times.
@@ -219,12 +219,16 @@ const PRICES = {
   "anthropic/claude-sonnet-5.6": [2, 10],
   "anthropic/claude-opus-5.6": [4, 20],
   "openai/gpt-6-luna": [0.1, 0.5],
+  "openai/gpt-6.2-sol": [2, 10],
   "google/gemini-3.8-flash": [0.75, 3.75],
   "google/gemini-3.5-flash": [1.5, 9],
 };
-const priceOf = (model, usage) => {
+/** Dollars for a model's `usage`, in any of the three shapes. Text the provider had cached costs a tenth. */
+export const priceOf = (model, u = {}) => {
   const [i, o] = PRICES[model] || [4, 20];
-  return ((usage?.prompt_tokens ?? usage?.input_tokens ?? 0) * i + (usage?.completion_tokens ?? usage?.output_tokens ?? 0) * o) / 1e6;
+  const cached = u.cache_read_input_tokens ?? 0, reused = u.input_tokens_details?.cached_tokens ?? 0; // the second is part of input_tokens
+  const input = (u.prompt_tokens ?? u.input_tokens ?? 0) - reused * 0.9 + cached * 0.1 + (u.cache_creation_input_tokens ?? 0) * 1.25;
+  return (input * i + (u.completion_tokens ?? u.output_tokens ?? 0) * o) / 1e6;
 };
 
 /** Model lists for `llm`: the first one is asked, the others are its backups. */

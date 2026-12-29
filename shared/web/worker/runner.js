@@ -4,7 +4,7 @@
 // so an alarm asks the app every minute whether it is busy (`busy` in app.json, a path that answers {"busy": bool})
 // and keeps it up until it is not. If the container dies while busy, the alarm starts it again and the app picks up
 // its own queue. Scheduled commands run inside the same container and are followed by the same alarm.
-import { FILES_HOST, KEYED_HOSTS, containerEnv, missing } from "./lib.js";
+import { FILES_HOST, KEYED_HOSTS, SANDBOX_HOST, containerEnv, missing } from "./lib.js";
 
 const MINUTE = 60_000;
 const BOOT_SECONDS = 90;
@@ -37,7 +37,7 @@ export class Runner {
     const headers = new Headers(request.headers);
     headers.set("x-forwarded-host", url.host);
     headers.set("x-forwarded-proto", url.protocol.slice(0, -1));
-    headers.delete("host");
+    for (const name of ["host", "expect"]) headers.delete(name); // curl asks "expect: 100-continue" for large uploads
     try {
       return await this.port(url.pathname + url.search, new Request(request, { headers, redirect: "manual" }));
     } catch (e) {
@@ -82,6 +82,7 @@ export class Runner {
     this.healthy = false;
     for (const host of KEYED_HOSTS) await this.container.interceptOutboundHttps(host, this.ctx.exports.Outbound);
     if (this.app.files) await this.container.interceptOutboundHttp(FILES_HOST, this.ctx.exports.Files);
+    if (this.app.sandbox) await this.container.interceptOutboundHttp(SANDBOX_HOST, this.ctx.exports.Sandboxes);
     await this.storage.put({ version, boot: crypto.randomUUID() });
     this.container.start({
       image: this.container.images.app,

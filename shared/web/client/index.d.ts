@@ -96,4 +96,7 @@ export function watch(options: {
   json?: boolean;
   budget?: Budget;
 }): Promise<{ text: string; data: any; usd: number; model: string }>;
+/** Dollars for a model's `usage`. */
+export function priceOf(model: string, usage?: Record<string, any>): number;
+export function overBudget(budget: Budget): CallError;
 export function parseJson(text: string): any;

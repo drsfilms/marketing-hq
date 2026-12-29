@@ -15,6 +15,7 @@ Every web app in this repository runs the same way on Cloudflare:
 | `client/seo.js` | Google results, keywords, rankings, backlinks, Lighthouse, and questions to ChatGPT, Perplexity, Gemini, Claude and others |
 | `client/google.js` | Search Console and Google Analytics 4 from Google's own APIs. Free, read-only |
 | `client/files.js` | files an app keeps: R2 on Cloudflare, a folder elsewhere; `share()` makes a link for outside tools |
+| `client/sandbox.js` | short-lived second containers for coding agents and video renders, and `relay()` for the agents' own model calls |
 | `client/images.js` | make, edit and cut out images: Venice credits first, then Monid, each model with a backup |
 | `../models.json` | which image model each step uses, and the order of the providers. Shared with the Python skills |
 | `worker/` | the Worker and the container's life. Copied into `<app>/.cloudflare` when it is needed |
@@ -46,6 +47,7 @@ themselves. `packages/client` and `.cloudflare` are generated: they are in `.git
 | `port`, `health` | where the app listens, and a path that answers 200 once it is ready |
 | `busy` | a path that answers `{"busy": true}` while work goes on in the background. The container stays up until it is false |
 | `files` | `true` gives the app its own R2 bucket, made at the first deploy. Used through `@app/client/files` |
+| `sandbox` | the size of the app's sandboxes, for example `standard-2`. What is in them is `sandbox/Dockerfile`. See [Sandboxes](#sandboxes) |
 | `start` | a shell command to use instead of the image's `CMD`, for example `npm run db:migrate && exec node server.js` |
 | `size` | `lite` (256 MB), `basic` (1 GB, the default), `standard-1` (4 GB) and up |
 | `sleepMinutes` | idle time before the container stops; 10 by default |
@@ -108,6 +110,28 @@ const { output: email } = await runFirst([
 - An error is a `CallError` with `retry`, `code`, `providerStatus` and what the failed call cost.
 - Look up a new endpoint's schema and price with Monid's `/v1/discover` and `/v1/inspect` first. Both are free.
 
+## Sandboxes
+
+For work that must not run inside the app: a coding agent that installs what it likes, or a render that needs its own CPU.
+
+```js
+import { open, exec, write, read, close, relay } from "@app/client/sandbox";
+await open("run-7", { minutes: 30 });                       // or finds it still running after a restart of the app
+await write("run-7", "/work/job.json", JSON.stringify(job));
+await exec("run-7", "cd /work && setsid nohup node run.mjs >log.txt 2>&1 &"); // long work goes to the background
+const done = await read("run-7", "/work/result.json");      // null until it is there
+await close("run-7");
+```
+
+- It is stopped after `minutes`, whatever happens to the app. Its disk is lost then; a later call fails with the code `GONE`.
+- It has the internet, but no key and no login. `http://app.internal/sandbox/…` is the app itself. The Worker marks those
+  requests with `x-sandbox: <name>` and removes that header from everyone else's, so the app must check it is there.
+- Its agents ask models through the app: point Claude Code (`ANTHROPIC_BASE_URL`) or Codex (`base_url`) at a path under
+  `http://app.internal/sandbox/` and answer it with `relay()`, which adds the cost to the job's `Budget`.
+- `open(name, { files: true })` also gives it all the app's stored files at `http://files.internal/<key>`. Not for agents.
+- Cloudflare bills the time a sandbox is up, about $0.13 an hour for `standard-2` at full use. That is not in a `Budget`.
+- They work on Cloudflare and under `app.mjs dev`, not in a bare `node server.mjs`; `available()` tells.
+
 ## Google Search Console and Analytics
 
 `GOOGLE_CREDENTIALS` is one JSON text: a service account key, or a person's sign-in (`authorized_user`). It is optional, and
@@ -136,7 +160,7 @@ A later `deploy` replaces the container when no work is running in it.
 ## Tests
 
 ```sh
-cd shared/web && node --test client/index.test.js client/steps.test.js client/files.test.js client/images.test.js client/seo.test.js client/google.test.js worker/worker.test.js
+cd shared/web && node --test client/*.test.js worker/*.test.js
 ```
 
 They are offline and free.

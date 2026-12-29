@@ -24,7 +24,7 @@ export function prepare(dir) {
   const to = join(dir, "packages/client");
   rmSync(to, { recursive: true, force: true });
   mkdirSync(to, { recursive: true });
-  for (const f of ["package.json", "index.js", "index.d.ts", "steps.js", "steps.d.ts", "seo.js", "seo.d.ts", "google.js", "google.d.ts", "files.js", "files.d.ts", "images.js", "images.d.ts"]) cpSync(join(HERE, "client", f), join(to, f));
+  for (const f of ["package.json", "index.js", "index.d.ts", "steps.js", "steps.d.ts", "seo.js", "seo.d.ts", "google.js", "google.d.ts", "files.js", "files.d.ts", "sandbox.js", "sandbox.d.ts", "images.js", "images.d.ts"]) cpSync(join(HERE, "client", f), join(to, f));
   writeFileSync(join(to, "models.json"), JSON.stringify(models(), null, 2) + "\n");
   writeFileSync(join(to, "README.md"), NOTE);
 }
@@ -74,15 +74,19 @@ export function wranglerConfig(app, { dev = false, account = process.env.CLOUDFL
       ...(account && { CLOUDFLARE_ACCOUNT_ID: account }),
       ...app.vars,
     },
-    durable_objects: { bindings: [{ name: "APP", class_name: "AppContainer" }] },
-    exports: { AppContainer: { type: "durable-object", storage: "sqlite" } },
+    durable_objects: { bindings: [{ name: "APP", class_name: "AppContainer" }, ...(app.sandbox ? [{ name: "SANDBOX", class_name: "Sandbox" }] : [])] },
+    exports: Object.fromEntries(["AppContainer", ...(app.sandbox ? ["Sandbox"] : [])].map((name) => [name, { type: "durable-object", storage: "sqlite" }])),
     // No name: wrangler makes the bucket at the first deploy and keeps it for the later ones.
     ...(app.files && { r2_buckets: [{ binding: "FILES" }] }),
     containers: [{
       class_name: "AppContainer",
       scheduling_policy: "durable_object",
       images: { app: { dockerfile: "../Dockerfile", build_context: ".." } },
-    }],
+    }, ...(app.sandbox ? [{
+      class_name: "Sandbox",
+      scheduling_policy: "durable_object",
+      images: { sandbox: { dockerfile: "../sandbox/Dockerfile", build_context: "../sandbox" } },
+    }] : [])],
     triggers: { crons: triggers(app.jobs || []) },
     ...(dev && { access: { dev: { aud: "local", identity: { email: process.env.DEV_EMAIL || "you@example.com" } } } }),
   };
@@ -93,7 +97,7 @@ export function generate(dir, options) {
   const out = join(dir, ".cloudflare");
   rmSync(join(out, "worker"), { recursive: true, force: true });
   mkdirSync(join(out, "worker"), { recursive: true });
-  for (const f of ["index.js", "runner.js", "lib.js"]) cpSync(join(HERE, "worker", f), join(out, "worker", f));
+  for (const f of ["index.js", "runner.js", "sandbox.js", "lib.js"]) cpSync(join(HERE, "worker", f), join(out, "worker", f));
   writeFileSync(join(out, "worker/app.json"), JSON.stringify(app, null, 2));
   writeFileSync(join(out, "wrangler.json"), JSON.stringify(wranglerConfig(app, options), null, 2));
   return out;

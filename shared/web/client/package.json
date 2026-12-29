@@ -24,6 +24,10 @@
       "types": "./files.d.ts",
       "default": "./files.js"
     },
+    "./sandbox": {
+      "types": "./sandbox.d.ts",
+      "default": "./sandbox.js"
+    },
     "./images": {
       "types": "./images.d.ts",
       "default": "./images.js"

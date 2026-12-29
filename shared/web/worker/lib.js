@@ -61,7 +61,8 @@ export function triggers(jobs) {
 export const isPublic = (path, patterns = []) => patterns.some((p) => new RegExp(p).test(path));
 
 /** The hosts whose requests leave through the Worker so it can add a key the container never sees. */
-export const KEYED_HOSTS = ["api.monid.ai", "api.cloudflare.com", "api.venice.ai"];
+const PROVIDERS = "gateway.ai.cloudflare.com"; // AI Gateway's Anthropic and OpenAI addresses, for coding agents
+export const KEYED_HOSTS = ["api.monid.ai", "api.cloudflare.com", PROVIDERS, "api.venice.ai"];
 export function credential(url, env) {
   if (url.protocol !== "https:") return undefined;
   if (url.hostname === "api.monid.ai") return env.MONID_API_KEY;
@@ -70,8 +71,26 @@ export function credential(url, env) {
   // Only the AI Gateway paths: this token must not reach the rest of the Cloudflare API.
   const ai = `/client/v4/accounts/${env.CLOUDFLARE_ACCOUNT_ID}/ai/`;
   if (url.hostname === "api.cloudflare.com" && env.CLOUDFLARE_ACCOUNT_ID && (url.pathname.startsWith(`${ai}v1/`) || url.pathname === `${ai}run`)) return env.AI_GATEWAY_TOKEN;
+  if (url.hostname === PROVIDERS && env.CLOUDFLARE_ACCOUNT_ID && new RegExp(`^/v1/${env.CLOUDFLARE_ACCOUNT_ID}/[\\w-]+/(anthropic|openai)/`).test(url.pathname)) return env.AI_GATEWAY_TOKEN;
   return undefined;
 }
+
+/** The headers of a request to a keyed host, with the key in them. */
+export function withKey(url, from, env) {
+  const headers = new Headers(from), key = credential(url, env)?.trim();
+  if (!key) return headers;
+  if (url.hostname !== PROVIDERS) headers.set("authorization", `Bearer ${key}`);
+  else {
+    // A provider key in the request would be used instead of the account's credits.
+    for (const name of ["authorization", "x-api-key"]) headers.delete(name);
+    headers.set("cf-aig-authorization", `Bearer ${key}`);
+  }
+  return headers;
+}
+
+/** The app's way to its sandboxes, and a sandbox's way back to the app. Both names exist only inside the containers. */
+export const SANDBOX_HOST = "sandbox.internal";
+export const APP_HOST = "app.internal";
 
 /** Where the container finds its R2 bucket (`files` in app.json). The name exists only inside the container. */
 export const FILES_HOST = "files.internal";
@@ -113,6 +132,7 @@ export function containerEnv(env, app) {
     NODE_EXTRA_CA_CERTS: "/etc/cloudflare/certs/cloudflare-containers-ca.crt", // trusts the Worker's interception
   };
   if (app.files) out.FILES_URL = `http://${FILES_HOST}`;
+  if (app.sandbox) out.SANDBOX_URL = `http://${SANDBOX_HOST}`;
   for (const name of ["CLOUDFLARE_ACCOUNT_ID", "AI_GATEWAY_ID", ...(app.env || [])]) {
     if (typeof env[name] === "string" && env[name] !== "") out[name] = env[name];
   }
@@ -130,6 +150,7 @@ export function problems(app) {
   if (!app.health?.startsWith("/")) out.push("health: a path");
   if (app.busy && !app.busy.startsWith("/")) out.push("busy: a path");
   if (app.files !== undefined && typeof app.files !== "boolean") out.push("files: true or false");
+  if (app.sandbox !== undefined && !/^(lite|basic|standard-[1-4])$/.test(app.sandbox)) out.push("sandbox: the size of a sandbox, lite, basic or standard-1 to standard-4");
   for (const p of app.publicPaths || []) {
     try { new RegExp(p); } catch { out.push(`publicPaths: "${p}" is not a regular expression`); }
     if (!p.startsWith("^/")) out.push(`publicPaths: "${p}" must start with ^/`);
