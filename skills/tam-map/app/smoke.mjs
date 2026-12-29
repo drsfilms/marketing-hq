@@ -1,50 +1,37 @@
-// Cloud smoke test (real Graphed Tools, ≈ 40 credits):
-//   graphed exec --project <slug> -- sh -c 'node smoke.mjs https://www.acme.com; sleep 5'
-// Makes (or reuses) workspace "smoke-test" for that website, runs setup, tests one semantic segment (25),
-// then enriches and checks signals on the top 10. Exit code = result. Leaves the data in place to look at in
-// the UI (delete the workspace's rows with SQL if you do not want it).
-import * as db from "./lib/db.mjs";
-import * as runner from "./lib/runner.mjs";
-import * as views from "./lib/views.mjs";
-import crypto from "node:crypto";
+// Read-only smoke test of a built image: docker run --rm <image> node smoke.mjs
+// Starts a second copy of the server with the worker off, calls the read endpoints, spends nothing, and prints
+// SMOKE ALL PASS.
+import { spawn } from "node:child_process";
 
-const site = process.argv[2];
-if (!/^https?:\/\//.test(site || "")) { console.error("usage: node smoke.mjs <https://website>"); process.exit(2); }
-const slug = "smoke-test";
-const fail = (m) => { console.error(`SMOKE FAIL: ${m}`); process.exitCode = 1; };
-await db.open();
-const run = async (ws, kind, payload) => {
-  const id = await runner.enqueue({ ws_id: ws.id, kind, payload });
-  await runner.runInline(id); // claims it if the web worker has not
-  const j = await runner.waitJob(id, { onNote: (n) => console.log(`  ${kind}: ${n}`), timeoutMs: 20 * 60_000 });
-  console.log(`${kind}: ${j.status} ${j.note || j.error || ""} (${Number(j.credits).toFixed(2)} cr)`);
-  if (j.status !== "done") fail(`${kind} ${j.status}: ${j.error}`);
-  return j;
+const PORT = 3990 + Math.floor(Math.random() * 9);
+const base = `http://127.0.0.1:${PORT}`;
+const child = spawn(process.execPath, ["server.mjs"], { env: { ...process.env, PORT: String(PORT), NO_WORKER: "1" }, stdio: ["ignore", "ignore", "inherit"] });
+
+let fails = 0;
+const check = async (name, fn) => {
+  try { const note = await fn(); console.log(`ok   ${name}${note ? `  ${note}` : ""}`); }
+  catch (e) { fails++; console.log(`FAIL ${name}: ${e.message}`); }
 };
+const get = async (path, want = 200) => {
+  const r = await fetch(base + path);
+  if (r.status !== want) throw new Error(`${path} → ${r.status}`);
+  return r.headers.get("content-type")?.includes("json") ? r.json() : r.text();
+};
+const must = (ok, what) => { if (!ok) throw new Error(what); };
+
 try {
-  let ws = await db.workspace(slug);
-  if (!ws) {
-    const id = await db.insert("workspaces", { slug, name: "Smoke test", website: site, icp: { notes: "" },
-      settings: { daily: false, dailyBudget: 200, refreshTiers: ["A", "B"], refreshDays: 7, halfLifeDays: 30, investors: [], champions: [], weights: {} }, inbound_token: crypto.randomBytes(18).toString("base64url") });
-    ws = await db.workspace(id);
+  for (let i = 0; i < 60; i++) {
+    try { if ((await fetch(`${base}/health`)).ok) break; } catch {}
+    await new Promise((r) => setTimeout(r, 500));
   }
-  if (!ws.icp?.business) { await run(ws, "setup", {}); ws = await db.workspace(ws.id); }
-  console.log("ICP:", ws.icp.business, "|", (ws.icp.industries || []).join(", "));
-  const seg = await db.one(`SELECT * FROM segments WHERE ws_id = ? AND source = 'semantic' ORDER BY id LIMIT 1`, ws.id);
-  if (!seg) fail("setup proposed no semantic segment");
-  else if (seg.status === "proposed" || seg.status === "new") await run(ws, "segment", { segment_id: seg.id, mode: "test", budget: 30 });
-  const n = await db.count(`SELECT COUNT(*)::int AS n FROM accounts WHERE ws_id = ?`, ws.id);
-  if (n < 5) fail(`only ${n} accounts after the segment test`);
-  await run(ws, "enrich", { limit: 10, budget: 15 });
-  await run(ws, "signals", { limit: 10, budget: 30, types: ["hiring", "news", "custom", "buyers", "feeds"] });
-  const o = await views.overview(ws);
-  console.log(`accounts ${o.total} · on map ${o.bubbles.reduce((s, b) => s + b.n, 0)} · signals ${o.timeline.reduce((s, x) => s + x.n, 0)} · credits ${o.credits.toFixed(2)}`);
-  const top = (await views.listAccounts(ws, { limit: 10 })).rows;
-  for (const r of top) console.log(`#${r.rank} ${r.tier} ${r.heat_label} fit ${r.fit} heat ${r.heat} ${r.name} (${r.domain}) ${r.city || ""} ${r.state || ""} · ${r.top_signal?.signal_point || ""}`);
-  const enriched = await db.count(`SELECT COUNT(*)::int AS n FROM accounts WHERE ws_id = ? AND enriched_at IS NOT NULL AND company->>'industry' IS NOT NULL`, ws.id);
-  if (!enriched) fail("no account got enriched firmographics");
-  if (!o.bubbles.length) fail("nothing on the US map");
-} catch (e) { fail(e.stack || e.message); }
-await db.close();
-console.log(process.exitCode ? "SMOKE FAILED" : "SMOKE OK");
-process.exit(process.exitCode || 0);
+  await check("health", async () => must((await get("/health")).ok, "not ok"));
+  await check("ui", async () => must((await get("/")).includes("TAM Map"), "page"));
+  await check("meta", async () => { const m = await get("/api/meta"); must(m.sources.length === 4 && m.daily, "sources"); return `daily at ${m.daily}`; });
+  await check("busy", async () => must(typeof (await get("/api/busy")).busy === "boolean", "busy"));
+  await check("team API needs a key", async () => { await get("/v1/workspaces", 401); });
+  await check("workspaces", async () => { const all = await get("/api/workspaces"); if (all[0]) await get(`/api/w/${all[0].slug}/overview`); return `${all.length}`; });
+} finally {
+  child.kill();
+}
+console.log(fails ? `SMOKE FAILED (${fails})` : "SMOKE ALL PASS");
+process.exit(fails ? 1 : 0);

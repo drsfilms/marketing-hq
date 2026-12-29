@@ -127,7 +127,8 @@ const apolloCompany = (o) => {
   return clean({
     name: c.name, domain: domainOf(first(c, "primary_domain", "website_url")), website: c.website_url, linkedin: c.linkedin_url, industry: c.industry, description: c.short_description,
     employees: num(c.estimated_num_employees), founded: num(c.founded_year), city: c.city, state: c.state, country: c.country, phone: first(c, "phone", "primary_phone.number"),
-    revenue: num(c.annual_revenue), revenueText: c.annual_revenue_printed, funding: num(c.total_funding), stage: c.latest_funding_stage, technologies: c.technology_names, keywords: c.keywords, raw: c,
+    revenue: num(c.annual_revenue), revenueText: c.annual_revenue_printed, funding: num(c.total_funding), stage: c.latest_funding_stage, technologies: c.technology_names, keywords: c.keywords, apolloId: c.id,
+    growth6: percent(c.organization_headcount_six_month_growth), growth12: percent(c.organization_headcount_twelve_month_growth), growth24: percent(c.organization_headcount_twenty_four_month_growth), raw: c,
   });
 };
 const datalegionCompany = (o) => {
@@ -144,7 +145,8 @@ const datalegionCompany = (o) => {
 
 /**
  * One company → { name, domain, website, linkedin, industry, description, size, employees, founded, city, state, country,
- * phone, revenue, funding, stage, technologies, keywords, raw } with the fields that are known.
+ * phone, revenue, funding, stage, technologies, keywords, apolloId, growth6 / 12 / 24 (headcount, %), raw } with the
+ * fields that are known.
  * `full` asks Apollo first: revenue, funding and technologies too, for $0.026 instead of $0.01.
  */
 export function company(domain, { full = false } = {}) {
@@ -152,6 +154,104 @@ export function company(domain, { full = false } = {}) {
   const cheap = { provider: "datalegion", endpoint: "/company/enrich/base", body: { domain: d }, maxCost: cost(0.01), pick: datalegionCompany };
   const rich = { provider: "apollo", endpoint: "/organizations/enrich", query: { domain: d }, maxCost: cost(0.026), pick: apolloCompany };
   return full ? [rich, cheap] : [cheap, rich];
+}
+
+// "190 Abbott Dr, Wheeling, Illinois 60090, US" → "Illinois"
+const stateOf = (address) => {
+  const parts = String(address || "").split(",").map((x) => x.trim());
+  return parts.length < 3 ? undefined : parts[parts.length - 2].replace(/\s*\d{5}(-\d{4})?$/, "").trim() || undefined;
+};
+const regions = new Intl.DisplayNames(["en"], { type: "region" });
+const countryName = (code) => { try { return code ? regions.of(code) : undefined; } catch { return code; } };
+const contextCompany = (c) => {
+  const hq = c.headquarters || {}, e = c.employees || {}, last = c.funding?.latest_round;
+  return {
+    name: c.name, domain: domainOf(c.domain), website: c.domain && `https://${domainOf(c.domain)}`, linkedin: c.socials?.linkedin, industry: c.industries?.[0], keywords: c.industries, description: c.description,
+    size: e.min && e.max ? `${e.min}-${e.max}` : e.min ? `${e.min}+` : undefined, employees: num(e.count), founded: num(c.founded_year), city: hq.city, state: hq.region, country: countryName(hq.country_code),
+    revenue: num(c.revenue?.max_usd), funding: num(c.funding?.total_usd), stage: c.funding?.stage?.replace(/_/g, " "),
+    lastRound: last?.date ? clean({ date: day(last.date), stage: last.type?.replace(/_/g, " "), usd: num(last.amount_usd) }) : undefined,
+  };
+};
+const exaCompany = (r) => {
+  const c = r.entities?.[0]?.properties || {}, hq = c.headquarters || {}, money = c.financials || {}, last = money.fundingLatestRound;
+  const visits = (c.webTraffic?.history || []).map((h) => h.value);
+  const before = visits[Math.max(0, visits.length - 4)], now = visits[visits.length - 1];
+  return {
+    name: c.name || r.title, domain: domainOf(r.url), website: r.url, description: c.description, employees: num(c.workforce?.total), founded: num(c.foundedYear), city: hq.city, state: stateOf(hq.address), country: hq.country,
+    revenue: num(money.revenueAnnual), funding: num(money.fundingTotal), stage: last?.name, lastRound: last?.date ? clean({ date: day(last.date), stage: last.name, usd: num(last.amount) }) : undefined,
+    visits: num(c.webTraffic?.visitsMonthly), visitsGrowth: before && now ? Math.round(((now - before) / before) * 100) : undefined,
+  };
+};
+const apolloRow = (c) => ({
+  name: c.name, domain: domainOf(first(c, "primary_domain", "domain", "website_url")), website: c.website_url, linkedin: c.linkedin_url, industry: c.industry, keywords: c.keywords, description: c.short_description,
+  employees: num(c.estimated_num_employees), founded: num(c.founded_year), city: first(c, "organization_city", "city"), state: first(c, "organization_state", "state"), country: first(c, "organization_country", "country"),
+  phone: first(c, "phone", "primary_phone.number"), revenue: num(first(c, "organization_revenue", "annual_revenue")), revenueText: first(c, "organization_revenue_printed", "annual_revenue_printed"), apolloId: first(c, "organization_id", "id"),
+  growth6: percent(c.organization_headcount_six_month_growth), growth12: percent(c.organization_headcount_twelve_month_growth), growth24: percent(c.organization_headcount_twenty_four_month_growth),
+});
+const percent = (v) => (typeof v === "number" ? Math.round(v * 1000) / 10 : undefined); // 0.12 → 12
+
+const contextSearch = (query, { countries = [], min, max, cursor } = {}) => ({
+  provider: "context.dev", endpoint: "/company/search", maxCost: cost(0.004),
+  body: {
+    query: query.slice(0, 500), ...(cursor && { cursor }),
+    ...((countries.length || min || max) && { filters: clean({ countries: countries.length ? countries : undefined, employees_min: min, employees_max: max }) }),
+  },
+  pick: (o) => ({ companies: list(o?.results, contextCompany, "domain"), next: o.next_cursor ? { provider: "context.dev", cursor: o.next_cursor } : null }),
+});
+
+/**
+ * Companies by a description in plain English → { companies, next }. A company has the fields of `company()` that are
+ * known, and maybe lastRound { date, stage, usd }, visits (a month) and visitsGrowth (% in 3 months, only from Exa).
+ *
+ * The first source gives 10 a page for $0.004: pass `next` back, with the same question, for more. The backup gives
+ * up to `limit` at once ($0.007 for 10, then $0.001 each).
+ */
+export function findCompanies({ query, countries = [], min, max, limit = 10, next }) {
+  const n = Math.min(limit, 100);
+  return [
+    contextSearch(query, { countries, min, max, cursor: next?.cursor }),
+    { provider: "exa", endpoint: "/search", body: { query, type: "auto", category: "company", numResults: n }, maxCost: cost(0.007 + 0.001 * Math.max(0, n - 10)), pick: (o) => ({ companies: list(o?.results, exaCompany, "domain"), next: null }) },
+  ];
+}
+
+/**
+ * Companies by keyword tags, headcount and head office → { companies, next, total }. Apollo gives 100 a page for
+ * $0.026; its rows also have apolloId and growth6 / growth12 / growth24 (headcount, %). The backup gives 10 a page for
+ * $0.004 and reads the tags and places as words. `sizes` are like "11-50". Pass `next` back for more: when its source
+ * is gone by then, the backup starts from its first page, so drop the doubles.
+ */
+export function filterCompanies({ keywords = [], sizes = [], locations = [], next }) {
+  const ranges = sizes.map((s) => s.split("-").map(Number));
+  const top = Math.max(...ranges.map((r) => r[1] || Infinity));
+  const words = [`${keywords.join(", ") || "All"} companies`, locations.length && `in ${locations.join(" or ")}`].filter(Boolean).join(" ");
+  const context = contextSearch(words, { min: ranges.length ? Math.min(...ranges.map((r) => r[0])) : undefined, max: Number.isFinite(top) && top > 0 ? top : undefined, cursor: next?.cursor });
+  const page = next?.page || 1;
+  const apollo = {
+    provider: "apollo", endpoint: "/mixed_companies/search", maxCost: cost(0.026),
+    query: { page, per_page: 100, ...(keywords.length && { "q_organization_keyword_tags[]": keywords }), ...(ranges.length && { "organization_num_employees_ranges[]": ranges.map((r) => r.join(",")) }), ...(locations.length && { "organization_locations[]": locations }) },
+    pick: (o) => ({ ...apolloCompanies(o), next: page < Math.min(o.pagination?.total_pages || 1, 500) ? { provider: "apollo", page: page + 1 } : null, total: num(o.pagination?.total_entries) }),
+  };
+  return next?.cursor ? [context, apollo] : [apollo, context];
+}
+const apolloCompanies = (o) => {
+  if (!Array.isArray(o?.organizations) && !Array.isArray(o?.accounts)) unreadable(o, "organizations");
+  return { companies: list([...(o.organizations || []), ...(o.accounts || [])], apolloRow, "domain") };
+};
+
+/**
+ * Which of these companies (up to 500 domains) raised money since a day → [{ domain, date, title, url }]. Apollo names
+ * them, without the round: ask `funding()` about each. The backup reads the 100 newest funding stories instead, so it
+ * misses many.
+ */
+export function newlyFunded({ domains, since }) {
+  const ours = new Set(domains.map(domainOf).filter(Boolean));
+  return [
+    { provider: "apollo", endpoint: "/mixed_companies/search", query: { page: 1, per_page: 100, "q_organization_domains_list[]": [...ours], "latest_funding_date_range[min]": since }, maxCost: cost(0.026), pick: (o) => apolloCompanies(o).companies.map((c) => ({ domain: c.domain })).filter((c) => ours.has(c.domain)) },
+    { provider: "akta", endpoint: "/v1/news", query: { type_list: ["CM01"], start_date: since, limit: 100, full_text: false, group_articles: true }, maxCost: cost(0.055), pick: (o) => {
+      if (!Array.isArray(o?.data)) unreadable(o, "data");
+      return o.data.flatMap((a) => (a.company_mentions || []).filter((c) => c.is_primary && ours.has(domainOf(c.website))).map((c) => clean({ domain: domainOf(c.website), date: day(a.published_date), title: a.title, url: a.url })));
+    } },
+  ];
 }
 
 /** A LinkedIn company page → { name, description, tagline, industry, employees, size, followers, founded, headquarters, website, url } */
@@ -232,11 +332,26 @@ export function siteTraffic(domain) {
   ];
 }
 
+// Clay's answer has the number of openings and, somewhere beside it, a list of some of them.
+function clayJobs(o) {
+  const lists = (x) => (Array.isArray(x) ? [x] : x && typeof x === "object" ? Object.values(x).flatMap(lists) : []);
+  const title = (r) => first(r, "title", "Title", "Job Title", "job_title", "name");
+  const rows = lists(o).find((l) => l.some((r) => r && typeof r === "object" && title(r)));
+  if (rows) return rows.map((r) => clean({ title: title(r), url: first(r, "url", "URL", "Url", "Job URL", "link"), city: first(r, "location", "Location", "city") })).filter((r) => r.title);
+  return /job.?openings|openings/i.test(Object.keys(o || {}).concat(Object.keys(o?.data || {}), Object.keys(o?.result || {})).join()) ? [] : unreadable(o, "job openings");
+}
+
 /** Open jobs of a company → [{ title, url, city, region, date }] */
 export function jobs({ domain, days = 45, titles = [], limit = 10 }) {
   const row = (r) => ({ title: first(r, "title", "job_title"), url: first(r, "url", "source_url", "apply_url", "final_url"), city: first(r, "city", "locations.0.city"), region: first(r, "state", "region", "locations.0.region"), date: day(first(r, "posted_at", "date_posted", "last_seen_at")) });
   return [
     { provider: "jobspipe", endpoint: "/jobs/search", body: { company_domain_or: [domainOf(domain)], posted_at_max_age_days: days, limit, ...(titles.length && { job_title_or: titles }) }, maxCost: cost(0.00196 * limit), pick: (o) => list(first(o, "data", "jobs", "results") ?? (o?.metadata ? [] : o?.data), row, "title") },
+    // Knows no titles or dates in the question, so the titles are matched here.
+    { provider: "clay", endpoint: "/enrichment/company-job-openings", body: { "Company Domain": domainOf(domain) }, maxCost: cost(0.032), pick: (o) => {
+      const rows = clayJobs(o);
+      const want = titles.map((t) => t.toLowerCase());
+      return (rows || []).filter((r) => !want.length || want.some((t) => r.title.toLowerCase().includes(t))).slice(0, limit);
+    } },
   ];
 }
 /** The same from Apollo, which needs its own company id ($0.026). A backup for `jobs`, or the first choice without a domain. */

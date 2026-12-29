@@ -78,7 +78,8 @@ export async function run(provider, endpoint, { body, query, path, maxCost, key 
   const input = { ...(body && { body }), ...(query && { queryParams: query }), ...(path && { pathParams: path }) };
   for (let n = 1; ; n++) {
     try {
-      const idem = createHash("sha256").update(`${key}#${n}`).digest("hex").slice(0, 40);
+      // The question is part of it: a key that is used again for another question never replays the old answer.
+      const idem = createHash("sha256").update(JSON.stringify([key, n, provider, endpoint, input])).digest("hex").slice(0, 40);
       return await runOnce({ provider, endpoint, input, maxCost }, idem, timeout);
     } catch (e) {
       if (!e.runId || !e.retry || e.code === "WAIT_TIMEOUT" || n >= attempts) throw e;

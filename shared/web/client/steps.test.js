@@ -41,7 +41,19 @@ const samples = {
   siteTraffic: [s.siteTraffic("a.com"), [
     [{ items: [{ metrics: { organic: { count: 10, etv: 99.6, pos_1: 1, pos_2_3: 2, pos_4_10: 3 } } }] }], [{ monthly_visits: 100, global_rank: 5 }],
   ], (r) => r.traffic === 100 && r.top10 === 6 || r.visits === 100],
-  jobs: [s.jobs({ domain: "a.com", titles: ["sales"] }), [{ data: [{ job_title: "Sales Lead", url: "https://a.com/j", city: "Austin", date_posted: "2026-12-01" }], metadata: {} }], (r) => r[0].title === "Sales Lead" && r[0].date === "2026-12-01"],
+  jobs: [s.jobs({ domain: "a.com", titles: ["sales"] }), [{ data: [{ job_title: "Sales Lead", url: "https://a.com/j", city: "Austin", date_posted: "2026-12-01" }], metadata: {} }, { "Job Openings": 2, jobs: [{ title: "Sales Lead", url: "https://a.com/j", location: "Austin" }, { title: "Cook" }] }], (r) => r.length === 1 && r[0].title === "Sales Lead" && r[0].city === "Austin"],
+  findCompanies: [s.findCompanies({ query: "bakeries" }), [
+    { results: [{ name: "A", domain: "a.com", industries: ["Food"], employees: { count: null, min: 11, max: 50 }, headquarters: { city: "Austin", region: "Texas", country_code: "US" }, funding: { stage: "series_a", latest_round: { type: "series_a", date: "2026-12-01", amount_usd: 5e6 } } }], next_cursor: "c2" },
+    { results: [{ url: "https://www.a.com", entities: [{ properties: { name: "A", headquarters: { address: "1 Main St, Austin, Texas 78701, US", city: "Austin" }, financials: { fundingLatestRound: { name: "Series A", date: "2026-12-01", amount: 5e6 } }, webTraffic: { visitsMonthly: 9, history: [{ value: 5 }, { value: 100 }, { value: 1 }, { value: 1 }, { value: 200 }] } } }] }] },
+  ], (r) => { const c = r.companies[0]; return c.domain === "a.com" && c.state === "Texas" && c.lastRound.usd === 5e6 && (c.visitsGrowth === 100 ? r.next === null : r.next.cursor === "c2" && c.stage === "series a"); }],
+  filterCompanies: [s.filterCompanies({ keywords: ["bakery"], sizes: ["11-50"], locations: ["Austin"] }), [
+    { organizations: [{ id: "o1", name: "A", primary_domain: "a.com", organization_city: "Austin", organization_headcount_twelve_month_growth: 0.22 }, { id: "o2", name: "No site" }], accounts: [], pagination: { total_entries: 150, total_pages: 2 } },
+    { results: [{ name: "A", domain: "a.com", headquarters: { city: "Austin" } }], next_cursor: null },
+  ], (r) => r.companies.length === 1 && r.companies[0].city === "Austin" && (r.total ? r.next.page === 2 && r.companies[0].growth12 === 22 && r.companies[0].apolloId === "o1" : r.next === null)],
+  newlyFunded: [s.newlyFunded({ domains: ["a.com", "b.com"], since: "2026-12-01" }), [
+    { organizations: [{ id: "o1", name: "A", primary_domain: "a.com" }] },
+    { data: [{ title: "A raises", url: "https://n.com", published_date: "2026-12-03T00:00:00", company_mentions: [{ website: "https://www.a.com", is_primary: true }, { website: "https://b.com", is_primary: false }] }] },
+  ], (r) => r.length === 1 && r[0].domain === "a.com"],
   findPeople: [s.findPeople({ domains: ["a.com"], levels: ["cxo"] }), [
     { profiles: [{ full_name: "Ann Lee", job_title: "CEO", linkedin_url: "linkedin.com/in/ann", job_company_name: "A", job_company_website: "a.com" }] },
     { people: [{ name: "Ann Lee", title: "CEO", linkedinUrl: "https://linkedin.com/in/ann", company: { name: "A", website: "https://a.com" } }] },
@@ -86,6 +98,14 @@ test("nothing found is not an error", () => {
   assert.equal(at(s.linkedinProfile("u"), 0)({ found: false, data: null }), null);
   const mail = s.findEmail({ firstName: "Ann", lastName: "Lee", domain: "a.com" });
   assert.deepEqual([{ email_status: "not_found" }, { matches: [] }, { emails: [], found: null }, { data: { email: null } }, { person: null }].map((o, i) => mail[i].pick(o)), [null, null, null, null, null]);
+});
+
+test("company pages: the next page goes to the source that has it", () => {
+  assert.deepEqual(s.filterCompanies({ next: { provider: "context.dev", cursor: "c2" } }).map((r) => r.provider), ["context.dev", "apollo"]);
+  const [apollo, words] = s.filterCompanies({ keywords: ["dtc"], sizes: ["11-50", "51-200"], locations: ["Texas"], next: { provider: "apollo", page: 3 } });
+  assert.equal(apollo.query.page, 3);
+  assert.deepEqual(apollo.query["organization_num_employees_ranges[]"], ["11,50", "51,200"]);
+  assert.deepEqual(words.body, { query: "dtc companies in Texas", filters: { employees_min: 11, employees_max: 200 } });
 });
 
 test("a dead page is a failure, so the next reader is asked", () => {

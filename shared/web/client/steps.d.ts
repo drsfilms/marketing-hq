@@ -20,9 +20,17 @@ export function maps(o: { query: string; location: string; limit?: number }): Ro
 export interface Company {
   name?: string; domain?: string; website?: string; linkedin?: string; industry?: string; description?: string; size?: string; employees?: number;
   founded?: number; city?: string; state?: string; country?: string; phone?: string; revenue?: number; revenueText?: string; funding?: number;
-  stage?: string; technologies?: string[]; keywords?: string[]; raw: any;
+  stage?: string; technologies?: string[]; keywords?: string[]; apolloId?: string; growth6?: number; growth12?: number; growth24?: number; raw: any;
 }
 export function company(domain: string, o?: { full?: boolean }): Route<Company | null>[];
+export interface FoundCompany extends Omit<Company, "raw"> {
+  lastRound?: { date: string; stage?: string; usd?: number }; visits?: number; visitsGrowth?: number;
+}
+export interface NextPage { provider: string; page?: number; cursor?: string }
+export interface CompanyPage { companies: FoundCompany[]; next: NextPage | null; total?: number }
+export function findCompanies(o: { query: string; countries?: string[]; min?: number; max?: number; limit?: number; next?: NextPage | null }): Route<CompanyPage>[];
+export function filterCompanies(o: { keywords?: string[]; sizes?: string[]; locations?: string[]; next?: NextPage | null }): Route<CompanyPage>[];
+export function newlyFunded(o: { domains: string[]; since: string }): Route<Array<{ domain: string; date?: string; title?: string; url?: string }>>[];
 export interface LinkedinCompany {
   name: string; description?: string; tagline?: string; industry?: string; employees?: number; size?: string; followers?: number; founded?: number;
   headquarters?: string; website?: string; url: string;
