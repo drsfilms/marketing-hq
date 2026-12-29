@@ -1,7 +1,7 @@
 // Offline: node --test. Every request goes to a fake fetch.
 import assert from "node:assert/strict";
 import { beforeEach, test } from "node:test";
-import { ask, Budget, CallError, FAST, forgetHealth, llm, lookup, run, runFirst, timing, WATCH, watch } from "./index.js";
+import { ask, Budget, CallError, FAST, forgetHealth, llm, lookup, nothing, run, runFirst, timing, WATCH, watch } from "./index.js";
 
 timing.second = 0;
 let calls, answers;
@@ -212,4 +212,22 @@ test("a miss of a weakMiss route is checked with the next one", async () => {
   assert.equal((await runFirst(weak)).route.provider, "backup");
   answers = [miss(), miss()];
   await assert.rejects(runFirst(weak), (e) => e.providerStatus === 404);
+});
+
+test("an empty list of a weakMiss route goes on to the next one, and what it cost is kept", async () => {
+  forgetHealth();
+  const weak = [{ ...routes[0], weakMiss: true, pick: () => { throw nothing(); } }, routes[1]];
+  answers = [[200, done()], [200, done()]];
+  const r = await runFirst(weak);
+  assert.equal(r.route.provider, "backup");
+  assert.equal(r.usd, 0.02);
+});
+
+test("a picture is sent with the type of its bytes", async () => {
+  const png = Buffer.from("89504e470d0a1a0a0000000d49484452", "hex").toString("base64");
+  answers = [[200, { choices: [{ message: { content: "ok" }, finish_reason: "stop" }], usage: {} }]];
+  await ask({ prompt: [{ type: "text", text: "p" }, { type: "image_url", image_url: { url: `data:image/jpeg;base64,${png}` } }, { type: "image_url", image_url: { url: "https://a.test/x.jpg" } }] });
+  const parts = calls[0].body.messages.at(-1).content;
+  assert.equal(parts[1].image_url.url, `data:image/png;base64,${png}`);
+  assert.equal(parts[2].image_url.url, "https://a.test/x.jpg");
 });

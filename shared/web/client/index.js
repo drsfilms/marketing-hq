@@ -135,6 +135,9 @@ export async function lookup(routes, options) {
   }
 }
 
+/** What a `pick` throws when the answer is an empty list: the same as a provider's 404. */
+export const nothing = (what = "no results") => new CallError(what, { providerStatus: 404 });
+
 const overBudget = (b) => new CallError(`the spending limit of $${b.limit.toFixed(2)} is reached ($${b.usd.toFixed(3)} spent)`, { code: "BUDGET", fatal: true });
 
 // Endpoints that failed three times in a row go to the back of the queue for ten minutes, so a job with a hundred
@@ -163,7 +166,7 @@ export const forgetHealth = () => health.clear();
  * timeout  seconds for each endpoint.
  *
  * A provider's 404 ("no such person") is an answer, so it is thrown right away like run() does. On a route with
- * `weakMiss` it is not trusted: the next route is asked. After an error with code "PROVIDER_OUT" (no key, no credits)
+ * `weakMiss` it is not trusted: the next route is asked; its `pick` may throw `nothing()` for an empty list. After an error with code "PROVIDER_OUT" (no key, no credits)
  * every route of that provider is passed over, and stays at the back of the queue for ten minutes.
  */
 export async function runFirst(routes, { key = randomUUID(), budget = new Budget(), timeout = 120 } = {}) {
@@ -184,7 +187,7 @@ export async function runFirst(routes, { key = randomUUID(), budget = new Budget
       return { output, usd: paid + cost, runId: got.runId, route: r };
     } catch (e) {
       // A call that was given up on may still be charged, so it counts in full.
-      if (e instanceof CallError) cost = e.code === "WAIT_TIMEOUT" || e.code === "UNREACHABLE" ? r.maxCost : e.usd;
+      if (e instanceof CallError) cost = Math.max(cost, e.code === "WAIT_TIMEOUT" || e.code === "UNREACHABLE" ? r.maxCost : e.usd);
       if (r.refused?.test(e.message)) Object.assign(e, { fatal: true, code: "REFUSED" });
       if (e.code === "PROVIDER_OUT") {
         out.add(r.provider);
@@ -242,7 +245,7 @@ export async function llm(body, { api = "chat/completions", gateway: name = proc
   const account = process.env.CLOUDFLARE_ACCOUNT_ID;
   if (!account) throw new CallError("CLOUDFLARE_ACCOUNT_ID is not set", { fatal: true });
   return firstModel(body.model, budget, async (model) => {
-    const request = { ...body, model };
+    const request = { ...body, model, ...(body.messages && { messages: body.messages.map(rightTypes) }) };
     // OpenAI's reasoning models know the limit under another name.
     if (api === "chat/completions" && /^openai\/(gpt-[5-9]|o\d)/.test(model) && request.max_tokens) {
       request.max_completion_tokens = request.max_tokens;
@@ -251,6 +254,21 @@ export async function llm(body, { api = "chat/completions", gateway: name = proc
     const answer = await gateway(account, `v1/${api}`, request, name);
     return Object.assign(answer, { usd: priceOf(model, answer.usage), model });
   });
+}
+
+// Servers often send a PNG as image/jpeg, and Claude refuses a picture whose type is wrong. The bytes decide.
+const rightTypes = (m) => (Array.isArray(m.content) ? { ...m, content: m.content.map((p) => {
+  const [, data] = p.type === "image_url" ? /^data:[^;,]*;base64,(.*)$/s.exec(p.image_url?.url || "") || [] : [];
+  const type = data && imageType(Buffer.from(data.slice(0, 24), "base64"));
+  return type ? { ...p, image_url: { ...p.image_url, url: `data:${type};base64,${data}` } } : p;
+}) } : m);
+
+/** The type of a picture, read from its first bytes, or undefined. */
+export function imageType(b) {
+  if (b[0] === 0xff && b[1] === 0xd8) return "image/jpeg";
+  if (b.toString("latin1", 1, 4) === "PNG") return "image/png";
+  if (b.toString("latin1", 0, 3) === "GIF") return "image/gif";
+  if (b.toString("latin1", 0, 4) === "RIFF" && b.toString("latin1", 8, 12) === "WEBP") return "image/webp";
 }
 
 const gateway = (account, path, body, name) => http(`https://api.cloudflare.com/client/v4/accounts/${account}/ai/${path}`, {
@@ -330,7 +348,7 @@ export async function watch({ system, prompt, media, model = WATCH, maxTokens = 
     contents: [{ role: "user", parts: [
       ...media.map((m) => (m.youtube
         ? { fileData: { fileUri: m.youtube, mimeType: "video/mp4" }, videoMetadata: { startOffset: "0s", endOffset: `${m.seconds || 180}s` } }
-        : { inlineData: { mimeType: m.type, data: Buffer.from(m.data).toString("base64") } })),
+        : { inlineData: { mimeType: imageType(Buffer.from(m.data)) || m.type, data: Buffer.from(m.data).toString("base64") } })),
       { text: prompt },
     ] }],
     generationConfig: { maxOutputTokens: maxTokens, ...(json && { responseMimeType: "application/json" }) },

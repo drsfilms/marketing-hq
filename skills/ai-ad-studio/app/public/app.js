@@ -180,11 +180,11 @@ function drawLayer(ctx, L, doc) {
     }
   } else {
     if (L.shadow) { ctx.shadowColor = "rgba(0,0,0,.45)"; ctx.shadowBlur = 18; ctx.shadowOffsetY = 3; }
-    ctx.textBaseline = "middle";
+    ctx.textBaseline = "alphabetic"; // y is the middle of the capitals: "middle" sits too high in fonts such as Anton
     for (const op of b.lay.ops) {
       if (op.t === "rect") { ctx.fillStyle = op.color; roundRect(ctx, op.x, op.y, op.w, op.h, op.r); ctx.fill(); }
       else if (op.t === "line") { ctx.strokeStyle = op.color; ctx.lineWidth = op.w; ctx.beginPath(); ctx.moveTo(op.x, op.y0); ctx.lineTo(op.x, op.y1); ctx.stroke(); }
-      else { ctx.font = op.font; ctx.fillStyle = op.color; ctx.textAlign = op.align; ctx.fillText(op.s, op.x, op.y + 1); }
+      else { ctx.font = op.font; ctx.fillStyle = op.color; ctx.textAlign = op.align; ctx.fillText(op.s, op.x, op.y + ctx.measureText("H").actualBoundingBoxAscent / 2); }
     }
   }
   ctx.restore();

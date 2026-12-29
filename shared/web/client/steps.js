@@ -10,6 +10,8 @@
 // Seen for real: anyapi, Anymail Finder's finder, Hunter, Apollo match, LiteScrape's reader, DataForSEO, ScrapeCreators.
 // The other answers are read by the names in their documentation, with room for small differences.
 
+import { nothing } from "./index.js";
+
 const get = (o, path) => path.split(".").reduce((x, k) => x?.[k], o);
 /** The first of these fields that holds something. */
 export const first = (o, ...paths) => {
@@ -279,12 +281,17 @@ const apolloRow = (c) => ({
 const percent = (v) => (typeof v === "number" ? Math.round(v * 1000) / 10 : undefined); // 0.12 → 12
 
 const contextSearch = (query, { countries = [], min, max, cursor } = {}) => ({
-  provider: "context.dev", endpoint: "/company/search", maxCost: cost(0.004),
+  // A long description finds nothing here, so an empty first page is not trusted.
+  provider: "context.dev", endpoint: "/company/search", maxCost: cost(0.004), weakMiss: true,
   body: {
     query: query.slice(0, 500), ...(cursor && { cursor }),
     ...((countries.length || min || max) && { filters: clean({ countries: countries.length ? countries : undefined, employees_min: min, employees_max: max }) }),
   },
-  pick: (o) => ({ companies: list(o?.results, contextCompany, "domain"), next: o.next_cursor ? { provider: "context.dev", cursor: o.next_cursor } : null }),
+  pick: (o) => {
+    const companies = list(o?.results, contextCompany, "domain");
+    if (!companies.length && !cursor) throw nothing("no company fits this description");
+    return { companies, next: o.next_cursor ? { provider: "context.dev", cursor: o.next_cursor } : null };
+  },
 });
 
 /**

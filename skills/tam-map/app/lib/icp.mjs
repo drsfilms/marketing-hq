@@ -37,8 +37,9 @@ Return ONE JSON object:
  "hiringRoles":["job titles whose open roles show the pain this seller solves, 3-6"],
  "techWatch":["tools a good-fit buyer uses, or competitors, 3-8"],
  "custom":[{"id":"short_snake","label":"short label","question":"a yes/no question about a company that shows fit or timing","weight":25}],
- "segments":[{"name":"segment name","source":"semantic","query":"one-sentence company search"},{"name":"…","source":"apollo","keywords":"tag, tag","employees":"11,50; 51,200","locations":"United States"}]}
+ "segments":[{"name":"segment name","source":"semantic","query":"what the companies do and where, under 12 words, such as US B2B software startups building AI products"},{"name":"…","source":"apollo","keywords":"tag, tag","employees":"11,50; 51,200","locations":"United States"}]}
 Give 2-3 custom questions and 3-5 segments (mix semantic and apollo).
+An apollo segment finds companies that have ANY of its tags, so give 1-2 narrow tags ("issue tracking"), never broad ones ("software development", "saas").
 Custom questions must be narrow and checkable on the web for one company, and true for under 30% of companies (e.g. "Is the company hiring a marketing analyst?", "Does the company run ads on Meta?"). Never vague ones like "Is the company growing?". Default weight 15.`,
   });
   const icp = {

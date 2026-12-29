@@ -142,3 +142,10 @@ test("finders that cannot use what is known are left out", () => {
   assert.deepEqual(s.findPhone({ firstName: "Ann", lastName: "Lee", company: "A" }).map((r) => r.provider), ["outbound.dev"]);
   assert.deepEqual(s.findPeople({ about: "who run bakeries", countries: ["France"] }).map((r) => r.body.query), ["People who run bakeries in France"]);
 });
+
+test("an empty first page of the company search is not trusted, a later one is", () => {
+  const pick = (next) => s.findCompanies({ query: "bakeries", next })[0].pick;
+  assert.throws(() => pick()({ results: [] }), (e) => e.providerStatus === 404);
+  assert.deepEqual(pick({ provider: "context.dev", cursor: "c2" })({ results: [], next_cursor: null }), { companies: [], next: null });
+  assert.equal(s.findCompanies({ query: "bakeries" })[0].weakMiss, true);
+});
