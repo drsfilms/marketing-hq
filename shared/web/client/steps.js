@@ -50,6 +50,12 @@ const day = (v) => {
   return Number.isNaN(d.getTime()) ? undefined : d.toISOString().slice(0, 10);
 };
 const has = (o) => Object.values(o).some(Boolean);
+// DataForSEO sometimes gives Google's own redirect in place of a result's address. Those rows are of no use.
+const direct = (rows) => {
+  const ok = rows.filter((r) => !/^https?:\/\/(www\.)?google\.[a-z.]+\/(goto|url)\b/.test(r.url));
+  if (rows.length && !ok.length) throw new Error("answered with redirect links only");
+  return ok;
+};
 
 // ---------------------------------------------------------------- web
 
@@ -66,7 +72,7 @@ export function webSearch({ q, num: n = 10, country = "us", language = "en" }) {
   const pages = Math.max(1, Math.ceil(n / 10));
   const row = (r, i) => ({ title: r.title, url: first(r, "url", "link"), snippet: first(r, "description", "snippet"), domain: domainOf(first(r, "url", "link")), position: first(r, "rank_group", "rank", "position") || i + 1 });
   return [
-    { provider: "dataforseo", endpoint: "/serp/google-organic", body: { keyword: q, location_code: seo(country), language_code: language, depth: pages * 10 }, maxCost: cost(0.002 * pages), pick: (o) => list(serp(o, "organic"), row, "url").slice(0, n) },
+    { provider: "dataforseo", endpoint: "/serp/google-organic", body: { keyword: q, location_code: seo(country), language_code: language, depth: pages * 10 }, maxCost: cost(0.002 * pages), pick: (o) => direct(list(serp(o, "organic"), row, "url")).slice(0, n) },
     { provider: "crawl4ai", endpoint: "/web/serp", body: { q, num: pages * 10, country, language }, maxCost: cost(0.00043 * pages), pick: (o) => list(first(o, "rows", "results", "organic") || o?.rows, row, "url").slice(0, n) },
   ];
 }
@@ -76,7 +82,7 @@ export function news({ q, num: n = 10, country = "us", language = "en" }) {
   const pages = Math.max(1, Math.ceil(n / 10));
   const row = (r) => ({ title: r.title, url: first(r, "url", "link"), source: first(r, "source.name", "source", "domain"), date: first(r, "timestamp", "time", "published_at", "published", "date"), snippet: first(r, "snippet", "summary", "description") });
   return [
-    { provider: "dataforseo", endpoint: "/serp/google-news", body: { keyword: q, location_code: seo(country), language_code: language, depth: pages * 10 }, maxCost: cost(0.002 * pages), pick: (o) => list(serp(o), row, "url").slice(0, n) },
+    { provider: "dataforseo", endpoint: "/serp/google-news", body: { keyword: q, location_code: seo(country), language_code: language, depth: pages * 10 }, maxCost: cost(0.002 * pages), pick: (o) => direct(list(serp(o), row, "url")).slice(0, n) },
     { provider: "crawl4ai", endpoint: "/google/news", body: { query: q, limit: n, lang: language, country: country.toUpperCase() }, maxCost: cost(0.00012), pick: (o) => list(o?.rows, row, "url").slice(0, n) },
     { provider: "litescrape", endpoint: "/google/news", query: { q, hl: language, gl: country, limit: n }, maxCost: cost(0.00015), pick: (o) => list(first(o, "articles", "news_results") || o?.articles, row, "url").slice(0, n) },
   ];

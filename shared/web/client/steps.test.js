@@ -149,3 +149,10 @@ test("an empty first page of the company search is not trusted, a later one is",
   assert.deepEqual(pick({ provider: "context.dev", cursor: "c2" })({ results: [], next_cursor: null }), { companies: [], next: null });
   assert.equal(s.findCompanies({ query: "bakeries" })[0].weakMiss, true);
 });
+
+test("a search answer with Google's redirect links only goes to the backup", () => {
+  const goto = (u) => ({ type: "organic", title: "T", url: u });
+  const pick = s.webSearch({ q: "x" })[0].pick;
+  assert.equal(pick([{ items: [goto("https://www.google.com/goto?url=a"), goto("https://a.com/")] }]).length, 1);
+  assert.throws(() => pick([{ items: [goto("https://www.google.com/goto?url=a")] }]), /redirect/);
+});

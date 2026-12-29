@@ -12,6 +12,14 @@
       "types": "./steps.d.ts",
       "default": "./steps.js"
     },
+    "./seo": {
+      "types": "./seo.d.ts",
+      "default": "./seo.js"
+    },
+    "./google": {
+      "types": "./google.d.ts",
+      "default": "./google.js"
+    },
     "./files": {
       "types": "./files.d.ts",
       "default": "./files.js"

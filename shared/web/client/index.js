@@ -28,9 +28,9 @@ export class CallError extends Error {
   }
 }
 
-// One HTTP request. Retries network errors, 429 and 5xx, but not past `until` (a Date.now() value).
-async function http(url, { method = "POST", body, headers, key, tries = 5, who, hints = {}, until = Infinity }) {
-  const h = { "content-type": "application/json", "user-agent": UA, ...headers };
+/** One JSON request. Retries network errors, 429 and 5xx, but not past `until` (a Date.now() value). For google.js. */
+export async function http(url, { method = "POST", body, headers, key, tries = 5, who, hints = {}, until = Infinity }) {
+  const h = { ...(!(body instanceof URLSearchParams) && { "content-type": "application/json" }), "user-agent": UA, ...headers };
   if (key) h.authorization = `Bearer ${key}`;
   for (let n = 0; ; n++) {
     let wait = Math.min(60, 3 * 2 ** n) + Math.random() * 2;
@@ -38,7 +38,7 @@ async function http(url, { method = "POST", body, headers, key, tries = 5, who, 
     const patience = Math.max(1000, Math.min(330_000, until - Date.now()));
     let res, raw;
     try {
-      res = await fetch(url, { method, headers: h, body: body && JSON.stringify(body), signal: AbortSignal.timeout(patience) });
+      res = await fetch(url, { method, headers: h, body: body instanceof URLSearchParams ? body : body && JSON.stringify(body), signal: AbortSignal.timeout(patience) });
       raw = await res.text();
     } catch (e) {
       if (last) throw new CallError(`${who} unreachable: ${e.cause?.code || e.message}`, { retry: true, code: "UNREACHABLE" });
@@ -50,7 +50,7 @@ async function http(url, { method = "POST", body, headers, key, tries = 5, who, 
     // Monid answers a run with the provider's own status, so an answer that holds a run is an answer.
     if (d && (res.ok || d.runId)) return d;
     const code = d?.errorCode;
-    const why = d?.message || d?.errors?.[0]?.message || d?.error?.message || raw.slice(0, 300);
+    const why = d?.message || d?.errors?.[0]?.message || d?.error_description || d?.error?.message || raw.slice(0, 300);
     const retry = res.ok || res.status === 429 || res.status >= 500 || code === "IDEMPOTENCY_KEY_IN_USE";
     if (!retry || last) throw new CallError(`${who} ${res.status} ${code || ""}: ${why}${hints[res.status] || ""}`, { retry, code, fatal: [401, 402, 403].includes(res.status) });
     const after = Number(res.headers.get("retry-after"));

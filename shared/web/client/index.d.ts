@@ -11,6 +11,11 @@ export class CallError extends Error {
   constructor(message: string, info?: Partial<Pick<CallError, "retry" | "code" | "runId" | "providerStatus" | "usd" | "fatal">>);
 }
 
+export function http(url: string, options: {
+  method?: string; body?: Record<string, unknown> | URLSearchParams; headers?: Record<string, string>; key?: string; tries?: number; who: string;
+  hints?: Record<number, string>; until?: number;
+}): Promise<any>;
+
 export interface RunOptions {
   body?: Record<string, unknown>;
   query?: Record<string, unknown>;
