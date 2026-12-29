@@ -17,7 +17,7 @@ export function personRow(r) {
     skills: d.skills || "", languages: d.languages || "", photo: d.photo || "",
     email: r.email || "",
     emailVerify: r.email_verify || "",          // ok | catch_all | unknown | webmail
-    emailSource: r.email_source || "",          // anymailfinder | hunter | apollo
+    emailSource: r.email_source || "",          // anymailfinder | datalegion | apollo | hunter
     companySize: d.companySize || "",
     enriched: !!r.enriched_at,
     profileUrl: d.profileUrl || r.profile_url || "",

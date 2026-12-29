@@ -18,28 +18,30 @@ const sleep = (seconds) => new Promise((r) => setTimeout(r, seconds * timing.sec
  * retry           true when the same request may work later
  * providerStatus  the provider's HTTP status, only when the run itself finished (404 = the provider has no match)
  * usd             what the failed run cost
+ * fatal           no other endpoint can help: no valid key, no money, or the spending limit is reached
  */
 export class CallError extends Error {
-  constructor(message, { retry = false, code, runId, providerStatus, usd = 0 } = {}) {
+  constructor(message, { retry = false, code, runId, providerStatus, usd = 0, fatal = false } = {}) {
     super(message);
     this.name = "CallError";
-    Object.assign(this, { retry, code, runId, providerStatus, usd });
+    Object.assign(this, { retry, code, runId, providerStatus, usd, fatal });
   }
 }
 
-// One HTTP request. Retries network errors, 429 and 5xx.
-async function http(url, { method = "POST", body, headers, key, tries = 5, who, hints = {} }) {
+// One HTTP request. Retries network errors, 429 and 5xx, but not past `until` (a Date.now() value).
+async function http(url, { method = "POST", body, headers, key, tries = 5, who, hints = {}, until = Infinity }) {
   const h = { "content-type": "application/json", "user-agent": UA, ...headers };
   if (key) h.authorization = `Bearer ${key}`;
   for (let n = 0; ; n++) {
     let wait = Math.min(60, 3 * 2 ** n) + Math.random() * 2;
-    const last = n >= tries - 1;
+    const last = n >= tries - 1 || Date.now() + wait * timing.second > until;
+    const patience = Math.max(1000, Math.min(330_000, until - Date.now()));
     let res, raw;
     try {
-      res = await fetch(url, { method, headers: h, body: body && JSON.stringify(body), signal: AbortSignal.timeout(330_000) });
+      res = await fetch(url, { method, headers: h, body: body && JSON.stringify(body), signal: AbortSignal.timeout(patience) });
       raw = await res.text();
     } catch (e) {
-      if (last) throw new CallError(`${who} unreachable: ${e.cause?.code || e.message}`, { retry: true });
+      if (last) throw new CallError(`${who} unreachable: ${e.cause?.code || e.message}`, { retry: true, code: "UNREACHABLE" });
       await sleep(wait);
       continue;
     }
@@ -50,15 +52,15 @@ async function http(url, { method = "POST", body, headers, key, tries = 5, who, 
     const code = d?.errorCode;
     const why = d?.message || d?.errors?.[0]?.message || d?.error?.message || raw.slice(0, 300);
     const retry = res.ok || res.status === 429 || res.status >= 500 || code === "IDEMPOTENCY_KEY_IN_USE";
-    if (!retry || last) throw new CallError(`${who} ${res.status} ${code || ""}: ${why}${hints[res.status] || ""}`, { retry, code });
+    if (!retry || last) throw new CallError(`${who} ${res.status} ${code || ""}: ${why}${hints[res.status] || ""}`, { retry, code, fatal: [401, 402, 403].includes(res.status) });
     const after = Number(res.headers.get("retry-after"));
     if (after > 0) wait = after + 1;
     await sleep(wait);
   }
 }
 
-const monid = (method, path, body, headers) => http(MONID + path, {
-  method, body, headers, who: "Monid", key: process.env.MONID_API_KEY?.trim(),
+const monid = (method, path, body, headers, until) => http(MONID + path, {
+  method, body, headers, until, who: "Monid", key: process.env.MONID_API_KEY?.trim(),
   hints: { 401: ". No valid Monid key: set the MONID_API_KEY secret.", 402: ". Top up at https://app.monid.ai/wallet" },
 });
 
@@ -86,9 +88,9 @@ export async function run(provider, endpoint, { body, query, path, maxCost, key 
 }
 
 async function runOnce(request, idem, timeout) {
-  let r = await monid("POST", "/v1/run", request, { "idempotency-key": idem });
-  const runId = r.runId;
   const end = Date.now() + timeout * 1000;
+  let r = await monid("POST", "/v1/run", request, { "idempotency-key": idem }, end);
+  const runId = r.runId;
   for (let pause = 3; GOING.has(r.status); pause = Math.min(15, pause * 1.4)) {
     if (Date.now() > end) throw new CallError(`run ${runId} is still going after ${timeout}s`, { retry: true, runId, code: "WAIT_TIMEOUT" });
     await sleep(pause);
@@ -109,17 +111,98 @@ async function runOnce(request, idem, timeout) {
     });
 }
 
+/** What one job may spend, in US dollars. Calls running side by side cannot pass the limit together. */
+export class Budget {
+  constructor(limit = Infinity) {
+    this.limit = limit;
+    this.usd = 0; // spent so far
+    this.held = 0; // set aside for calls that are still running
+  }
+  fits(usd) {
+    return this.usd + this.held + usd <= this.limit + 1e-9;
+  }
+}
+
+// Endpoints that failed three times in a row go to the back of the queue for ten minutes, so a job with a hundred
+// rows does not wait for the same dead endpoint a hundred times.
+const health = new Map();
+const nameOf = (r) => `${r.provider} ${r.endpoint} ${r.label || r.body?.route || ""}`.trim();
+const isDown = (r) => (health.get(nameOf(r))?.until || 0) > Date.now();
+function report(r, ok) {
+  const h = health.get(nameOf(r)) || { fails: 0, until: 0 };
+  h.fails = ok ? 0 : h.fails + 1;
+  h.until = h.fails >= 3 ? Date.now() + 600_000 : 0;
+  health.set(nameOf(r), h);
+}
+/** For tests. */
+export const forgetHealth = () => health.clear();
+
+/**
+ * The same question to several endpoints, cheapest first: the next one is asked only when one is down, too slow,
+ * dearer than its limit, or answers something unusable. Returns { output, usd, runId, route }.
+ *
+ * routes   [{ provider, endpoint, body, query, path, maxCost, pick, label, timeout, weakMiss }]. `pick(output)` turns the
+ *          provider's answer into the shape the app uses, and throws when it cannot.
+ * budget   a Budget. An endpoint that no longer fits is skipped; when none fits the error has code "BUDGET".
+ * timeout  seconds for each endpoint.
+ *
+ * A provider's 404 ("no such person") is an answer, so it is thrown right away like run() does. On a route with
+ * `weakMiss` it is not trusted: the next route is asked.
+ */
+export async function runFirst(routes, { key = randomUUID(), budget = new Budget(), timeout = 120 } = {}) {
+  const order = [...routes].sort((a, b) => isDown(a) - isDown(b));
+  let failure, noMatch, paid = 0;
+  for (const r of order) {
+    if (!budget.fits(r.maxCost)) continue;
+    budget.held += r.maxCost;
+    let cost = 0;
+    try {
+      const got = await run(r.provider, r.endpoint, {
+        body: r.body, query: r.query, path: r.path, maxCost: r.maxCost, key: `${key}|${nameOf(r)}`, timeout: r.timeout || timeout,
+      });
+      cost = got.usd;
+      const output = r.pick ? r.pick(got.output) : got.output;
+      report(r, true);
+      return { output, usd: paid + cost, runId: got.runId, route: r };
+    } catch (e) {
+      // A call that was given up on may still be charged, so it counts in full.
+      if (e instanceof CallError) cost = e.code === "WAIT_TIMEOUT" || e.code === "UNREACHABLE" ? r.maxCost : e.usd;
+      const miss = e.providerStatus === 404;
+      if (!e.fatal) report(r, miss);
+      if (e.fatal || (miss && !r.weakMiss)) throw Object.assign(e, { usd: paid + cost });
+      if (miss) { noMatch = e; continue; }
+      console.warn(`${nameOf(r)} failed: ${String(e.message).slice(0, 200)}`);
+      failure = e instanceof CallError ? e : new CallError(`${nameOf(r)}: ${e.message}`);
+    } finally {
+      budget.held -= r.maxCost;
+      budget.usd += cost;
+      paid += cost;
+    }
+  }
+  failure ||= noMatch || new CallError(`the spending limit of $${budget.limit.toFixed(2)} is reached ($${budget.usd.toFixed(3)} spent)`, { code: "BUDGET", fatal: true });
+  throw Object.assign(failure, { usd: paid });
+}
+
 /**
  * One LLM call through Cloudflare AI Gateway. `body` is the request of the chosen API; model names look like
  * "anthropic/claude-sonnet-5.6". Returns the raw answer.
  * api: "chat/completions" (OpenAI shape), "messages" (Anthropic shape) or "responses".
+ * fallback: other model names to ask, in this order, when the model is unavailable.
  * Billed to the account's prepaid AI Gateway credits, so always set the token limit of the API you use.
  */
-export async function llm(body, { api = "chat/completions", gateway = process.env.AI_GATEWAY_ID || "default" } = {}) {
+export async function llm(body, { api = "chat/completions", gateway = process.env.AI_GATEWAY_ID || "default", fallback = [] } = {}) {
   const account = process.env.CLOUDFLARE_ACCOUNT_ID;
-  if (!account) throw new CallError("CLOUDFLARE_ACCOUNT_ID is not set");
-  return http(`https://api.cloudflare.com/client/v4/accounts/${account}/ai/v1/${api}`, {
-    body, who: "AI Gateway", tries: 3, key: process.env.CLOUDFLARE_API_TOKEN?.trim(), headers: { "cf-aig-gateway-id": gateway },
-    hints: { 401: ". Set the AI_GATEWAY_TOKEN secret: an API token with AI Gateway Run." },
-  });
+  if (!account) throw new CallError("CLOUDFLARE_ACCOUNT_ID is not set", { fatal: true });
+  const models = [body.model, ...fallback.filter((m) => m !== body.model)];
+  for (const [i, model] of models.entries()) {
+    try {
+      return await http(`https://api.cloudflare.com/client/v4/accounts/${account}/ai/v1/${api}`, {
+        body: { ...body, model }, who: "AI Gateway", tries: 3, key: process.env.CLOUDFLARE_API_TOKEN?.trim(), headers: { "cf-aig-gateway-id": gateway },
+        hints: { 401: ". Set the AI_GATEWAY_TOKEN secret: an API token with AI Gateway Run." },
+      });
+    } catch (e) {
+      if (e.fatal || i === models.length - 1) throw e;
+      console.warn(`${model} failed, asking ${models[i + 1]}: ${String(e.message).slice(0, 200)}`);
+    }
+  }
 }

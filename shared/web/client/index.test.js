@@ -1,7 +1,7 @@
 // Offline: node --test. Every request goes to a fake fetch.
 import assert from "node:assert/strict";
 import { beforeEach, test } from "node:test";
-import { CallError, llm, run, timing } from "./index.js";
+import { Budget, CallError, forgetHealth, llm, run, runFirst, timing } from "./index.js";
 
 timing.second = 0;
 let calls, answers;
@@ -88,4 +88,87 @@ test("llm goes to the account's AI Gateway", async () => {
   assert.equal(calls[0].headers["cf-aig-gateway-id"], "default");
   answers = [[400, { errors: [{ message: "bad model" }] }]];
   await assert.rejects(llm({}), /bad model/);
+});
+
+const routes = [
+  { provider: "cheap", endpoint: "/a", maxCost: 0.01, pick: (o) => { if (!o.ok) throw new Error("no ok"); return o.ok; } },
+  { provider: "backup", endpoint: "/b", maxCost: 0.05, pick: (o) => o.ok },
+];
+const asked = () => calls.map((c) => c.body.provider);
+const down = () => [200, done({ providerResponse: { httpStatus: 503, error: "down" }, cost: { value: 0 } })];
+
+test("runFirst stays with the cheap endpoint when it works", async () => {
+  forgetHealth();
+  answers = [[200, done()]];
+  const r = await runFirst(routes);
+  assert.equal(r.output, 1);
+  assert.equal(r.route.provider, "cheap");
+  assert.deepEqual(asked(), ["cheap"]);
+});
+
+test("runFirst moves on when an endpoint is down, gone, dearer or answers nonsense", async () => {
+  const bad = [
+    down(),
+    [404, { errorCode: "ENDPOINT_NOT_FOUND", message: "gone" }],
+    [400, { errorCode: "MAX_COST_EXCEEDED", message: "dearer" }],
+    [200, done({ output: { other: 1 } })],
+  ];
+  for (const first of bad) {
+    forgetHealth();
+    calls.length = 0;
+    answers = [first, [200, done({ cost: { value: 0.03 } })]];
+    const budget = new Budget(1);
+    const r = await runFirst(routes, { budget });
+    assert.deepEqual(asked(), ["cheap", "backup"]);
+    assert.equal(r.usd, budget.usd);
+    assert.equal(budget.held, 0);
+  }
+});
+
+test("runFirst does not ask a dearer endpoint after a confirmed miss, an empty wallet or past the budget", async () => {
+  forgetHealth();
+  answers = [[404, done({ output: null, providerResponse: { httpStatus: 404 } })]];
+  await assert.rejects(runFirst(routes), (e) => e.providerStatus === 404);
+  answers = [[402, { errorCode: "INSUFFICIENT_BALANCE", message: "empty" }]];
+  await assert.rejects(runFirst(routes), (e) => e.fatal && e.code === "INSUFFICIENT_BALANCE");
+  answers = [down()];
+  await assert.rejects(runFirst(routes, { budget: new Budget(0.02) }), /down/);
+  await assert.rejects(runFirst(routes, { budget: new Budget(0.001) }), (e) => e.code === "BUDGET");
+  assert.deepEqual(asked(), ["cheap", "cheap", "cheap"]);
+});
+
+test("runFirst asks a dead endpoint last after three failures", async () => {
+  forgetHealth();
+  for (let i = 0; i < 3; i++) { answers = [down(), [200, done()]]; await runFirst(routes); }
+  calls.length = 0;
+  answers = [[200, done()]];
+  assert.equal((await runFirst(routes)).route.provider, "backup");
+  assert.deepEqual(asked(), ["backup"]);
+});
+
+test("a call that never came back counts in full, and calls side by side share one budget", async () => {
+  forgetHealth();
+  const budget = new Budget(0.061);
+  answers = Array.from({ length: 5 }, () => new Error("reset")).concat([[200, done({ cost: { value: 0.03 } })]]);
+  await runFirst(routes, { budget });
+  assert.ok(Math.abs(budget.usd - 0.04) < 1e-9);
+  budget.held = 0.02;
+  await assert.rejects(runFirst(routes, { budget }), (e) => e.code === "BUDGET");
+});
+
+test("llm asks the fallback model when the first one is unavailable", async () => {
+  process.env.CLOUDFLARE_ACCOUNT_ID = "acc";
+  answers = [[400, { errors: [{ message: "model not found" }] }], [200, { choices: [] }]];
+  await llm({ model: "a/one" }, { fallback: ["b/two"] });
+  assert.deepEqual(calls.map((c) => c.body.model), ["a/one", "b/two"]);
+});
+
+test("a miss of a weakMiss route is checked with the next one", async () => {
+  forgetHealth();
+  const miss = () => [404, done({ output: null, providerResponse: { httpStatus: 404 } })];
+  const weak = [{ ...routes[0], weakMiss: true }, routes[1]];
+  answers = [miss(), [200, done()]];
+  assert.equal((await runFirst(weak)).route.provider, "backup");
+  answers = [miss(), miss()];
+  await assert.rejects(runFirst(weak), (e) => e.providerStatus === 404);
 });

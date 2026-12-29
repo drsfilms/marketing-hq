@@ -5,7 +5,7 @@
 // engagement is in. Called by the daily "track" cron and by "Check now" in the UI.
 import { coreEnv, numberEnv } from "./config";
 import { pool, instanceId, queueTrackedJob } from "./store";
-import { itemsOf, tool, TOOLS, type Spend } from "./tools";
+import { STEPS, tool, type Spend } from "./tools";
 import { parsePostUrl } from "./parse";
 
 export interface TrackedProfile {
@@ -92,12 +92,12 @@ export async function checkProfile(tp: TrackedProfile): Promise<{ username: stri
     const spend: Spend = { usd: 0 };
     let cursor: string | null | undefined;
     for (let page = 1; page <= MAX_POST_PAGES; page++) {
-      const answer = await tool(TOOLS.profilePosts,
-        { body: { url: `https://www.linkedin.com/in/${encodeURIComponent(tp.username)}`, includeReposts: false, ...(cursor && { cursor }) } },
+      const answer = await tool(
+        STEPS.posts({ url: `https://www.linkedin.com/in/${encodeURIComponent(tp.username)}`, includeReposts: false, ...(cursor && { cursor }) }),
         `pe-${instanceId}-tp${tp.id}-${day}-p${page}`, spend);
       if (answer === null) throw new Error("LinkedIn has no public profile with this name.");
       const before = posts.size;
-      const found: FeedPost[] = itemsOf(answer, TOOLS.profilePosts);
+      const found: FeedPost[] = answer.items;
       for (const it of found) posts.set(String(it.id || it.url), it);
       const times = found.map((it) => postedAtOf(it)?.getTime()).filter((t): t is number => !!t);
       cursor = answer.nextCursor;

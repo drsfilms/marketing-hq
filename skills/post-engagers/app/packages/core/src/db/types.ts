@@ -17,6 +17,7 @@ export interface JobsTable {
   total_comments: number | null;
   max_profiles: Generated<number>;
   credits: Generated<string>;
+  max_usd: string | null;
   created_by: string | null;
   created_at: Generated<Date>;
   started_at: Date | null;

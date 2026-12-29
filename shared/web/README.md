@@ -10,7 +10,7 @@ Every web app in this repository runs the same way on Cloudflare:
 | Path | What it is |
 | --- | --- |
 | `app.mjs` | the only command: `prepare`, `test`, `dev`, `deploy`, `secret`, `call` |
-| `client/` | `run()` for Monid and `llm()` for AI Gateway. The JavaScript twin of `shared/monid.py` |
+| `client/` | `run()` and `runFirst()` for Monid, `llm()` for AI Gateway. The JavaScript twin of `shared/monid.py` |
 | `worker/` | the Worker and the container's life. Copied into `<app>/.cloudflare` when it is needed |
 | `template/` | the smallest app that works. Copy it to start a new one |
 
@@ -60,15 +60,24 @@ gateway other than `default`, and set a spending limit on that gateway in the da
 ## The client
 
 ```js
-import { run, llm, CallError } from "@app/client";
+import { run, runFirst, llm, Budget, CallError } from "@app/client";
 
 const { output, usd } = await run("provider", "/endpoint", { body: { ... }, maxCost: 0.01, key: "job-7-step-2" });
-const answer = await llm({ model: "...", messages: [...] });
+const answer = await llm({ model: "...", messages: [...] }, { fallback: ["another-model"] });
+
+const budget = new Budget(0.5); // dollars for the whole job
+const { output: email } = await runFirst([
+  { provider: "cheap", endpoint: "/a", body: { ... }, maxCost: 0.01, pick: (o) => o.email },
+  { provider: "backup", endpoint: "/b", query: { ... }, maxCost: 0.03, pick: (o) => o.data.email },
+], { budget, key: "job-7-step-2" });
 ```
 
 - Every paid call names a limit in dollars. Monid refuses a dearer call without charging.
 - Every call carries an idempotency key. Pass your own `key` when a restart must not pay twice: the same key and input
   returns the first run's answer for free.
+- `runFirst()` asks the same question of several endpoints, cheapest first. It moves on when one is down, gone, too slow,
+  dearer than its limit, or answers something `pick` cannot use. It stops at "no such person" (404), an empty wallet,
+  a missing key, and the job's `Budget`. After three failures in a row an endpoint is asked last for ten minutes.
 - An error is a `CallError` with `retry`, `code`, `providerStatus` and what the failed call cost.
 - Look up a new endpoint's schema and price with Monid's `/v1/discover` and `/v1/inspect` first. Both are free.
 

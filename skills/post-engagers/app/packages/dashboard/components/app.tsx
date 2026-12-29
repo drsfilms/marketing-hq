@@ -16,6 +16,7 @@ type Job = {
   totalComments: number | null;
   maxProfiles: number;
   usd: number;
+  maxUsd: number | null;
   createdAt: string;
   source: string;
   newPeople: number;
@@ -66,6 +67,7 @@ type Stats = {
   new7: number;
   usd: number;
   rates: { post: number; profile: number; email: number };
+  defaultMaxUsd: number;
   waterfall: string[];
   defaultMaxProfiles: number;
   engagementCap: number;
@@ -385,7 +387,7 @@ function PeopleTable({ rows, toast }: { rows: Person[]; toast: (msg: string) => 
                     <td>
                       {r.email ? (
                         <>
-                          <button className={`email ${v}`} data-copy={r.email} title={`Hunter: ${r.emailVerify || "not checked"} · click to copy`} type="button"><span className="vd" />{r.email}</button>
+                          <button className={`email ${v}`} data-copy={r.email} title={`Check: ${r.emailVerify || "none"} · found by ${r.emailSource || "?"} · click to copy`} type="button"><span className="vd" />{r.email}</button>
                           <span className="src">{vlabel}{r.emailSource ? ` · ${r.emailSource}` : ""}</span>
                         </>
                       ) : (
@@ -467,7 +469,7 @@ function Home() {
       <Topbar crumb="Post Engagers" title="New scrape" />
       <div id="view"><div className="page">
         <h1>Everyone who engaged with a post, with a verified email.</h1>
-        <p className="lead">Paste a public LinkedIn post. We pull the people who reacted or commented (up to {stats.engagementCap} of each), open their profile, find a work email ({stats.waterfall.join(" → ")}) and verify it with Hunter. No LinkedIn login. Ask your agent, in the top right, can queue the first post or tracked profile for you.</p>
+        <p className="lead">Paste a public LinkedIn post. We pull the people who reacted or commented (up to {stats.engagementCap} of each), open their profile, find a work email ({stats.waterfall.join(" → ")}) and check it. No LinkedIn login. Ask your agent, in the top right, can queue the first post or tracked profile for you.</p>
         <div className="card card-pad">
           <form onSubmit={async (ev) => {
             ev.preventDefault();
@@ -475,7 +477,7 @@ function Home() {
             setError("");
             const data = new FormData(ev.currentTarget);
             try {
-              const j = await api<Job>("/api/jobs", { method: "POST", body: JSON.stringify({ url: data.get("url"), maxProfiles: Number(data.get("cap")) }) });
+              const j = await api<Job>("/api/jobs", { method: "POST", body: JSON.stringify({ url: data.get("url"), maxProfiles: Number(data.get("cap")), maxUsd: data.get("limit") }) });
               location.hash = `#/job/${j.id}`;
             } catch (e) {
               setError(e instanceof Error ? e.message : String(e));
@@ -488,6 +490,7 @@ function Home() {
             </div>
             <div className="opts">
               <label>Profile cap <input type="number" name="cap" min={0} max={200} defaultValue={stats.defaultMaxProfiles} /></label>
+              <label>Spend at most $ <input type="number" name="limit" min={0.01} step={0.01} placeholder={stats.defaultMaxUsd.toFixed(2)} title="Left empty: enough for the default cap. The scrape stops when it is reached." /></label>
               <span className="badge badge-secondary"><Icon n="coins" className="sm" />${stats.rates.profile} per profile, about ${stats.rates.email} per email found</span>
               <span>Paid from your Monid wallet.</span>
             </div>
