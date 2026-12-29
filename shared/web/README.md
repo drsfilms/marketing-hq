@@ -12,6 +12,8 @@ Every web app in this repository runs the same way on Cloudflare:
 | `app.mjs` | the only command: `prepare`, `test`, `dev`, `deploy`, `secret`, `call` |
 | `client/index.js` | `run()` and `runFirst()` for Monid, `llm()` and `ask()` for AI Gateway. The JavaScript twin of `shared/monid.py` |
 | `client/steps.js` | common lookups (search, news, company, people, emails, phones …), each with its backup endpoints |
+| `client/files.js` | files an app keeps: R2 on Cloudflare, a folder elsewhere; `share()` makes a link for outside tools |
+| `client/images.js` | make, edit and cut out images, each with a backup model |
 | `worker/` | the Worker and the container's life. Copied into `<app>/.cloudflare` when it is needed |
 | `template/` | the smallest app that works. Copy it to start a new one |
 
@@ -40,6 +42,7 @@ themselves. `packages/client` and `.cloudflare` are generated: they are in `.git
 | `slug`, `name` | the Worker's name and the title |
 | `port`, `health` | where the app listens, and a path that answers 200 once it is ready |
 | `busy` | a path that answers `{"busy": true}` while work goes on in the background. The container stays up until it is false |
+| `files` | `true` gives the app its own R2 bucket, made at the first deploy. Used through `@app/client/files` |
 | `start` | a shell command to use instead of the image's `CMD`, for example `npm run db:migrate && exec node server.js` |
 | `size` | `lite` (256 MB), `basic` (1 GB, the default), `standard-1` (4 GB) and up |
 | `sleepMinutes` | idle time before the container stops; 10 by default |
@@ -82,6 +85,9 @@ const { output: email } = await runFirst([
   dearer than its limit, or answers something `pick` cannot use. It stops at "no such person" (404), an empty wallet,
   a missing key, and the job's `Budget`. After three failures in a row an endpoint is asked last for ten minutes.
 - `lookup()` is `runFirst()` with a miss given back as `null`.
+- `@app/client/files`: `put`, `get`, `open` (for a media route, with ranges), `remove`. The container's own disk is lost when
+  it stops, so keep nothing there. `share(key)` gives a tool that fetches its input a signed link; `unshare(key)` ends it.
+- `@app/client/images`: `image()` and `cutout()`. Seedream 5.5 first, Nano Banana 2.1 as its backup, or the other way round.
 - Look in `steps.js` before mapping an endpoint yourself. Every route of a step answers in the same shape.
 - `llm()` takes one model or a list of them, and returns `usd`, worked out from the tokens. `ask()` is the short form for
   a prompt in, text or JSON out.
@@ -105,7 +111,7 @@ A later `deploy` replaces the container when no work is running in it.
 ## Tests
 
 ```sh
-cd shared/web && node --test client/index.test.js client/steps.test.js worker/worker.test.js
+cd shared/web && node --test client/index.test.js client/steps.test.js client/files.test.js worker/worker.test.js
 ```
 
 They are offline and free.

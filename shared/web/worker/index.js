@@ -2,7 +2,7 @@
 // `shared/web/app.mjs` copies it next to an app's app.json. Edit it here, never in the copy.
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import app from "./app.json";
-import { credential, due, isPublic } from "./lib.js";
+import { FILES_HOST, credential, due, fileRequest, isPublic } from "./lib.js";
 import { Runner } from "./runner.js";
 
 const container = (env) => env.APP.getByName("app");
@@ -33,6 +33,14 @@ export class AppContainer extends DurableObject {
   fetch(request) { return this.runner.fetch(request); }
   schedule(names) { return this.runner.schedule(names); }
   alarm() { return this.runner.alarm(); }
+}
+
+/** The app's R2 bucket, as plain HTTP for the container only. The traffic stays on the machine. */
+export class Files extends WorkerEntrypoint {
+  fetch(request) {
+    if (new URL(request.url).hostname !== FILES_HOST) return new Response("Forbidden", { status: 403 });
+    return fileRequest(this.env.FILES, request);
+  }
 }
 
 /** Requests from the container to the keyed hosts pass through here. */

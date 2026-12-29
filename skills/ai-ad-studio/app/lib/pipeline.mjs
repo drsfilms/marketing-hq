@@ -1,25 +1,18 @@
 // Ad → editable layers.
-//   generate: brief + reference images → Sonnet plans copy + layout + a text-free scene → Nano Banana scene
-//   split:    a finished flat ad → Gemini reads every text block → Nano Banana removes the text
-// then both: Nano Banana removes the product (clean background plate) + BiRefNet cutout → product layer
-// (lib/mask.mjs) → doc = background image + product image + live text layers.
+//   generate: brief + reference images → a model plans copy + layout + a text-free scene → an image model makes it
+//   split:    a finished flat ad → a model reads every text block → an image model removes the text
+// then both: the product is cut out of the picture and its place painted in → doc = background image + product image
+// (lib/mask.mjs) + live text layers.
 import sharp from "sharp";
 import { randomUUID } from "node:crypto";
-import { tool, llmJson } from "./tools.mjs";
+import { AD_LIMIT, askJson, Budget, cutSubject, IMAGE_MODELS, makeImage, READER } from "./tools.mjs";
+import { q } from "./db.mjs";
 import * as store from "./storage.mjs";
-import { heroCutout } from "./mask.mjs";
+import { heroCutout, placed } from "./mask.mjs";
 
-export const PLANNER = process.env.PLANNER_MODEL || "anthropic/claude-sonnet-5.5";
-export const READER = process.env.READER_MODEL || "google/gemini-3.8-flash";
-export const CUTOUT = "fal:fal-ai/birefnet/v2";
-export const IMAGE_MODELS = {
-  "nano-banana-2": { tool: "kie:nano-banana-2", credits: 4.6, label: "Nano Banana 2" },
-  "nano-banana-pro": { tool: "kie:nano-banana-pro", credits: 10.35, label: "Nano Banana Pro" },
-};
-export const CUTOUT_CREDITS = 0.5;   // estimate (fal BiRefNet), shown with ≈
+export const DEFAULT_MODEL = "seedream-5.5";
 export const FONTS = ["Montserrat", "Anton", "Bebas Neue", "Oswald", "Inter", "Poppins", "Archivo Black", "Playfair Display", "DM Serif Display", "Caveat"];
 export const SIZES = { "1:1": [1080, 1080], "4:5": [1080, 1350], "9:16": [1080, 1920] };
-const KIE_RATIOS = { "1:1": 1, "4:5": 0.8, "9:16": 0.5625, "3:4": 0.75, "2:3": 0.6667, "16:9": 1.7778, "5:4": 1.25, "4:3": 1.3333, "3:2": 1.5 };
 
 // The canvas for a split ad: a preset when the ad is within 3% of one, else the ad's own shape at 1080 wide
 // (a 16:9 or 1.91:1 ad keeps its sides instead of being cropped into a square).
@@ -30,9 +23,9 @@ export function canvasFor(w, h) {
   return { aspect: "custom", size: [1080, Math.round(1080 * h / w)] };
 }
 
-export function nearestAspect(w, h, list = Object.keys(SIZES)) {
-  const r = w / h; let best = list[0], d = 9;
-  for (const k of list) { const v = KIE_RATIOS[k] ?? (SIZES[k][0] / SIZES[k][1]); if (Math.abs(Math.log(v / r)) < d) { d = Math.abs(Math.log(v / r)); best = k; } }
+export function nearestAspect(w, h) {
+  const r = w / h; let best = "1:1", d = 9;
+  for (const k of Object.keys(SIZES)) { const v = SIZES[k][0] / SIZES[k][1]; if (Math.abs(Math.log(v / r)) < d) { d = Math.abs(Math.log(v / r)); best = k; } }
   return best;
 }
 
@@ -42,40 +35,17 @@ async function dataUrl(buf, max = 900) {
   const jpg = await sharp(buf).rotate().resize(max, max, { fit: "inside", withoutEnlargement: true }).flatten({ background: "#ffffff" }).jpeg({ quality: 85 }).toBuffer();
   return "data:image/jpeg;base64," + jpg.toString("base64");
 }
-async function fetchBuf(u) {
-  const r = await fetch(u, { signal: AbortSignal.timeout(120_000) });
-  if (!r.ok) throw new Error(`download ${r.status}`);
-  return Buffer.from(await r.arrayBuffer());
-}
-const firstUrl = (res) => (res && (res.resultUrls?.[0] || res.image?.url || res.images?.[0]?.url || res.url)) || null;
-
-async function image(model, prompt, inputs, aspect, key) {
-  const m = IMAGE_MODELS[model] || IMAGE_MODELS["nano-banana-2"];
-  const body = { prompt, aspect_ratio: aspect, resolution: "1K", output_format: "png" };
-  if (inputs && inputs.length) body.image_input = inputs;
-  const res = await tool(m.tool, body, key, { timeoutSeconds: 600 });
-  const u = firstUrl(res);
-  if (!u) throw new Error(`${m.label} returned no image`);
-  return { buf: await fetchBuf(u), credits: m.credits };
-}
-
-async function cutout(srcUrl, key) {
-  const res = await tool(CUTOUT, { image_url: srcUrl, model: "General Use (Light)", output_format: "png" }, key, { timeoutSeconds: 300 });
-  const u = firstUrl(res);
-  if (!u) throw new Error("BiRefNet returned no image");
-  return fetchBuf(u);
-}
 
 // ---------- prompts ----------
 const BLOCK_SPEC = `Each text block: {"name":"Headline","kind":"stack|row|button","box":[ymin,xmin,ymax,xmax] (0-1000 of the whole canvas),"font":"one of ${FONTS.join(", ")}","weight":400-900,"align":"center|left|right","items":[...]}.
 stack = lines stacked vertically, one item per line. row = side-by-side columns with thin dividers, one item per column, \\n between the lines inside a column. button = one item drawn on a filled rounded box (give its "bg").
 Item: {"text":"...","size":font size in px on a canvas 1000 px wide,"color":"#hex","bg":"#hex or null","hl":"#hex or null"}. When only part of a line sits on a colored highlight box, wrap that part in [square brackets] and give the box color as "hl".`;
 
-function planPrompt(brief, aspect, product) {
+function planPrompt(brief, aspect) {
   const [W, H] = SIZES[aspect];
   return `You are a senior performance-marketing designer. Plan one static paid-social ad (Meta / Instagram) as layers.
 Brief: ${brief || "(none — infer from the reference images)"}
-${product ? `Product: ${product}\n` : ""}Canvas: ${aspect} (${W}x${H}). The reference images (if any) show the product, logo or brand look: keep the real product's shape, color and details.
+Canvas: ${aspect} (${W}x${H}). The reference images (if any) show the product, logo or brand look: keep the real product's shape, color and details.
 
 The ad is built from: (1) a photographic scene with the product as the hero and NO text at all, made by an image model from your "scene" prompt; (2) live text layers you write, placed on calm areas of that scene.
 Rules for good direct-response statics: one big benefit-led headline (2-3 short lines, ALL CAPS works, put the 1-2 punchiest words in [brackets] on an accent-colored highlight box), then either a row of 3 short proof points/benefits (2-3 short lines each) or a short CTA button, sometimes both. Short words. No emojis. Text must stay readable: light text on dark areas or dark text on light areas.
@@ -90,90 +60,111 @@ const READ_PROMPT = `You read a finished static ad image so it can be rebuilt as
 Return JSON only: {"title":"short ad name","product":"short name of the main product / hero object, as it would be named in an edit instruction (e.g. 'the orange metal wallet'), or null when there is none","blocks":[...]} where each block is one group of text that belongs together (a headline, a benefit row, a CTA button, a badge, a price). Do not include text printed on the product itself.
 ${BLOCK_SPEC} Keep the exact text and case. Font size = the real size in the image, scaled to 1000 px width.`;
 
-// ---------- the jobs ----------
-// progress(stage, extra) updates the row; returns { doc, plan, original_key, credits, title }
-export async function runAd(ad, progress) {
-  let credits = 0, plan, sceneBuf, originalKey, srcSize = null;
-  const k = (s) => `ad${ad.id}-${s}`;
-  const model = ad.model in IMAGE_MODELS ? ad.model : "nano-banana-2";
+const NO_TEXT = "Remove every piece of text from this ad: headlines, captions, prices, badges, buttons and their boxes, highlight boxes and divider lines. Keep everything else exactly the same: the product (including any logo printed on the product itself), background, props, lighting, colors, framing and size. Fill the removed areas with the matching background.";
+const withoutProduct = (product) => `Remove ${product} completely. Keep everything else exactly the same: same background, same props and plants, same lighting, same framing and camera. Fill the area where it was with the matching background and floor, with no shadow or trace left.`;
 
-  if (ad.mode === "split") {
-    const src = await store.getBuffer(ad.source_key);
-    const meta = await sharp(src).metadata();
-    srcSize = [meta.width, meta.height];
-    const kieAspect = nearestAspect(meta.width, meta.height, Object.keys(KIE_RATIOS));
-    if (ad.plan && Array.isArray(ad.plan.blocks)) { plan = ad.plan; credits += Number(plan.cost) || 0; }   // resumed: keep what was read
-    else {
-      await progress("Reading the text in your ad");
-      const read = await llmJson([{ role: "user", content: [{ type: "text", text: READ_PROMPT }, { type: "image_url", image_url: { url: await dataUrl(src, 1200) } }] }],
-        { model: READER, temperature: 0.1, maxTokens: 6000 });
-      credits += read.credits; plan = read.data || {};
-      if (!Array.isArray(plan.blocks)) plan.blocks = [];
-      plan.cost = read.credits;   // so a resumed ad still counts what reading it cost
-    }
-    await progress("Removing the text (" + IMAGE_MODELS[model].label + ")", { credits, plan });
-    const srcUrl = await store.url(ad.source_key, 3600);
-    const clean = await image(model, "Remove every piece of text from this ad: headlines, captions, prices, badges, buttons and their boxes, highlight boxes and divider lines. Keep everything else exactly the same: the product (including any logo printed on the product itself), background, props, lighting, colors, framing and size. Fill the removed areas with the matching background.", [srcUrl], kieAspect, k("notext"));
-    credits += clean.credits; sceneBuf = clean.buf;
-    originalKey = ad.source_key;
-  } else {
-    const refs = Array.isArray(ad.refs) ? ad.refs : [];
-    // The plan is saved before the scene is paid for. A resumed ad (restart, Retry) reuses it, so the scene
-    // (cached by its idempotency key) and the copy always come from the same plan.
-    // credits start at 0 on every run; image steps are counted again (a replayed key is free, so the total stays
-    // right) and the saved plan's own cost is added back.
-    if (ad.plan && ad.plan.scene) { plan = ad.plan; credits += Number(plan.cost) || 0; }
-    else {
-      await progress("Planning copy and layout");
-      const refImgs = [];
-      for (const key of refs.slice(0, 6)) refImgs.push({ type: "image_url", image_url: { url: await dataUrl(await store.getBuffer(key)) } });
-      const p = await llmJson([{ role: "user", content: [{ type: "text", text: planPrompt(ad.prompt, ad.aspect) }, ...refImgs] }], { model: PLANNER, temperature: 0.7, maxTokens: 6000 });
-      credits += p.credits; plan = p.data || {};
-      if (!plan.scene) throw new Error("The planner returned no scene prompt");
-      plan.cost = p.credits;
-    }
-    await progress("Generating the scene (" + IMAGE_MODELS[model].label + ")", { credits, title: plan.title, plan });
-    const inputs = []; for (const key of refs.slice(0, 6)) inputs.push(await store.url(key, 3600));
-    const scene = await image(model, plan.scene, inputs, ad.aspect, k("scene"));
-    credits += scene.credits; sceneBuf = scene.buf;
+// ---------- the jobs ----------
+// `save(patch)` writes columns of the ad's row. What was paid for is stored at once: the plan before the scene is asked
+// for, and every finished image in `steps`. So a restarted ad and a Retry go on where the last one stopped. A Retry
+// counts up `tries`, which gives the failed step a fresh key; without that it would replay the failure.
+// Returns { doc, plan, original_key, title, aspect }. `budget` holds what this run spent.
+export async function runAd(ad, save, budget = new Budget(AD_LIMIT)) {
+  const spent = () => ({ usd: (ad.usd || 0) + budget.usd });
+  const steps = { ...ad.steps };
+  const shared = [];
+  const link = (key) => { shared.push(key); return store.share(key); };
+  const step = async (name, stage, make) => {
+    if (steps[name]) return steps[name];
+    await save({ stage, ...spent() });
+    steps[name] = await make({ key: `ad${ad.id}-${name}-${ad.tries || 0}`, budget });
+    await save({ steps, ...spent() });
+    return steps[name];
+  };
+  const keep = async (name, buf) => store.put(`ads/${ad.id}/${name}-${uid()}.png`, await sharp(buf).png().toBuffer());
+  const model = IMAGE_MODELS[ad.model] ? ad.model : DEFAULT_MODEL;
+  const split = ad.mode === "split";
+  const refs = split ? [ad.source_key] : (Array.isArray(ad.refs) ? ad.refs : []).slice(0, 6);
+  const read = async (key) => (await store.get(key)) || Promise.reject(new Error(`The image ${key} is gone`));
+
+  // 1. what the ad says and where
+  let plan = ad.plan;
+  if (!(split ? Array.isArray(plan?.blocks) : plan?.scene)) {
+    await save({ stage: split ? "Reading the text in your ad" : "Planning copy and layout", ...spent() });
+    const images = [];
+    for (const key of refs) images.push({ type: "image_url", image_url: { url: await dataUrl(await read(key), split ? 1200 : 900) } });
+    plan = await askJson([{ type: "text", text: split ? READ_PROMPT : planPrompt(ad.prompt, ad.aspect) }, ...images], { ...(split && { model: READER }), budget });
+    if (!plan || typeof plan !== "object") throw new Error("The plan of the ad could not be read");
+    if (!Array.isArray(plan.blocks)) plan.blocks = [];
+    if (!split && !plan.scene) throw new Error("The planner returned no scene prompt");
+    await save({ plan, ...(plan.title && { title: String(plan.title) }), ...spent() });
   }
 
-  // scene → storage (also the "original" for generated ads)
-  const sceneKey = `ads/${ad.id}/scene-${uid()}.png`;
-  await store.putBuffer(sceneKey, sceneBuf, "image/png");
-  if (!originalKey) originalKey = sceneKey;
-  const sceneUrl = await store.url(sceneKey, 3600);
+  // 2. the picture without any text
+  let srcSize = null, width, height;
+  if (split) {
+    const meta = await sharp(await read(ad.source_key)).metadata();
+    srcSize = [width, height] = [meta.width, meta.height];
+  } else [width, height] = SIZES[ad.aspect];
+  const scene = await step("scene", split ? "Removing the text" : "Generating the scene", async (o) => {
+    const images = [];
+    for (const key of refs) images.push(await link(key));
+    const buf = await makeImage({ model, prompt: split ? NO_TEXT : plan.scene, images, width, height }, o);
+    return { key: await keep("scene", buf) };
+  });
+  const sceneBuf = await read(scene.key);
   const sm = await sharp(sceneBuf).metadata();
 
-  await progress("Splitting into layers", { credits });
+  // 3. the product on its own, and the background without it
   const product = plan.product || "the main product";
-  let plateBuf = null, cutBuf = null, hero = null;
+  let hero = null, plateBuf = null, why = "";
   if (plan.product !== null) {
-    const [plate, cut] = await Promise.allSettled([
-      image(model, `Remove ${product} completely. Keep everything else exactly the same: same background, same props and plants, same lighting, same framing and camera. Fill the area where it was with the matching background and floor, with no shadow or trace left.`,
-        [sceneUrl], nearestAspect(sm.width, sm.height, Object.keys(KIE_RATIOS)), k("plate")),
-      cutout(sceneUrl, k("cut")),
-    ]);
-    if (plate.status === "fulfilled") { plateBuf = plate.value.buf; credits += plate.value.credits; }
-    if (cut.status === "fulfilled") { cutBuf = cut.value; credits += CUTOUT_CREDITS; }
-    // Both signals or no product layer: the difference alone keeps shadows and repainted background.
-    if (plateBuf && cutBuf) hero = await heroCutout(sceneBuf, plateBuf, cutBuf).catch(() => null);
-    if (hero && hero.coverage > 0.75) hero = null;   // "everything changed" = the edit redrew the scene
-    if (!hero) plan.split_warning = !plateBuf ? "The clean background could not be made, so the product is not a separate layer."
-      : !cutBuf ? "The product cutout failed, so the product is not a separate layer."
-      : "The product could not be separated from the background, so it is part of the background layer.";
-    else delete plan.split_warning;
+    try {
+      const cut = await step("cut", "Splitting into layers", async (o) => {
+        const r = await cutSubject({ image: await link(scene.key), subject: product, width: sm.width, height: sm.height }, o);
+        return { key: await keep("cut", r.cut), box: r.box || null, base: r.base ? await keep("plate", r.base) : null };
+      });
+      // The backup for the cutout gives no background, so an image model removes the product from the scene.
+      const plate = cut.base ? { key: cut.base } : await step("plate", "Cleaning the background", async (o) => {
+        const buf = await makeImage({ model, prompt: withoutProduct(product), images: [await link(scene.key)], width: sm.width, height: sm.height }, o);
+        return { key: await keep("plate", buf) };
+      });
+      plateBuf = await sharp(await read(plate.key)).resize(sm.width, sm.height, { fit: "fill" }).png().toBuffer();
+      const alpha = await read(cut.key);
+      // A layer made for the product is trusted. A plain cutout also holds props: then only what the clean background
+      // lacks is the product.
+      hero = cut.base ? await heroCutout(sceneBuf, null, await placed(alpha, cut.box, sm.width, sm.height)) : await heroCutout(sceneBuf, plateBuf, alpha);
+      if (!hero) why = "The product could not be separated from the background, so it is part of the background layer.";
+      else if (hero.coverage > 0.75) { hero = null; why = "The cutout covers almost the whole picture, so the product is not a separate layer."; }
+    } catch (e) {
+      console.warn("ad", ad.id, "layers:", e.message);
+      hero = null;
+      why = e.code === "BUDGET" ? "The spending limit of this ad was reached before the product was cut out, so it is part of the background layer."
+        : "The product cutout failed, so the product is not a separate layer.";
+    }
   }
+  if (why) plan.split_warning = why; else delete plan.split_warning;
 
-  const bgKey = hero ? `ads/${ad.id}/background-${uid()}.png` : sceneKey;
-  if (hero) await store.putBuffer(bgKey, plateBuf, "image/png");
-  let heroKey = null;
-  if (hero) { heroKey = `ads/${ad.id}/product-${uid()}.png`; await store.putBuffer(heroKey, hero.png, "image/png"); }
+  let bgKey = scene.key, heroKey = null;
+  if (hero) {
+    bgKey = await keep("background", plateBuf);
+    heroKey = await keep("product", hero.png);
+  }
+  await release(shared, ad.id);
 
-  const canvas = ad.mode === "split" ? canvasFor(...(srcSize || [sm.width, sm.height])) : { aspect: ad.aspect, size: SIZES[ad.aspect] };
+  const canvas = split ? canvasFor(...srcSize) : { aspect: ad.aspect, size: SIZES[ad.aspect] };
   const aspect = canvas.aspect;
   const doc = buildDoc({ aspect, size: canvas.size, scene: { w: sm.width, h: sm.height }, bgKey, heroKey, hero, blocks: plan.blocks || [], accent: plan.accent || firstHl(plan.blocks), productName: plan.product });
-  return { doc, plan, original_key: originalKey, credits, title: plan.title, aspect };
+  return { doc, plan, original_key: split ? ad.source_key : scene.key, title: plan.title, aspect };
+}
+
+// Ends the outside links to these images, unless an ad that still waits or runs uses the same reference image.
+export async function release(keys, adId = 0) {
+  for (const key of new Set(keys.filter(Boolean))) {
+    try {
+      const used = await q("SELECT 1 FROM ads WHERE id<>$1 AND status IN ('queued','running') AND (source_key=$2 OR refs @> $3::jsonb) LIMIT 1", [adId, key, JSON.stringify([key])]);
+      if (!used.length) await store.unshare(key);
+    } catch (e) { console.warn("release", key, e.message); }
+  }
 }
 
 // ---------- doc ----------
@@ -230,18 +221,22 @@ function hex(v, d) {
 // ---------- small AI helpers for the editor ----------
 export async function rewriteCopy(layer, brief) {
   const items = (layer.items || []).map((it) => it.text);
-  const { data, credits } = await llmJson([{ role: "user", content: `Rewrite the copy of one text layer in a paid-social static ad. Layer "${layer.name}" (${layer.kind}). Current lines:\n${JSON.stringify(items)}\nAd brief: ${brief || "(none)"}\nGive 4 alternatives that keep the same number of items, a similar length per item and the same style (case, [bracket] highlights, \\n line breaks inside an item). Make them punchier and more specific; vary the angle (benefit, outcome, objection, urgency). Return JSON only: {"options":[["item 1","item 2",...], ...]}` }],
-    { model: PLANNER, temperature: 0.9, maxTokens: 2000 });
+  const budget = new Budget(0.1);
+  const data = await askJson(`Rewrite the copy of one text layer in a paid-social static ad. Layer "${layer.name}" (${layer.kind}). Current lines:\n${JSON.stringify(items)}\nAd brief: ${brief || "(none)"}\nGive 4 alternatives that keep the same number of items, a similar length per item and the same style (case, [bracket] highlights, \\n line breaks inside an item). Make them punchier and more specific; vary the angle (benefit, outcome, objection, urgency). Return JSON only: {"options":[["item 1","item 2",...], ...]}`, { maxTokens: 4000, budget });
   const options = (data.options || []).filter((o) => Array.isArray(o) && o.length === items.length).map((o) => o.map(String));
-  return { options, credits };
+  return { options, usd: budget.usd };
 }
 
 export async function removeBackground(key) {
-  const buf = await cutout(await store.url(key, 3600), null);
-  // trim the empty border
-  const trimmed = await sharp(buf).trim({ threshold: 1 }).png().toBuffer().catch(() => buf);
-  const out = key.replace(/(\.[a-z]+)?$/i, "") + `-cut-${uid()}.png`;
-  await store.putBuffer(out, trimmed, "image/png");
-  const m = await sharp(trimmed).metadata();
-  return { key: out, w: m.width, h: m.height, credits: CUTOUT_CREDITS };
+  const budget = new Budget(0.2);
+  const src = await store.get(key);
+  if (!src) throw Object.assign(new Error("no such image"), { code: 404 });
+  const { width, height } = await sharp(src).metadata();
+  const r = await cutSubject({ image: await store.share(key), width, height }, { budget });
+  await release([key]);
+  // the alpha of the cutout on the original pixels, so nothing is redrawn; then the empty border goes
+  const cut = await heroCutout(src, null, await placed(r.cut, r.box, width, height), { all: true });
+  if (!cut) throw new Error("No subject was found in this image");
+  const out = await store.put(key.replace(/(\.[a-z]+)?$/i, "") + `-cut-${uid()}.png`, cut.png);
+  return { key: out, w: cut.box.w, h: cut.box.h, usd: budget.usd };
 }

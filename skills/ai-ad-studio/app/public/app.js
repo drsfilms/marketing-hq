@@ -460,7 +460,7 @@ function renderInspector() {
       <label class="l">Name</label><input data-n="name" value="${esc(L.name || "")}">
       ${L.cover ? `<div class="hint" style="margin-top:8px">Fills the canvas. Scale and rotate it below.</div>` : ""}
       <div class="btn-list" style="margin-top:12px"><button class="btn btn-outline" data-a="replace">Replace image</button>
-      ${!L.cover ? `<button class="btn btn-outline" data-a="cutout">Remove background <span class="muted small">≈${S.config?.cutout ?? 0.5} credits</span></button>` : ""}
+      ${!L.cover ? `<button class="btn btn-outline" data-a="cutout">Remove background <span class="muted small">≈$${(S.config?.cutout ?? 0.05).toFixed(2)}</span></button>` : ""}
       <button class="btn btn-outline" data-a="flip">Flip horizontal</button>
       ${!L.cover ? `<button class="btn btn-outline" data-a="tobg">Use as background (fill canvas)</button>` : `<button class="btn btn-outline" data-a="unbg">Free position</button>`}</div>
       ${common}</div>`;
@@ -668,8 +668,8 @@ $("#retry").onclick = async () => { if (!S.ad) return; await api(`/api/ads/${S.a
 function updateCost() {
   if (!S.config) return;
   const m = S.config.models.find((x) => x.id === $("#model").value) || S.config.models[0];
-  const n = m.credits * 2 + S.config.cutout + 0.5;
-  $("#cost").textContent = `≈ ${Math.round(n)} credits per ad (2 ${m.label} images, cutout, copy)`;
+  const n = m.usd + m.perRef * S.refs.length;
+  $("#cost").textContent = `About $${n.toFixed(2)} per ad (copy, one ${m.label} image, layers), at most $${S.config.limit.toFixed(2)}`;
 }
 $("#model").onchange = updateCost;
 
@@ -677,7 +677,7 @@ $("#model").onchange = updateCost;
 function renderAds() {
   $("#adsCount").textContent = S.ads.length ? S.ads.length : "";
   $("#adsList").innerHTML = S.ads.map((a) => {
-    const st = a.status === "done" ? `${a.aspect} · ${new Date(a.updated_at || a.created_at).toLocaleDateString()}${a.credits ? ` · ${a.credits} cr` : ""}`
+    const st = a.status === "done" ? `${a.aspect} · ${new Date(a.updated_at || a.created_at).toLocaleDateString()}${a.usd ? ` · $${a.usd.toFixed(2)}` : ""}`
       : a.status === "error" ? "Failed" : (a.stage || "Queued") + "…";
     return `<div class="ad-card ${S.ad && S.ad.id === a.id ? "on" : ""}" data-id="${a.id}"><div class="im" style="${a.thumb ? `background-image:url('${a.thumb}')` : ""}">${a.thumb ? "" : a.status === "done" ? "" : '<span class="spin"></span>'}</div>
       <div class="t">${esc(a.title)}</div><div class="s ${a.status === "error" ? "err" : ""}">${esc(st)}</div><button class="del" data-del="${a.id}" title="Delete">${ICON.del}</button></div>`;
@@ -838,7 +838,7 @@ async function refreshAds() {
 }
 async function boot() {
   S.config = await api("/api/config");
-  $("#model").innerHTML = S.config.models.map((m) => `<option value="${m.id}">${m.label} · ${m.credits} cr / image</option>`).join("");
+  $("#model").innerHTML = S.config.models.map((m) => `<option value="${m.id}">${m.label} · about $${m.usd.toFixed(2)} an ad</option>`).join("");
   updateCost(); updateAspect(); updateUndo(); renderRefs();
   await refreshAds();
   setInterval(() => { if (S.ads.some((a) => a.status === "queued" || a.status === "running")) refreshAds(); }, 4000);

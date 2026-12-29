@@ -24,7 +24,7 @@ export function prepare(dir) {
   const to = join(dir, "packages/client");
   rmSync(to, { recursive: true, force: true });
   mkdirSync(to, { recursive: true });
-  for (const f of ["package.json", "index.js", "index.d.ts", "steps.js", "steps.d.ts"]) cpSync(join(HERE, "client", f), join(to, f));
+  for (const f of ["package.json", "index.js", "index.d.ts", "steps.js", "steps.d.ts", "files.js", "files.d.ts", "images.js", "images.d.ts"]) cpSync(join(HERE, "client", f), join(to, f));
   writeFileSync(join(to, "README.md"), NOTE);
 }
 
@@ -51,6 +51,8 @@ export function wranglerConfig(app, { dev = false, account = process.env.CLOUDFL
     },
     durable_objects: { bindings: [{ name: "APP", class_name: "AppContainer" }] },
     exports: { AppContainer: { type: "durable-object", storage: "sqlite" } },
+    // No name: wrangler makes the bucket at the first deploy and keeps it for the later ones.
+    ...(app.files && { r2_buckets: [{ binding: "FILES" }] }),
     containers: [{
       class_name: "AppContainer",
       scheduling_policy: "durable_object",

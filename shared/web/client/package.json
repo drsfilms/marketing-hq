@@ -11,6 +11,14 @@
     "./steps": {
       "types": "./steps.d.ts",
       "default": "./steps.js"
+    },
+    "./files": {
+      "types": "./files.d.ts",
+      "default": "./files.js"
+    },
+    "./images": {
+      "types": "./images.d.ts",
+      "default": "./images.js"
     }
   }
 }

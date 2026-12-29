@@ -70,6 +70,38 @@ export function credential(url, env) {
   return undefined;
 }
 
+/** Where the container finds its R2 bucket (`files` in app.json). The name exists only inside the container. */
+export const FILES_HOST = "files.internal";
+export async function fileRequest(bucket, request) {
+  const key = decodeURIComponent(new URL(request.url).pathname.slice(1));
+  if (!key) return new Response("no file name", { status: 400 });
+  if (request.method === "PUT") {
+    await bucket.put(key, request.body, { httpMetadata: { contentType: request.headers.get("content-type") || "application/octet-stream" } });
+    return new Response(null, { status: 204 });
+  }
+  if (request.method === "DELETE") {
+    await bucket.delete(key);
+    return new Response(null, { status: 204 });
+  }
+  if (request.method !== "GET") return new Response("not allowed", { status: 405 });
+  const wanted = /^bytes=(\d*)-(\d*)$/.exec(request.headers.get("range") || "");
+  const [, from, to] = wanted && (wanted[1] || wanted[2]) ? wanted : [];
+  const range = from ? { offset: Number(from), ...(to && { length: Number(to) - Number(from) + 1 }) } : to ? { suffix: Number(to) } : undefined;
+  let file;
+  try {
+    file = await bucket.get(key, range && { range });
+  } catch (e) {
+    if (range) return new Response(null, { status: 416 }); // past the end
+    throw e;
+  }
+  if (!file) return new Response("no such file", { status: 404 });
+  const headers = { "content-type": file.httpMetadata?.contentType || "application/octet-stream", "accept-ranges": "bytes", etag: file.httpEtag };
+  if (!range) return new Response(file.body, { headers: { ...headers, "content-length": String(file.size) } });
+  const offset = from ? Number(from) : Math.max(0, file.size - Number(to));
+  const end = from && to ? Math.min(Number(to), file.size - 1) : file.size - 1;
+  return new Response(file.body, { status: 206, headers: { ...headers, "content-length": String(end - offset + 1), "content-range": `bytes ${offset}-${end}/${file.size}` } });
+}
+
 /** What the container gets: the names listed in app.json, plus what every app needs. Never the two keys above. */
 export function containerEnv(env, app) {
   const out = {
@@ -77,6 +109,7 @@ export function containerEnv(env, app) {
     HOSTNAME: "0.0.0.0",
     NODE_EXTRA_CA_CERTS: "/etc/cloudflare/certs/cloudflare-containers-ca.crt", // trusts the Worker's interception
   };
+  if (app.files) out.FILES_URL = `http://${FILES_HOST}`;
   for (const name of ["CLOUDFLARE_ACCOUNT_ID", "AI_GATEWAY_ID", ...(app.env || [])]) {
     if (typeof env[name] === "string" && env[name] !== "") out[name] = env[name];
   }
@@ -93,6 +126,7 @@ export function problems(app) {
   if (!Number.isInteger(app.port)) out.push("port: a number");
   if (!app.health?.startsWith("/")) out.push("health: a path");
   if (app.busy && !app.busy.startsWith("/")) out.push("busy: a path");
+  if (app.files !== undefined && typeof app.files !== "boolean") out.push("files: true or false");
   for (const p of app.publicPaths || []) {
     try { new RegExp(p); } catch { out.push(`publicPaths: "${p}" is not a regular expression`); }
     if (!p.startsWith("^/")) out.push(`publicPaths: "${p}" must start with ^/`);
