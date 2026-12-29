@@ -102,7 +102,8 @@ const { output: email } = await runFirst([
 - Look in `steps.js` before mapping an endpoint yourself. Every route of a step answers in the same shape.
 - `@app/client/seo` and `@app/client/steps` give the routes of a lookup; pass them to `runFirst()` or `lookup()`. A market is
   `{ country: "us", language: "en" }` everywhere. `askAssistant("chatgpt", question, market)` asks the assistant with web
-  search on and returns its answer and its sources; `ASSISTANTS` lists them with their prices.
+  search on and returns its answer and its sources; `ASSISTANTS` lists them with their prices. `askModel("openai", …)`
+  asks the bare model over its API.
 - `@app/client/google`: `searchAnalytics(site, …)` and `analyticsReport(property, …)`. They need `GOOGLE_CREDENTIALS` in the
   app's `env`; `connected()` says whether it is there. See [Google](#google-search-console-and-analytics).
 - `llm()` takes one model or a list of them, and returns `usd`, worked out from the tokens. `ask()` is the short form for

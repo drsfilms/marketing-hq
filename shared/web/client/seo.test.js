@@ -123,3 +123,12 @@ test("every assistant in the list can be asked", () => {
   for (const a of s.ASSISTANTS) assert.ok(s.askAssistant(a.id, "x").length > 1, `${a.id} has a backup`);
   assert.throws(() => s.askAssistant("eliza", "x"), /unknown/);
 });
+
+test("askModel reads both answer shapes and says which model answered", () => {
+  const [gateway, backup] = s.askModel("openai", "best crm?", m);
+  const got = gateway.pick({ model: "gpt-6-luna", output: [{ type: "web_search_call", action: { queries: ["crm 2026"] } }, { type: "message", content: [{ type: "output_text", text: "Try Acme.", annotations: [{ type: "url_citation", url: "https://a.com/", title: "A" }] }] }] });
+  assert.deepEqual(got, { text: "Try Acme.", citations: [{ url: "https://a.com/", title: "A" }], queries: ["crm 2026"], model: "gpt-6-luna" });
+  assert.equal(backup.pick([{ ...message[0], model_name: "gpt-6-luna-x" }]).model, "gpt-6-luna-x");
+  assert.equal(s.askModel("google", "x").length, 2);
+  assert.throws(() => s.askModel("eliza", "x"), /unknown/);
+});

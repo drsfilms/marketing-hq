@@ -287,12 +287,12 @@ export function mapsNear({ q, lat, lng, zoom = 14, country, language = "en" }) {
 
 // ---------------------------------------------------------------- what AI assistants answer
 
-const said = (text, citations, queries) => {
+const said = (text, citations, queries, model) => {
   if (!String(text || "").trim()) throw new Error("answered without text");
   const clean = (u) => { try { const x = new URL(u); x.searchParams.delete("utm_source"); return x.toString(); } catch { return u; } };
   const seen = new Map();
   for (const c of citations || []) if (c.url && !seen.has(clean(c.url))) seen.set(clean(c.url), { url: clean(c.url), title: c.title || "" });
-  return { text: String(text), citations: [...seen.values()], queries: queries || [] };
+  return tidy({ text: String(text), citations: [...seen.values()], queries: queries || [], model: model || undefined });
 };
 const cloro = (endpoint, prompt, country, include = {}) => ({
   provider: "cloro", endpoint, body: { prompt: prompt.slice(0, 10_000), country: market(country).gl.toUpperCase(), include: { markdown: true, ...include } }, maxCost: 0.01, timeout: 240,
@@ -305,10 +305,10 @@ const cloro = (endpoint, prompt, country, include = {}) => ({
 });
 // DataForSEO's direct model answers: { items: [{ type: "message", sections: [{ text, annotations: [{ title, url }] }] }] }
 const direct = (engine, prompt, more) => ({
-  provider: "dataforseo", endpoint: `/ai/${engine}-response`, body: { user_prompt: prompt.slice(0, 500), max_output_tokens: 1024, ...more }, maxCost: 0.1, timeout: 240,
+  provider: "dataforseo", endpoint: `/ai/${engine}-response`, body: { user_prompt: prompt.slice(0, 4000), max_output_tokens: 1024, ...more }, maxCost: 0.1, timeout: 240,
   pick: (o) => {
     const r = report(o), parts = (r.items || []).filter((i) => i.type !== "reasoning").flatMap((i) => i.sections || []);
-    return said(parts.map((p) => p.text).filter(Boolean).join("\n"), cites(parts.flatMap((p) => p.annotations || [])), r.fan_out_queries);
+    return said(parts.map((p) => p.text).filter(Boolean).join("\n"), cites(parts.flatMap((p) => p.annotations || [])), r.fan_out_queries, r.model_name);
   },
 });
 const page = (endpoint, prompt, m, more) => ({
@@ -319,16 +319,30 @@ const page = (endpoint, prompt, m, more) => ({
     return said(r.markdown || a.markdown || items.map((i) => i.markdown || i.text).filter(Boolean).join("\n"), cites([...(r.sources || []), ...(a.references || []), ...items.flatMap((i) => i.references || i.sources || [])]), r.fan_out_queries);
   },
 });
-// Claude itself, with its own web search, through AI Gateway. Searches cost $0.01 each on top of the tokens.
-const claudeSearches = (prompt) => ({
+// Claude and GPT themselves, with their own web search, through AI Gateway. A search costs $0.01 on top of the tokens.
+const claudeSearches = (prompt, country) => ({
   provider: "gateway", endpoint: "claude", maxCost: 0.06,
   send: async () => {
-    const r = await llm({ model: "anthropic/claude-haiku-5.5", max_tokens: 4000, messages: [{ role: "user", content: prompt }], tools: [{ type: "web_search_20260318", name: "web_search", max_uses: 3 }] }, { api: "messages" });
+    const tool = tidy({ type: "web_search_20250305", name: "web_search", max_uses: 3, user_location: country && { type: "approximate", country: market(country).gl.toUpperCase() } });
+    const r = await llm({ model: "anthropic/claude-haiku-5.5", max_tokens: 4000, messages: [{ role: "user", content: prompt }], tools: [tool] }, { api: "messages" });
     return { output: r, usd: r.usd + 0.01 * (r.usage?.server_tool_use?.web_search_requests || 0) };
   },
   pick: (o) => {
     const text = (o.content || []).filter((b) => b.type === "text");
-    return said(text.map((b) => b.text).join(""), cites(text.flatMap((b) => b.citations || [])));
+    return said(text.map((b) => b.text).join(""), cites(text.flatMap((b) => b.citations || [])), undefined, o.model);
+  },
+});
+const gptSearches = (prompt, country) => ({
+  provider: "gateway", endpoint: "gpt", maxCost: 0.06,
+  send: async () => {
+    const tool = { type: "web_search_preview", user_location: { type: "approximate", country: market(country).gl.toUpperCase() } };
+    const r = await llm({ model: "openai/gpt-6-luna", max_output_tokens: 4000, input: prompt, tools: [tool] }, { api: "responses" });
+    return { output: r, usd: r.usd + 0.01 * (r.output || []).filter((x) => x.type === "web_search_call").length };
+  },
+  pick: (o) => {
+    const text = (o.output || []).filter((x) => x.type === "message").flatMap((x) => x.content || []).filter((c) => c.type === "output_text");
+    const queries = (o.output || []).filter((x) => x.type === "web_search_call").flatMap((x) => x.action?.queries || x.action?.query || []);
+    return said(text.map((c) => c.text).join("\n"), cites(text.flatMap((c) => c.annotations || [])), queries, o.model);
   },
 });
 
@@ -354,7 +368,7 @@ export function askAssistant(id, prompt, m = {}) {
     ];
     case "perplexity": return [cloro("/perplexity/ask", prompt, country), direct("perplexity", prompt, { model_name: "sonar" })];
     case "gemini": return [cloro("/gemini/ask", prompt, country), page("/ai/gemini-search", prompt, m)];
-    case "claude": return [direct("claude", prompt, { model_name: "claude-haiku-5-5", web_search: true }), claudeSearches(prompt)];
+    case "claude": return [direct("claude", prompt, { model_name: "claude-haiku-5-5", web_search: true }), claudeSearches(prompt, country)];
     case "copilot": return [
       cloro("/copilot/ask", prompt, country),
       { provider: "serpapi", endpoint: "/bing/copilot", query: { q: google.q }, maxCost: cost(0.015), timeout: 180, pick: (o) => said([o?.header, words(o?.text_blocks)].filter(Boolean).join("\n"), cites(o?.references)) },
@@ -366,5 +380,19 @@ export function askAssistant(id, prompt, m = {}) {
     ];
     case "aio": return aiOverview({ q: google.q, country, language });
     default: throw new CallError(`unknown assistant: ${id}`);
+  }
+}
+
+/**
+ * What the bare model says over its API with web search on, to compare with its public app: `maker` is "openai" or
+ * "google". The same answer shape as `askAssistant`. About $0.012 for GPT and $0.02 for Gemini, mostly the searches.
+ */
+export function askModel(maker, prompt, { country } = {}) {
+  const where = { web_search: true, web_search_country_iso_code: market(country).gl.toUpperCase() };
+  switch (maker) {
+    case "openai": return [gptSearches(prompt, country), direct("chatgpt", prompt, { model_name: "gpt-6-luna", ...where })];
+    // Gemini has no web search on AI Gateway, so its backup is another Gemini model.
+    case "google": return ["gemini-3.8-flash", "gemini-3.6-flash"].map((model_name) => direct("gemini", prompt, { model_name, web_search: true }));
+    default: throw new CallError(`unknown model maker: ${maker}`);
   }
 }

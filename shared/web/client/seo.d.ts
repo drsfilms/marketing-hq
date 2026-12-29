@@ -57,5 +57,7 @@ export function mapsNear(o: Market & { q: string; lat?: number; lng?: number; zo
 export type AssistantId = "chatgpt" | "perplexity" | "gemini" | "claude" | "aio" | "aimode" | "copilot";
 /** `usd` is about what one answer costs. */
 export const ASSISTANTS: Array<{ id: AssistantId; name: string; usd: number }>;
-export interface AssistantAnswer { text: string; citations: Citation[]; queries?: string[] }
+export interface AssistantAnswer { text: string; citations: Citation[]; queries?: string[]; model?: string }
 export function askAssistant(id: AssistantId, prompt: string, m?: Market): Route<AssistantAnswer>[];
+/** The bare model over its API with web search on, to compare with its public app. */
+export function askModel(maker: "openai" | "google", prompt: string, m?: Market): Route<AssistantAnswer>[];
