@@ -184,7 +184,7 @@
       "name": "ai-search",
       "version": "0.2.0",
       "path": "skills/ai-search",
-      "summary": "Deploy a hosted AI search tracker with an MCP server: buyer prompts from 'best X for Y' searches with volume asked on ChatGPT, Google AI Overview, AI Mode, Gemini, Copilot (cloro through Graphed Tools), Perplexity and Claude; mentions, position, sentiment, cited pages and wrong claims per answer; GA4 + Search Console from the warehouse joined per page; opt-in schedules held to a daily credit limit",
+      "summary": "Deploy a hosted AI search tracker with an MCP server on Cloudflare: buyer prompts from 'best X for Y' searches with volume asked on ChatGPT, Google AI Overview, AI Mode, Gemini, Copilot, Perplexity and Claude; mentions, position, sentiment, cited pages and wrong claims per answer; GA4 + Search Console straight from Google joined per page; opt-in schedules held to a daily limit in dollars",
       "thumbnails": {
         "light": "thumbnails/light.webp",
         "dark": "thumbnails/dark.webp"

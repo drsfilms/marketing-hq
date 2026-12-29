@@ -1,11 +1,11 @@
 // Action plan. Every finding becomes one task with an impact score (0-100), then:
-//   draft   → Sonnet writes the fix (page, comparison, rewrite, robots.txt lines, email, reply, docs change)
+//   draft   → a model writes the fix (page, comparison, rewrite, robots.txt lines, email, reply, docs change)
 //   review  → a person edits and approves it in the app
 //   ship    → marked shipped with its URL; the linked prompts' numbers are saved as the baseline
 //   recheck → the same prompts run again (or the site check, for technical tasks); before vs after
 // buildPlan is free (reads saved data). It runs after site checks, profile checks and runs.
 import { pool, q, one } from "./db.mjs";
-import { chat, call, WRITE_MODEL } from "./tools.mjs";
+import { readText, write } from "./tools.mjs";
 import { opportunities, openQuestions, answerRows, kpisOf } from "./metrics.mjs";
 import { cleanDomain, siteType } from "./analyze.mjs";
 import { hostOf } from "./engines.mjs";
@@ -25,7 +25,7 @@ const EFFORT = { research: "large", page: "large", compare: "medium", open_quest
 // One task per kind of site problem (its stable code), with every affected URL in it. Titles carry counts and
 // change; codes do not, so a recheck can tell "fixed" from "worded differently".
 const siteKey = (i) => `site:${i.code || i.kind}`;
-// Facts: Haiku words the same fact differently each time, so each flag maps to the closest line of the brand's facts.
+// Facts: the model words the same fact differently each time, so each flag maps to the closest line of the brand's facts.
 const factWords = (t) => new Set(String(t || "").toLowerCase().match(/[a-z0-9$%]{3,}/g) || []);
 export function factKeyOf(b, claim, truth) {
   const lines = String(b.facts || "").split("\n").map((l) => l.replace(/^\s*[-*•]\s*/, "").trim()).filter((l) => l.length > 3);
@@ -75,7 +75,7 @@ export async function buildPlan(b) {
   for (const [url, x] of Object.entries(citedNoRec)) add({ key: `cited:${url}`, kind: "fix_cited", title: `Your page is cited but you are not recommended (${x.n} answers)`, detail: `The engines read ${url} and still recommend others. Make the page say plainly who ${b.name} is for, what it does better, and the price.`, impact: 45 + Math.min(30, x.n * 3), url, prompt_ids: [...x.prompts].slice(0, 30) });
 
   // Wrong facts, grouped by the ground-truth fact they contradict (one task per fact, not per claim).
-  // Haiku words the same fact differently each time: map each flag to the closest line of the brand's facts.
+  // The model words the same fact differently each time: map each flag to the closest line of the brand's facts.
   const facts = {};
   for (const r of rs) for (const f of r.facts || []) {
     const { key: k, line } = factKeyOf(b, f.claim, f.truth);
@@ -170,8 +170,8 @@ async function context(b, t, ctx) {
     parts.push(`Recent AI answers:\n${ans.map((a) => `--- ${a.engine} · "${a.prompt}"\n${a.text}\nSources: ${(a.sources || []).slice(0, 5).map((s) => s.url).join(", ")}`).join("\n")}`);
   }
   if (t.url && ["fix_cited", "pricing", "nojs", "docs", "profile"].includes(t.kind)) {
-    const page = await call("serper:scrape", { url: t.url, includeMarkdown: true }, { ctx, ttlDays: 3 }).catch(() => null);
-    if (page) parts.push(`Current page ${t.url}:\n"""${String(page.markdown || page.text || "").slice(0, 6000)}"""`);
+    const text = await readText(ctx, t.url, 3).catch(() => "");
+    if (text) parts.push(`Current page ${t.url}:\n"""${text.slice(0, 6000)}"""`);
   }
   if (t.kind === "crawler") {
     const r = await get(`https://${cleanDomain(b.domain)}/robots.txt`, { ua: BROWSER_UA });
@@ -180,7 +180,7 @@ async function context(b, t, ctx) {
   if (t.kind === "compare") {
     const name = t.title.replace(/^Write an honest .* vs /, "").replace(/ page$/, "");
     const c = (b.competitors || []).find((x) => x.name === name);
-    if (c && c.domain) { const page = await call("serper:scrape", { url: `https://${c.domain}/`, includeMarkdown: true }, { ctx, ttlDays: 14 }).catch(() => null); if (page) parts.push(`${c.name} homepage:\n"""${String(page.markdown || page.text || "").slice(0, 4000)}"""`); }
+    if (c && c.domain) { const text = await readText(ctx, `https://${c.domain}/`, 14).catch(() => ""); if (text) parts.push(`${c.name} homepage:\n"""${text.slice(0, 4000)}"""`); }
   }
   return parts.join("\n\n");
 }
@@ -218,7 +218,7 @@ export async function draftTask(b, input, ctx, progress = () => {}) {
   progress("reading the context");
   const c = await context(b, t, ctx);
   progress("writing the fix");
-  const out = await chat(WRITE_MODEL, [{ role: "user", content:
+  const out = await write(ctx, "drafting a fix",
 `You fix AI search (GEO / AEO) problems for ${b.name} (${b.domain}).
 About: ${b.about}
 Facts (ground truth):
@@ -232,8 +232,8 @@ ${t.url ? `URL: ${t.url}` : ""}
 ${c}
 
 ${HOW[t.kind] || HOW.page}
-Use only facts from the ground truth or the pages above; write [CHECK: …] where a fact is missing. Plain words.` }], { ctx, max_tokens: 4000 });
-  return one("UPDATE tasks SET draft = $2, status = 'drafted', updated_at = now() WHERE id = $1 RETURNING *", [t.id, out.text]);
+Use only facts from the ground truth or the pages above; write [CHECK: …] where a fact is missing. Plain words.`, { best: true, maxTokens: 8000 });
+  return one("UPDATE tasks SET draft = $2, status = 'drafted', updated_at = now() WHERE id = $1 RETURNING *", [t.id, out]);
 }
 
 export async function shipTask(b, id, shippedUrl) {
@@ -249,7 +249,7 @@ export async function shipTask(b, id, shippedUrl) {
 //   code → no rerun answer has that code issue                    page / compare / open question / cited → recommended more
 //   site issue → the code is gone from a new site check          docs page → a new docs audit has no fix for that page
 //   outreach, corrections, profiles, threads, research → numbers only; a person closes them
-// capped: hold the rerun to the brand's daily credit limit (agents always are).
+// capped: hold the rerun to the brand's daily limit (agents always are).
 export async function recheckTask(b, input, ctx, progress, runPrompts, siteCheck) {
   const t = await one("SELECT * FROM tasks WHERE id = $1 AND brand_id = $2", [input.taskId, b.id]);
   if (!t) throw new Error("task not found");

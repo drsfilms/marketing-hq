@@ -72,7 +72,10 @@ document.addEventListener("click", () => $("#menu").classList.remove("on"));
 // ---------- formatting ----------
 const n = (x) => (x == null || x === "" ? "—" : Number(x).toLocaleString());
 const n1 = (x) => (x == null ? "—" : (Math.round(x * 10) / 10).toLocaleString());
-const cr = (x) => (x == null ? "—" : x > 0 && x < 0.01 ? "<0.01" : (Math.round(x * 100) / 100).toLocaleString());
+// What was or will be spent: two digits below ten cents ("$0.0025"), cents from there.
+const usd = (x) => (x == null ? "—" : "$" + (x >= 0.1 || !x ? Number(x).toLocaleString(undefined, { minimumFractionDigits: x ? 2 : 0, maximumFractionDigits: 2 }) : String(Number(Number(x).toPrecision(2)))));
+// About what a job of this kind costs, or one item of it (lib/budget.mjs).
+const about = (kind) => `about ${usd(S.meta.jobUsd[kind])}`;
 const money = (x) => (x == null ? "—" : "$" + Number(x).toLocaleString(undefined, { maximumFractionDigits: Number(x) < 10 ? 2 : 0 }));
 const cpc = (x) => (x == null ? "—" : "$" + Number(x).toFixed(2));
 const plural = (k, one, many) => `${n(k)} ${Number(k) === 1 ? one : many || one + "s"}`;

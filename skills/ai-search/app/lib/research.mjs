@@ -3,11 +3,13 @@
 //   variants   one prompt → plain vs jargon, persona, budget, country, use case; best / vs / alternatives / pricing
 //   profiles   G2, Capterra, GitHub, Crunchbase, LinkedIn, Wikipedia, Product Hunt...: outdated facts,
 //              description consistency, pages about another company with your name
-//   compare    why AI cites their page over yours (page signals + backlinks + Sonnet)
+//   compare    why AI cites their page over yours (page signals + backlinks)
 //   trace      a wrong claim in an answer → the cited page that says it
-//   outreach   list articles + threads + correction targets; author, email (Apollo + Million Verifier), draft
+//   outreach   list articles + threads + correction targets; author, checked email, draft
 import { pool, q, one } from "./db.mjs";
-import { call, chat, chatJson, lanes, FAST_MODEL, WRITE_MODEL } from "./tools.mjs";
+import { redditComments, redditSearch, findEmail, verifyEmail, youtubeComments } from "@app/client/steps";
+import { backlinkSummary } from "@app/client/seo";
+import { find, lanes, maybe, readText, search, write } from "./tools.mjs";
 import { cleanDomain, siteType, isBranded } from "./analyze.mjs";
 import { hostOf } from "./engines.mjs";
 import { get, pageFacts, BROWSER_UA } from "./fetch.mjs";
@@ -59,16 +61,15 @@ export async function mine(b, input, ctx, progress = () => {}) {
   let threads = [];
   if (kind === "reddit") {
     progress("searching Reddit");
-    const qs = (input.queries && input.queries.length ? input.queries : (await chatJson([{ role: "user", content:
+    const qs = (input.queries && input.queries.length ? input.queries : (await write(ctx, "Reddit queries",
 `${b.name} (${b.domain}): ${b.about}
 Write 6 short Reddit search queries (2-5 words) that find threads where buyers of this kind of product ask what to use, compare options or complain about the problem it solves. No brand names.
-Return JSON only: {"queries":["..."]}` }], { ctx, max_tokens: 300 })).queries || []).slice(0, 8);
+Return JSON only: {"queries":["..."]}`, { json: true })).queries || []).slice(0, 8);
     const posts = new Map();
     await lanes(qs, 3, async (qq) => {
-      const r = await call("scrapecreators:v1/reddit/search", { query: qq, sort: "relevance", timeframe: "year", trim: true }, { ctx, ttlDays: 14 }).catch(() => null);
-      for (const p of (r && r.posts) || []) { const id = p.id || p.post_id; if (id && !posts.has(id)) posts.set(id, { id, title: p.title || "", text: String(p.selftext || "").slice(0, 1200), url: p.url || p.permalink || "", sub: p.subreddit || "", comments: Number(p.num_comments || 0) }); }
+      for (const p of (await maybe(ctx, "Reddit search", redditSearch(qq), { ttlDays: 14 })) || []) if (p.url && !posts.has(p.url)) posts.set(p.url, { url: p.url, title: p.title || "", text: String(p.text || "").slice(0, 1200), sub: (p.url.match(/\/r\/([^/]+)/) || [])[1] || "", score: p.score || 0 });
     });
-    threads = [...posts.values()].sort((x, y) => y.comments - x.comments).slice(0, 40);
+    threads = [...posts.values()].sort((x, y) => y.score - x.score).slice(0, 40);
     corpus = threads.map((t, i) => `[${i}] r/${t.sub}: ${t.title}\n${t.text}`).join("\n\n");
   }
   if (!corpus.trim()) throw new Error(kind === "reddit" ? "Reddit returned no threads" : "paste some text first");
@@ -78,7 +79,7 @@ Return JSON only: {"queries":["..."]}` }], { ctx, max_tokens: 300 })).queries ||
   for (let i = 0; i < corpus.length && pieces.length < 6; i += 20000) pieces.push(corpus.slice(i, i + 20000));
   const found = [];
   await lanes(pieces, 3, async (piece) => {
-    const j = await chatJson([{ role: "user", content:
+    const j = await write(ctx, "finding buyer questions",
 `You read ${kind === "calls" ? "sales call transcripts" : kind === "tickets" ? "support tickets" : kind === "chats" ? "chat conversations" : kind === "reddit" ? "Reddit threads" : kind === "reviews" ? "reviews" : "notes"} for ${b.name} (${b.domain}): ${b.about}
 
 Find the questions buyers have BEFORE they choose a product like this, and turn each into the prompt they would type into ChatGPT. Use THEIR words, not the vendor's jargon. Keep a real constraint they mention (budget, team size, tool they use now, country, industry). Never name ${b.name}. Competitor names are fine for "X vs Y" or "alternatives to X" prompts.
@@ -86,7 +87,7 @@ Find the questions buyers have BEFORE they choose a product like this, and turn 
 ${piece}
 """
 Return JSON only: {"prompts":[{"prompt":"<under 30 words>","quote":"<the line it came from, max 25 words>","persona":"<role if clear>","budget":"<if said>","use_case":"<2-4 words>","country":"<2-letter code if said>","topic":"<2-4 words>","funnel":"top|middle|bottom"${kind === "reddit" ? ',"thread":<[index] of the thread>' : ""}}]}
-Up to 25 prompts. Skip support how-tos about using ${b.name} itself (those are not buying questions).` }], { ctx, max_tokens: 4000, model: FAST_MODEL }).catch(() => ({ prompts: [] }));
+Up to 25 prompts. Skip support how-tos about using ${b.name} itself (those are not buying questions).`, { json: true, maxTokens: 8000 }).catch(() => ({ prompts: [] }));
     found.push(...(j.prompts || []).filter((p) => p && p.prompt));
   });
   for (const p of found) if (kind === "reddit" && Number.isInteger(p.thread) && threads[p.thread]) p.quote = `${p.quote || ""} (${threads[p.thread].url})`.trim();
@@ -108,13 +109,13 @@ export async function variants(b, input, ctx, progress = () => {}) {
   await lanes(ps, 3, async (p) => {
     const rows = [];
     if (want.some((d) => d !== "country")) {
-      const j = await chatJson([{ role: "user", content:
+      const j = await write(ctx, "prompt variants",
 `Buyer prompt: "${p.prompt}"
 Business (never name it): ${b.name} — ${b.about}
 Competitors (may be named in vs / alternatives prompts): ${comps.join(", ") || "(none)"}
 Write variants of this prompt:
 ${want.includes("lang") ? `- lang: one in PLAIN buyer language (no industry terms) and one in INDUSTRY JARGON (the terms vendors and experts use)\n` : ""}${want.includes("persona") ? `- persona: the same need asked by 3 different buyer roles\n` : ""}${want.includes("budget") ? `- budget: the same need with 3 budgets (free / small / enterprise)\n` : ""}${want.includes("use_case") ? `- use_case: 3 different use cases or industries\n` : ""}${want.includes("qtype") ? `- qtype: one "best X for Y", one "X vs Y" (two named competitors), one "alternatives to <competitor>", one pricing question\n` : ""}
-Return JSON only: {"variants":[{"dim":"lang|persona|budget|use_case|qtype","prompt":"<under 30 words>","lang":"plain|jargon|","persona":"","budget":"","use_case":"","qtype":"best|vs|alternatives|pricing|"}]}` }], { ctx, max_tokens: 2000, model: FAST_MODEL }).catch(() => ({ variants: [] }));
+Return JSON only: {"variants":[{"dim":"lang|persona|budget|use_case|qtype","prompt":"<under 30 words>","lang":"plain|jargon|","persona":"","budget":"","use_case":"","qtype":"best|vs|alternatives|pricing|"}]}`, { json: true }).catch(() => ({ variants: [] }));
       // A variant changes one thing; everything else (country included) stays the parent's.
       const keep = (v, dim) => (v.dim === dim ? v[dim] : p[dim]);
       rows.push(...(j.variants || []).filter((v) => v && v.prompt).map((v) => ({ prompt: v.prompt, branded: false, country: p.country,
@@ -141,19 +142,18 @@ export async function profiles(b, input, ctx, progress = () => {}) {
     progress("finding profiles");
     await lanes(PROFILE_SITES, 3, async ([site, label]) => {
       if ([...found.values()].some((p) => p.site === label)) return;
-      const r = await call("serper:search", { q: `"${b.name}" site:${site}`, num: 5 }, { ctx, ttlDays: 30 }).catch(() => null);
-      const hit = ((r && r.organic) || []).find((o) => o.link && o.link.includes(site.split("/")[0]) && (o.title + " " + o.snippet + " " + o.link).toLowerCase().includes(b.name.toLowerCase().split(" ")[0]));
-      if (hit) found.set(hit.link, { url: hit.link, site: label });
+      const rows = await search(ctx, `"${b.name}" site:${site}`, 10, 30).catch(() => []);
+      const hit = rows.find((o) => o.url.includes(site.split("/")[0]) && `${o.title} ${o.snippet} ${o.url}`.toLowerCase().includes(b.name.toLowerCase().split(" ")[0]));
+      if (hit) found.set(hit.url, { url: hit.url, site: label });
     });
   }
   const list = [...found.values()].slice(0, 15);
   const out = [];
   await lanes(list, 3, async (p) => {
     progress(`reading ${p.site}`);
-    const page = await call("serper:scrape", { url: p.url, includeMarkdown: true }, { ctx, ttlDays: input.fresh ? 0 : 7 }).catch(() => null);
-    const text = String((page && (page.markdown || page.text)) || "").slice(0, 9000);
+    const text = (await readText(ctx, p.url, input.fresh ? 0 : 7).catch(() => "")).slice(0, 9000);
     let j = { description: "", issues: [], other_company: "" }, readErr = text ? null : "the page could not be fetched";
-    if (text) j = await chatJson([{ role: "user", content:
+    if (text) j = await write(ctx, "reading a profile",
 `A third-party profile page (${p.site}) about ${b.name} (${b.domain}).
 Ground truth from ${b.name}:
 About: ${b.about}
@@ -168,7 +168,7 @@ Return JSON only:
 {"description":"<how the page describes ${b.name}, 1-2 sentences, from the page>",
  "other_company":"<if this page is about a DIFFERENT company that shares the name, say which; else empty>",
  "issues":[{"field":"pricing|features|category|integrations|company|description|other","says":"<what the page says>","truth":"<what is true>","severity":"high|medium|low"}]}
-issues: only what is wrong or out of date against the ground truth (old prices, missing or removed features, old category, wrong HQ / founders / size). Empty if none.` }], { ctx, max_tokens: 1200, model: FAST_MODEL }).catch((e) => { readErr = `the page could not be read: ${String(e.message || e).slice(0, 150)}`; return j; });
+issues: only what is wrong or out of date against the ground truth (old prices, missing or removed features, old category, wrong HQ / founders / size). Empty if none.`, { json: true }).catch((e) => { readErr = `the page could not be read: ${String(e.message || e).slice(0, 150)}`; return j; });
     // A failed refresh never overwrites the last good read (its issues feed the action plan): keep it, mark the failure.
     const prev = have.find((x) => x.url === p.url && x.checked_at);
     if (readErr && prev) { out.push(await one("UPDATE profiles SET read_error = $2, failed_at = now() WHERE id = $1 RETURNING *", [prev.id, readErr])); return; }
@@ -198,11 +198,11 @@ issues: only what is wrong or out of date against the ground truth (old prices, 
   const desc = [...own, ...out.filter((p) => p.description && !p.description.startsWith("("))];
   let consistency = null;
   if (desc.length) {
-    consistency = await chatJson([{ role: "user", content:
+    consistency = await write(ctx, "comparing descriptions",
 `${b.name}'s own description: ${b.about}
 How other sites describe it:
 ${desc.map((p) => `- ${p.site}: ${p.description}`).join("\n")}
-Return JSON only: {"score":<0-100, how consistent the category, buyer and main value are across all of them>,"differences":["<site: what differs>"],"canonical":"<one description, 2 sentences, to use everywhere>"}` }], { ctx, max_tokens: 700, model: FAST_MODEL }).catch(() => null);
+Return JSON only: {"score":<0-100, how consistent the category, buyer and main value are across all of them>,"differences":["<site: what differs>"],"canonical":"<one description, 2 sentences, to use everywhere>"}`, { json: true }).catch(() => null);
   }
   await pool.query("UPDATE brands SET consistency = $2 WHERE id = $1", [b.id, JSON.stringify(consistency || {})]);
   return { profiles: out.length, own: own.length, issues: out.reduce((s, p) => s + (p.issues || []).length, 0), other_company: out.filter((p) => p.other_company).length, consistency };
@@ -210,15 +210,14 @@ Return JSON only: {"score":<0-100, how consistent the category, buyer and main v
 
 // ---------- why their page wins ----------
 async function backlinks(url, ctx) {
-  const r = await call("dataforseo:backlinks.summary.live", { target: url, include_subdomains: false }, { ctx, ttlDays: 30 }).catch(() => null);
-  const it = r && r.tasks && r.tasks[0] && r.tasks[0].result && r.tasks[0].result[0];
+  const it = await maybe(ctx, "backlink totals", backlinkSummary(url), { ttlDays: 30 });
   return it ? { rank: it.rank, backlinks: it.backlinks, referring_domains: it.referring_domains } : null;
 }
 async function readPage(url, ctx) {
   const raw = await get(url, { ua: BROWSER_UA });
   const f = raw.status === 200 ? pageFacts(raw.body, raw.url) : null;
   let md = "";
-  if (!f || f.words < 200) { const s = await call("serper:scrape", { url, includeMarkdown: true }, { ctx, ttlDays: 7 }).catch(() => null); md = String((s && (s.markdown || s.text)) || ""); }
+  if (!f || f.words < 200) md = await readText(ctx, url).catch(() => "");
   const { text, ...sig } = f || { text: md };
   return { url, status: raw.status, signals: { ...sig, words: f ? f.words : md.split(/\s+/).length, renderedOnlyWithJs: !!(f && f.words < 150 && md.length > 1500) }, text: (text || md).slice(0, 7000) };
 }
@@ -232,16 +231,13 @@ export async function comparePages(b, input, ctx, progress = () => {}) {
   }
   if (!their) throw new Error("no cited page to compare: run the prompt first or give a URL");
   let yours = input.yourUrl;
-  if (!yours) {
-    const s = await call("serper:search", { q: `site:${cleanDomain(b.domain)} ${p ? p.prompt : hostOf(their)}`, num: 3 }, { ctx, ttlDays: 14 }).catch(() => null);
-    yours = s && s.organic && s.organic[0] && s.organic[0].link;
-  }
+  if (!yours) yours = (await search(ctx, `site:${cleanDomain(b.domain)} ${p ? p.prompt : hostOf(their)}`, 10, 14).catch(() => []))[0]?.url;
   progress("reading both pages");
   const [A, B, la, lb] = await Promise.all([readPage(their, ctx), yours ? readPage(yours, ctx) : null, backlinks(their, ctx), yours ? backlinks(yours, ctx) : null]);
   const mentionsA = (b.competitors || []).filter((c) => A.text.toLowerCase().includes(c.name.toLowerCase())).map((c) => c.name);
   const signals = { their: { ...A.signals, backlinks: la, names: mentionsA, namesYou: A.text.toLowerCase().includes(b.name.toLowerCase()) }, yours: B ? { ...B.signals, backlinks: lb } : null };
   progress("writing why");
-  const out = await chat(WRITE_MODEL, [{ role: "user", content:
+  const out = await write(ctx, "page comparison",
 `AI answers ${p ? `to "${p.prompt}" ` : ""}cite THEIR page; ${B ? "not YOURS" : `${b.name} has no matching page`}.
 THEIR page ${their}
 Signals: ${JSON.stringify(signals.their)}
@@ -253,9 +249,9 @@ ${b.name}: ${b.about}
 Explain in markdown, plain words:
 1. Why the engines trust their page more (be specific: answers the question in the first lines, lists and tables, named options with prices, freshness date, author, schema, backlinks / referring domains, third-party not vendor, works without JavaScript).
 2. The 5-8 exact changes to ${B ? "your page" : "a new page"} to beat it (headings, sections, facts, tables, FAQ, schema), most impact first.
-3. Whether to get listed ON their page instead (if it is a list or review article), and the pitch in one line.` }], { ctx, max_tokens: 2000 });
-  const r = await one("INSERT INTO page_compares (brand_id, prompt_id, their_url, your_url, signals, body) VALUES ($1,$2,$3,$4,$5,$6) RETURNING id", [b.id, p ? p.id : null, their, yours || null, JSON.stringify(signals), out.text]);
-  return { compareId: r.id, their, yours: yours || null, body: out.text };
+3. Whether to get listed ON their page instead (if it is a list or review article), and the pitch in one line.`, { best: true, maxTokens: 8000 });
+  const r = await one("INSERT INTO page_compares (brand_id, prompt_id, their_url, your_url, signals, body) VALUES ($1,$2,$3,$4,$5,$6) RETURNING id", [b.id, p ? p.id : null, their, yours || null, JSON.stringify(signals), out]);
+  return { compareId: r.id, their, yours: yours || null, body: out };
 }
 
 // ---------- trace wrong claims ----------
@@ -269,18 +265,17 @@ export async function traceClaims(b, input, ctx, progress = () => {}) {
   const todo = jobs.filter((j) => !done.has(`${j.a.id}|${j.f.claim}|${j.s.url}`)).slice(0, Number(input.max) || 80);
   let found = 0, n = 0;
   await lanes(todo, 4, async ({ a, f, s }) => {
-    const page = await call("serper:scrape", { url: s.url, includeMarkdown: true }, { ctx, ttlDays: 14 }).catch(() => null);
-    const text = String((page && (page.markdown || page.text)) || "");
+    const text = (await readText(ctx, s.url, 14).catch(() => ""));
     let verdict = "unreadable", quote = "";
     if (text) {
-      const j = await chatJson([{ role: "user", content:
+      const j = await write(ctx, "tracing a claim",
 `Claim an AI answer made about ${b.name}: "${f.claim}"
 What is true: "${f.truth}"
 Page ${s.url}:
 """
 ${text.slice(0, 9000)}
 """
-Does this page state the claim (or the wrong fact behind it)? Return JSON only: {"verdict":"states|supports|silent","quote":"<the exact sentence from the page, if any>"}` }], { ctx, max_tokens: 300 }).catch(() => ({}));
+Does this page state the claim (or the wrong fact behind it)? Return JSON only: {"verdict":"states|supports|silent","quote":"<the exact sentence from the page, if any>"}`, { json: true }).catch(() => ({}));
       verdict = ["states", "supports", "silent"].includes(j.verdict) ? j.verdict : "silent";
       quote = String(j.quote || "").slice(0, 500);
     }
@@ -322,51 +317,49 @@ export async function buildOutreach(b, input, ctx) {
   return { targets: by.size, saved: added };
 }
 
-// Find the author + email of one target, then write the pitch. ≈ 1-3 credits.
+// Find the author + email of one target, then write the pitch.
 export async function workOutreach(b, input, ctx, progress = () => {}) {
   const o = await one("SELECT * FROM outreach WHERE id = $1 AND brand_id = $2", [input.id, b.id]);
   if (!o) throw new Error("outreach target not found");
   progress("reading the page");
-  const page = await call("serper:scrape", { url: o.url, includeMarkdown: true }, { ctx, ttlDays: 14 }).catch(() => null);
-  const text = String((page && (page.markdown || page.text)) || "").slice(0, 9000);
+  const text = (await readText(ctx, o.url, 14).catch(() => "")).slice(0, 9000);
   const raw = o.kind === "thread" ? null : await get(o.url, { ua: BROWSER_UA }).catch(() => null);
   const f = raw && raw.status === 200 ? pageFacts(raw.body, raw.url) : null;
-  const j = await chatJson([{ role: "user", content:
+  const j = await write(ctx, "reading an article",
 `Page ${o.url} (${o.kind}). Find who wrote it and what it lists.
 Meta author: ${f ? f.author : ""}
 """
 ${text}
 """
-Return JSON only: {"author":"<full name or empty>","author_url":"<their profile / about link if on the page>","lists":["<products the page recommends>"],"updated":"<date the page says it was updated, if any>"}` }], { ctx, max_tokens: 500 }).catch(() => ({}));
+Return JSON only: {"author":"<full name or empty>","author_url":"<their profile / about link if on the page>","lists":["<products the page recommends>"],"updated":"<date the page says it was updated, if any>"}`, { json: true }).catch(() => ({}));
   let email = o.email, status = o.email_status;
   const author = String(j.author || f?.author || "").trim();
   if (author && author.split(" ").length >= 2 && !email && o.kind !== "thread" && input.findEmail !== false) {
     progress("finding the email");
     const [first, ...rest] = author.split(" ");
-    const m = await call("apollo:people.match", { firstName: first, lastName: rest.join(" "), domain: cleanDomain(o.domain) }, { ctx, ttlDays: 60 }).catch(() => null);
-    email = (m && m.person && m.person.email) || "";
-    if (email) { const v = await call("million-verifier:validate", { email }, { ctx, ttlDays: 60 }).catch(() => null); status = String((v && v.result) || "unknown"); }
+    const hit = await maybe(ctx, "author's email", findEmail({ firstName: first, lastName: rest.join(" "), domain: cleanDomain(o.domain) }), { ttlDays: 60 });
+    email = hit?.email || "";
+    // A finder that checked the address itself says so.
+    if (email) status = hit.status || (await maybe(ctx, "email check", verifyEmail(email), { ttlDays: 60 })) || "unknown";
   }
   progress("writing the pitch");
   const ask = o.kind === "correction" ? `They state something wrong about ${b.name}: ${o.why}. Ask for a correction, give the right fact and a source on ${b.domain}.`
     : o.kind === "thread" ? `This is a public thread (Reddit / YouTube / forum). Write a helpful reply that answers the original question honestly, names 2-3 options including ${b.name} with one line each, and says you work at ${b.name}. No links unless they help.${o.thread ? `\nThe thread: ${o.thread.title}\n${o.thread.body}\nTop comments:\n${(o.thread.top || []).map((c) => `- ${c.text}`).join("\n").slice(0, 3000)}\n${o.thread.you ? `${b.name} is already named in it: add to that, do not repeat it.` : ""}` : ""}`
     : o.kind === "code" ? `This page has an old code example for ${b.name}'s SDK: ${o.why}. Ask the author to update it; give the current install line and code in one short block.`
     : `They recommend ${(j.lists || []).slice(0, 6).join(", ") || "other tools"} and not ${b.name}. Pitch being added: one line on what ${b.name} does better for their readers, one proof point, offer a demo account or data. Short, no flattery.`;
-  const d = await chat(FAST_MODEL, [{ role: "user", content:
+  const d = await write(ctx, "outreach draft",
 `Write ${o.kind === "thread" ? "a reply" : "a short email (subject line + 70-120 words)"} from ${b.name}.
 ${b.name} (${b.domain}): ${b.about}
 Facts: ${String(b.facts || "").slice(0, 1500)}
 Page: ${o.title || o.url}${author ? ` by ${author}` : ""}
 ${ask}
-Plain words. No "I hope this finds you well".` }], { ctx, max_tokens: 600 });
+Plain words. No "I hope this finds you well".`);
   return one(`UPDATE outreach SET author=$3, author_url=$4, email=$5, email_status=$6, draft=$7, email_verified = CASE WHEN $6 <> '' AND $5 <> '' THEN $5 ELSE email_verified END, status=CASE WHEN status='new' THEN 'drafted' ELSE status END, updated_at=now() WHERE id=$1 AND brand_id=$2 RETURNING *`,
-    [o.id, b.id, author.slice(0, 120), String(j.author_url || "").slice(0, 300), email || "", status || "", d.text]);
+    [o.id, b.id, author.slice(0, 120), String(j.author_url || "").slice(0, 300), email || "", status || "", d]);
 }
 
 // ---------- Reddit / YouTube threads: read them ----------
-const flat = (cs, out = []) => { for (const c of cs || []) { out.push(c); const kids = (c.replies && (c.replies.items || c.replies)) || c.children || []; if (Array.isArray(kids)) flat(kids, out); } return out; };
-const textOf = (c) => String((c && (c.body || c.content || c.text || c.comment || (c.snippet && c.snippet.textDisplay))) || "");
-// Is the brand (or a competitor) already in the thread? What do people there say? ≈ 0.2-0.4 credits a thread.
+// Is the brand (or a competitor) already in the thread? What do people there say?
 export async function readThreads(b, input, ctx, progress = () => {}) {
   const rows = await q(`SELECT * FROM outreach WHERE brand_id = $1 AND kind = 'thread' ${input.id ? "AND id = $2" : "AND (thread IS NULL OR updated_at < now() - interval '7 days')"} ORDER BY answers DESC LIMIT ${Math.min(Number(input.max) || 25, 60)}`, input.id ? [b.id, input.id] : [b.id]);
   const names = [{ key: "you", name: b.name, terms: [b.name, cleanDomain(b.domain), ...(b.aliases || [])] }, ...(b.competitors || []).map((c) => ({ key: c.name, name: c.name, terms: [c.name, cleanDomain(c.domain || ""), ...(c.aliases || [])] }))];
@@ -374,28 +367,24 @@ export async function readThreads(b, input, ctx, progress = () => {}) {
   let n = 0, failed = 0;
   for (const o of rows) {
     progress(`threads ${++n} of ${rows.length}`);
-    let title = "", body = "", comments = [];
-    if (/reddit\.com/.test(o.domain)) {
-      const r = await call("scrapecreators:v1/reddit/post/comments", { url: o.url, trim: true }, { ctx, ttlDays: 7 }).catch(() => null);
-      // A failed fetch is not an empty thread: keep the last good read and try again next time.
-      if (!r) { failed++; continue; }
-      const post = (r && (r.post || (r.posts && r.posts[0]))) || {};
-      title = post.title || o.title; body = String(post.selftext || post.body || "");
-      comments = flat(r && r.comments).map((c) => ({ author: c.author || "", text: textOf(c).slice(0, 600), score: Number(c.score || c.ups || 0) }));
-    } else if (/youtube\.com|youtu\.be/.test(o.domain)) {
-      const [v, c] = await Promise.all([
-        call("scrapecreators:v1/youtube/video", { url: o.url }, { ctx, ttlDays: 7 }).catch(() => null),
-        call("scrapecreators:v1/youtube/video/comments", { url: o.url }, { ctx, ttlDays: 7 }).catch(() => null),
+    const reddit = /reddit\.com/.test(o.domain);
+    if (!reddit && !/youtube\.com|youtu\.be/.test(o.domain)) continue;
+    // The comments are needed; the post's own words (or the video's description) are read from the page when it lets us.
+    // A failed fetch is not an empty thread: keep the last good read and try again next time.
+    let found, body;
+    try {
+      [found, body] = await Promise.all([
+        find(ctx, "thread", reddit ? redditComments(o.url) : youtubeComments(o.url), { ttlDays: 7 }),
+        readText(ctx, o.url).catch(() => ""),
       ]);
-      // Both parts are needed: a video without its comments is not a full read. Keep the last good one.
-      if (!v || !c) { failed++; continue; }
-      title = (v && v.title) || o.title; body = String((v && v.description) || "");
-      comments = flat(c && (c.comments || c.items)).map((x) => ({ author: (x.author && (x.author.name || x.author.title)) || x.author || "", text: textOf(x).slice(0, 600), score: Number(x.likes || x.likeCount || x.engagement && x.engagement.likes || 0) }));
-    } else continue;
+    } catch { failed++; continue; }
+    if (!found && reddit) { failed++; continue; } // gone. A video without comments is a full read.
+    const title = o.title || "";
+    const comments = (found || []).map((c) => ({ author: c.author || "", text: String(c.text || "").slice(0, 600), score: c.score || 0 }));
     const all = [title, body, ...comments.map((x) => x.text)].join("\n").toLowerCase();
     const named = names.filter((x) => has(all, x.terms)).map((x) => x.key);
     const thread = { title: String(title).slice(0, 300), body: body.slice(0, 1500), comments: comments.length, top: comments.sort((x, y) => y.score - x.score).slice(0, 8), you: named.includes("you"), competitors: named.filter((x) => x !== "you"), read_at: new Date().toISOString() };
-    const why = `${o.why.replace(/ In the thread:.*$/, "")} In the thread: ${thread.you ? `${b.name} is already named` : `${b.name} is not named`}${thread.competitors.length ? `; ${thread.competitors.join(", ")} named` : ""}; ${comments.length} comments.`;
+    const why = `${o.why.replace(/ In the thread:.*$/, "")} In the thread: ${thread.you ? `${b.name} is already named` : `${b.name} is not named`}${thread.competitors.length ? `; ${thread.competitors.join(", ")} named` : ""}; ${comments.length} top comments read.`;
     await pool.query("UPDATE outreach SET thread = $2, why = $3, title = coalesce(nullif(title, ''), $4), updated_at = now() WHERE id = $1", [o.id, JSON.stringify(thread), why.slice(0, 600), String(title).slice(0, 300)]);
   }
   return { threads: rows.length, read: rows.length - failed, failed };
@@ -407,15 +396,14 @@ export async function recheckOutreach(b, input, ctx, progress = () => {}) {
   let won = 0, n = 0;
   for (const o of rows) {
     progress(`pages ${++n} of ${rows.length}`);
-    const page = await call("serper:scrape", { url: o.url, includeMarkdown: true }, { ctx, ttlDays: 0 }).catch(() => null);
-    const text = String((page && (page.markdown || page.text)) || "");
+    const text = (await readText(ctx, o.url, 0).catch(() => ""));
     if (!text) continue;
-    const j = await chatJson([{ role: "user", content:
+    const j = await write(ctx, "checking a page",
 `Page ${o.url}. We asked them: ${o.kind === "correction" ? `to correct this: ${o.why}` : o.kind === "code" ? `to update an old code example: ${o.why}` : `to list ${b.name} (${b.domain})`}.
 """
 ${text.slice(0, 9000)}
 """
-Did they do it? Return JSON only: {"done":true|false,"evidence":"<the sentence that shows it, or what the page still says>"}` }], { ctx, max_tokens: 300 }).catch(() => ({}));
+Did they do it? Return JSON only: {"done":true|false,"evidence":"<the sentence that shows it, or what the page still says>"}`, { json: true }).catch(() => ({}));
     if (j.done) { won++; await pool.query("UPDATE outreach SET status = 'won', why = why || $2, updated_at = now() WHERE id = $1", [o.id, ` Done (${new Date().toISOString().slice(0, 10)}): ${String(j.evidence || "").slice(0, 200)}`]); }
   }
   return { checked: rows.length, won };
@@ -434,11 +422,10 @@ export async function codeSources(b, input, ctx, progress = () => {}) {
   let saved = 0, n = 0;
   for (const [qstr, c] of [...keys.entries()].slice(0, Number(input.max) || 15)) {
     progress(`searches ${++n} of ${Math.min(keys.size, Number(input.max) || 15)}`);
-    const r = await call("serper:search", { q: qstr, num: 10 }, { ctx, ttlDays: 14 }).catch(() => null);
-    for (const o of ((r && r.organic) || []).slice(0, 8)) {
-      const own = cleanDomain(o.link).endsWith(cleanDomain(b.domain)) || ((b.devtool || {}).docs_url && cleanDomain(o.link) === cleanDomain(b.devtool.docs_url));
+    for (const o of (await search(ctx, qstr, 10, 14).catch(() => [])).slice(0, 8)) {
+      const own = cleanDomain(o.url).endsWith(cleanDomain(b.domain)) || ((b.devtool || {}).docs_url && cleanDomain(o.url) === cleanDomain(b.devtool.docs_url));
       const res = await pool.query(`INSERT INTO outreach (brand_id, kind, url, domain, title, why) VALUES ($1,'code',$2,$3,$4,$5) ON CONFLICT (brand_id, kind, url) DO UPDATE SET why = EXCLUDED.why, updated_at = now()`,
-        [b.id, o.link, hostOf(o.link), String(o.title || "").slice(0, 300), `${own ? "YOUR page" : "Third-party page"} with the old code agents copy: ${c.pkg ? c.pkg + " " : ""}${c.issue}. ${own ? "Update it." : "Ask them to update it, or answer with the current version."}`.slice(0, 600)]);
+        [b.id, o.url, hostOf(o.url), String(o.title || "").slice(0, 300), `${own ? "YOUR page" : "Third-party page"} with the old code agents copy: ${c.pkg ? c.pkg + " " : ""}${c.issue}. ${own ? "Update it." : "Ask them to update it, or answer with the current version."}`.slice(0, 600)]);
       saved += res.rowCount || 0;
     }
   }
@@ -451,17 +438,17 @@ export async function researchIdeas(b, input, ctx, progress = () => {}) {
   progress("reading your data");
   const [o, open, ci] = await Promise.all([overview(b, { days: 30 }), openQuestions(b, { days: 30 }), citations(b, { days: 30 })]);
   const researchy = ci.urls.filter((u) => /(study|report|survey|benchmark|data|statistics|research|index|state-of)/i.test(`${u.url} ${u.title}`)).slice(0, 15);
-  const out = await chat(WRITE_MODEL, [{ role: "user", content:
+  const out = await write(ctx, "research ideas",
 `You plan original research that AI answer engines will cite for ${b.name} (${b.domain}): ${b.about}
 Topics: ${(await q("SELECT name FROM topics WHERE brand_id = $1", [b.id])).map((t) => t.name).join(", ")}
 Questions where no product is recommended: ${open.slice(0, 12).map((x) => `"${x.prompt}"`).join("; ") || "(none yet)"}
 Research pages the engines already cite in this space: ${researchy.map((u) => `${u.title || u.url} (${u.answers} answers)`).join("; ") || "(none)"}
 Data this app already holds (usable as a study): ${o.kpis.answers} AI answers over 30 days on ${o.engines.length} engines, share of voice for ${o.brands.length} brands, ${ci.domains.length} cited domains.
-Write 5 study ideas in markdown, best first. For each: a title an article would quote ("X% of …"), the question it answers, the method and data source (public data, a survey of N customers, your product's anonymized usage, or this app's AI-answer data), sample size and time to run, the 3 stats it will produce, which buyer prompts it should win, and who will cite it. Then for the first idea: an outline of the report page (H2s), the chart list, and the press / newsletter list to pitch. Plain words.` }], { ctx, max_tokens: 3500 });
+Write 5 study ideas in markdown, best first. For each: a title an article would quote ("X% of …"), the question it answers, the method and data source (public data, a survey of N customers, your product's anonymized usage, or this app's AI-answer data), sample size and time to run, the 3 stats it will produce, which buyer prompts it should win, and who will cite it. Then for the first idea: an outline of the report page (H2s), the chart list, and the press / newsletter list to pitch. Plain words.`, { best: true, maxTokens: 8000 });
   // The first idea that runs on this app's own data needs no new data: give its dataset too.
   const dataset = { engines: o.engines.map((e) => ({ engine: e.name, answers: e.answers, visibility: e.visibility, cited: e.cited })), brands: o.brands.map((x) => ({ brand: x.name, visibility: x.visibility, share_of_voice: x.sov, recommended: x.recommended, first_pick: x.top })), cited_domains: ci.domains.slice(0, 50).map((d) => ({ domain: d.domain, type: d.type, answers: d.answers })) };
-  const r = await one("INSERT INTO briefs (brand_id, title, body) VALUES ($1,$2,$3) RETURNING id", [b.id, `Research ideas · ${new Date().toISOString().slice(0, 10)}`, out.text + "\n\n## Dataset you already have (AI answers, last 30 days)\n\n```json\n" + JSON.stringify(dataset, null, 1).slice(0, 12000) + "\n```"]);
-  return { briefId: r.id, body: out.text };
+  const r = await one("INSERT INTO briefs (brand_id, title, body) VALUES ($1,$2,$3) RETURNING id", [b.id, `Research ideas · ${new Date().toISOString().slice(0, 10)}`, out + "\n\n## Dataset you already have (AI answers, last 30 days)\n\n```json\n" + JSON.stringify(dataset, null, 1).slice(0, 12000) + "\n```"]);
+  return { briefId: r.id, body: out };
 }
 
 // ---------- docs audit for coding agents ----------
@@ -486,14 +473,14 @@ export async function docsAudit(b, input, ctx, progress = () => {}) {
   }
   const readable = pages.filter((p) => p.text);
   if (!readable.length) throw new Error(`no docs page could be read at ${root}`);
-  const j = await chatJson([{ role: "user", content:
+  const j = await write(ctx, "docs audit",
 `Audit ${b.name}'s docs for a coding agent that reads raw HTML, follows steps literally and cannot click a dashboard.
 Packages: ${(dt.packages || []).map((p) => `${p.registry}:${p.name}@${p.latest || "?"}`).join(", ") || "(unknown)"}
 llms.txt: ${llms.status === 200 ? "yes" : "no"}
 ${readable.map((p) => `--- ${p.url} (${p.words} words without JavaScript${p.md ? `, markdown at ${p.md}` : ""})\n${p.text}`).join("\n\n").slice(0, 26000)}
 
 Score each 0-2 and say why in one line: install command with exact package name + version; env var names stated; how to get an API key without a UI-only step (or a test key / sandbox mode); auth shown in code; one copy-paste example that runs; expected output shown; errors and fixes listed; works without JavaScript; markdown or llms.txt version; versions current.
-Return JSON only: {"score":<0-100>,"checks":[{"name":"","score":0,"why":""}],"fixes":[{"page":"<url>","fix":"<what to change, concrete>","severity":"high|medium|low"}]}` }], { ctx, max_tokens: 2500, model: WRITE_MODEL });
+Return JSON only: {"score":<0-100>,"checks":[{"name":"","score":0,"why":""}],"fixes":[{"page":"<url>","fix":"<what to change, concrete>","severity":"high|medium|low"}]}`, { json: true, best: true, maxTokens: 8000 });
   const issues = (j.fixes || []).slice(0, 15).map((x) => ({ kind: "docs", severity: ["high", "medium", "low"].includes(x.severity) ? x.severity : "medium", title: `Docs for agents: ${String(x.fix).slice(0, 140)}`, detail: String(x.fix).slice(0, 600), url: x.page || root }));
   await pool.query("UPDATE brands SET devtool = devtool || jsonb_build_object('docs_audit', $2::jsonb) WHERE id = $1", [b.id, JSON.stringify({ at: new Date().toISOString(), score: j.score, checks: j.checks || [], pages: pages.map(({ text, ...p }) => p), issues })]);
   return { score: j.score, pages: pages.length, fixes: issues.length };

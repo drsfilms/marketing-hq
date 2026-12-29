@@ -7,7 +7,7 @@
 //                 backend, CRM or booking tool (Cal.com / Calendly / HubSpot webhooks)
 import { randomBytes } from "node:crypto";
 import { pool, q, one } from "./db.mjs";
-import { AI_SOURCES } from "./warehouse.mjs";
+import { AI_SOURCES } from "./google.mjs";
 
 // referrer or utm_source → the assistant id ('' when not AI).
 // The referrer's hostname is matched (so "https://you.com/…" reads as you.com), then utm_source on its own.

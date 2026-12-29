@@ -1,6 +1,7 @@
 node_modules/
+packages/client/
+.cloudflare/
 .data/
 .env
 .env.local
-.graphed.json
 *.log

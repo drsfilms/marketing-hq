@@ -1,96 +1,49 @@
-// Modal sandboxes through Graphed Tools (modal:sandbox) for the coding-agent tests.
-// One sandbox per test run: create (image + agent files) → start agent/runner.mjs in the
-// background → poll its result file → stop. A modal:sandbox call is cut at about a minute, so
-// the agent never runs inside one call.
-import fs from "node:fs";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
-import { startRun, waitRun, spend } from "./tools.mjs";
-import { graphed } from "./tools.mjs";
+// The coding-agent tests' sandboxes: one for each run, named after it, so a job that starts over finds its own again.
+// The agent works in the background (sandbox/runner.mjs); this side looks for its result file.
+// No key goes into a sandbox except the test keys the brand's settings name: the agent asks its model through this app
+// (http://app.internal/sandbox/v1/…), which answers within the job's spending limit.
+import { close, exec, open, read, relay, write } from "@app/client/sandbox";
+import { book } from "./tools.mjs";
 
-const here = path.dirname(fileURLToPath(import.meta.url));
-const AGENT_DIR = path.join(here, "..", "agent");
+const tests = new Map(); // sandbox name → ctx of the job that runs it
+const lines = (buf) => String(buf || "").split("\n").map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
 
-export const IMAGE = {
-  image: "node:22-bookworm",
-  apt: ["git", "jq", "python3-pip", "python3-venv", "ca-certificates", "curl"],
-  run: [
-    "mkdir -p /opt/agent && cd /opt/agent && npm init -y >/dev/null && npm i --no-fund --no-audit @anthropic-ai/claude-agent-sdk@0.3.332",
-    // OpenAI's Codex CLI, run against the Graphed LLM proxy (see agent/runner.mjs).
-    "npm i -g --no-fund --no-audit @openai/codex@0.172.0",
-  ],
-};
-
-// Tests swap this for a fake.
-let fakeModal = null;
-export const setFakeModal = (f) => { fakeModal = f; };
-
-async function modal(body, ctx, label) {
-  if (fakeModal) return fakeModal(body, label);
-  const runId = await startRun("modal:sandbox", body);
-  const res = await waitRun("modal:sandbox", runId, 420);
-  // What Graphed billed for the call (micro-dollars → credits).
-  let credits = 0;
-  try { const row = await graphed.tools.get(runId); credits = row && row.billedMicros ? Number(row.billedMicros) / 10_000 : 0; } catch {}
-  if (credits) await spend(ctx, "modal:sandbox", credits);
-  return Array.isArray(res) ? res[0] : res;
+/** Starts the test, or goes on with one that is still running → { resumed }. `env` holds the test keys. */
+export async function startTest(name, { env = {}, ...job }, ctx) {
+  tests.set(name, ctx);
+  const { fresh } = await open(name, { minutes: 40 });
+  if (!fresh && (await read(name, "/work/job.json"))) return { resumed: true };
+  // Cursor's CLI installs from its own script, only for a Cursor test.
+  if (job.harness === "cursor") await exec(name, "command -v cursor-agent || curl -fsS https://cursor.com/install | bash", { timeout: 180 });
+  await write(name, "/work/job.json", JSON.stringify(job));
+  const r = await exec(name, "cd /opt/agent && setsid nohup node runner.mjs /work > /work/log.txt 2>&1 < /dev/null & echo launched", { env });
+  if (!r.stdout.includes("launched")) throw new Error(`the agent did not start: ${r.stderr.slice(0, 300)}`);
+  return { resumed: false };
 }
 
-// The service's tools address may only work inside Graphed Cloud; a sandbox needs the public one.
-export function publicToolsUrl() {
-  if (process.env.PUBLIC_TOOLS_URL) return process.env.PUBLIC_TOOLS_URL;
-  const u = process.env.GRAPHED_TOOLS_URL || "";
-  if (!u || /\.cluster\.local|^http:\/\/(10\.|127\.|localhost)/.test(u)) return `${(process.env.GRAPHED_API_URL || "https://api.graphed.com").replace(/\/$/, "")}/cloud/tools`;
-  return u;
-}
-
-const b64 = (s) => Buffer.from(s).toString("base64");
-const q1 = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
-
-// Start one test. Returns the sandbox id and the run folder.
-export async function startTest(job0, ctx) {
-  // Secrets go in the sandbox's environment, never in job.json.
-  const { env: secretEnv = {}, ...job } = job0;
-  const dir = `/root/t/${Date.now().toString(36)}`;
-  const files = ["shim.mjs", "responses-shim.mjs", "events.mjs", "runner.mjs"].map((f) => `echo '${fs.readFileSync(path.join(AGENT_DIR, f)).toString("base64")}' | base64 -d > /opt/agent/${f}`);
-  const cmd = [
-    "set -e",
-    ...files,
-    `mkdir -p ${dir}`,
-    `echo '${b64(JSON.stringify(job))}' | base64 -d > ${dir}/job.json`,
-    // Cursor's CLI installs from its own script, only for a Cursor test.
-    ...(job.harness === "cursor" ? ["(command -v cursor-agent >/dev/null || curl -fsS https://cursor.com/install | bash) > /dev/null 2>&1 || true"] : []),
-    `cd /opt/agent && setsid nohup node runner.mjs ${q1(dir)} > ${dir}/log.txt 2>&1 < /dev/null &`,
-    "echo launched",
-  ].join("\n");
-  const r = await modal({
-    ...IMAGE,
-    resources: { cpu: 2, memoryGb: 4 },
-    env: { GRAPHED_RUNTIME_TOKEN: process.env.GRAPHED_TOKEN || "", GRAPHED_TOOLS_URL: publicToolsUrl(), ...secretEnv },
-    ttlSeconds: 3600,
-    timeoutSeconds: 300,
-    command: cmd,
-  }, ctx, "create");
-  if (!r || !r.sandboxId) throw new Error("modal:sandbox gave no sandboxId");
-  if (!String(r.command && r.command.stdout).includes("launched")) throw new Error(`runner did not start: ${String(r.command && r.command.stderr).slice(0, 300)}`);
-  return { sandboxId: r.sandboxId, dir };
-}
-
-// One look at a running test: { done, result?, steps: [...] }.
-export async function pollTest(sandboxId, dir, ctx) {
-  const r = await modal({ sandboxId, timeoutSeconds: 60, command: `if [ -f ${dir}/result.json ]; then echo '@@RESULT'; cat ${dir}/result.json; else echo '@@RUNNING'; tail -n 30 ${dir}/steps.jsonl 2>/dev/null; echo '@@LOG'; tail -c 1500 ${dir}/log.txt 2>/dev/null; echo '@@COST'; cat ${dir}/cost.json 2>/dev/null; fi` }, ctx, "poll");
-  const out = String((r && r.command && r.command.stdout) || "");
-  if (out.startsWith("@@RESULT")) {
-    try { return { done: true, result: JSON.parse(out.slice(8)) }; } catch { return { done: true, result: { ok: false, error: "result unreadable" } }; }
+/** One look at a running test → { result } once it is done, else { steps }. */
+export async function pollTest(name) {
+  try {
+    const done = await read(name, "/work/result.json");
+    if (done) return { result: JSON.parse(done) };
+    return { steps: lines(await read(name, "/work/steps.jsonl")) };
+  } catch (e) {
+    if (e.code !== "GONE") throw e;
+    return { result: { ok: false, error: "the sandbox ended before the agent was done", steps: [] } };
   }
-  const [stepsPart, rest = ""] = out.replace(/^@@RUNNING\n?/, "").split("@@LOG");
-  const [log = "", costPart = ""] = rest.split("@@COST");
-  let cost = null; try { cost = JSON.parse(costPart.trim()).cost; } catch {}
-  const steps = stepsPart.split("\n").map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
-  if (r && r.state && /terminated|stopped|finished/i.test(r.state)) return { done: true, result: { ok: false, error: `sandbox ${r.state}`, steps, llm_cost: cost || 0 } };
-  return { done: false, steps, log: log.trim(), cost };
 }
 
-export async function stopTest(sandboxId, ctx) {
-  try { await modal({ sandboxId, stop: true }, ctx, "stop"); } catch (e) { console.error("stop sandbox", e.message); }
+export async function stopTest(name) {
+  tests.delete(name);
+  await close(name).catch((e) => console.error("stop sandbox", e.message));
+}
+
+/** A model request of an agent. `name` is the x-sandbox header, which only the Worker can set. */
+export async function answerAgent(name, path, headers, body) {
+  const ctx = tests.get(name);
+  if (!ctx) return Response.json({ error: { message: "no such test" } }, { status: name ? 503 : 403 }); // 503: the app is starting over
+  if (path === "/v1/messages/count_tokens") return Response.json({ input_tokens: Math.ceil(body.length / 3.5) });
+  const api = { "/v1/messages": "messages", "/v1/responses": "responses" }[path];
+  if (!api) return Response.json({ error: { message: "not found" } }, { status: 404 });
+  return relay({ api, body, headers }, { budget: ctx.budget, onCost: (usd, model) => book(ctx, `agent test: ${model}`, usd).catch((e) => console.error("spending", e.message)) });
 }

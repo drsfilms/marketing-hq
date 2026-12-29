@@ -1,20 +1,16 @@
-// Runs ONE coding-agent test inside a Modal sandbox (lib/sandbox.mjs copies this file in).
+// Runs ONE coding-agent test inside its sandbox (lib/sandbox.mjs starts it).
 //
-//   job.json  { task, docs_url, docs_only, check_cmd, model, small_model, max_turns, minutes }
-//   1. start the shim (Anthropic Messages -> Graphed OpenRouter proxy) on 127.0.0.1
-//   2. Claude Code (Agent SDK) does the task in ./work with only the docs (no web search)
-//   3. the check command runs in ./work (exit 0 = pass)
-//   4. steps.jsonl while it works, result.json at the end. The app reads them by polling.
+//   job.json  { task, docs_url, docs_only, check_cmd, model, harness, max_turns, minutes }
+//   1. the agent (Claude Code, Codex or Cursor) does the task in ./work with only the docs (no web search)
+//   2. the check command runs in ./work (exit 0 = pass)
+//   3. steps.jsonl while it works, result.json at the end. The app reads them by polling.
 //
-// The agent may use any model the proxy has: the shim passes "vendor/model" names through,
-// so the same harness runs Claude, GPT or Gemini as the coding agent.
+// Claude Code and Codex ask their model through the app, which adds the key and counts the cost.
 import fs from "node:fs";
 import path from "node:path";
 import { execSync, spawn } from "node:child_process";
 import { query } from "@anthropic-ai/claude-agent-sdk";
-import { startShim } from "./shim.mjs";
 import { parseEvent } from "./events.mjs";
-import { startResponsesShim } from "./responses-shim.mjs";
 
 const dir = process.argv[2];
 const job = JSON.parse(fs.readFileSync(path.join(dir, "job.json"), "utf8"));
@@ -26,24 +22,16 @@ const stepsFile = path.join(dir, "steps.jsonl");
 const step = (s) => fs.appendFileSync(stepsFile, JSON.stringify({ t: Date.now(), ...s }) + "\n");
 const t0 = Date.now();
 
-const shim = await startShim({
-  upstreamUrl: `${process.env.GRAPHED_TOOLS_URL.replace(/\/$/, "")}/openrouter/v1/chat/completions`,
-  token: process.env.GRAPHED_RUNTIME_TOKEN,
-  env: { ...process.env, MODEL: job.model, SMALL_MODEL: job.small_model || "anthropic/claude-haiku-4.5" },
-});
-
-const env = { ...process.env, HOME: home, ...(job.env || {}) };
-delete env.GRAPHED_RUNTIME_TOKEN;
-delete env.GRAPHED_TOKEN;
+const MODELS = "http://app.internal/sandbox";
+const env = { ...process.env, HOME: home };
 Object.assign(env, {
-  ANTHROPIC_BASE_URL: `http://127.0.0.1:${shim.port}`,
-  ANTHROPIC_API_KEY: "graphed-shim",
+  ANTHROPIC_BASE_URL: MODELS,
+  ANTHROPIC_API_KEY: "local", // the app has the key
   CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
   DISABLE_TELEMETRY: "1",
   DISABLE_AUTOUPDATER: "1",
   IS_SANDBOX: "1",
   API_TIMEOUT_MS: "600000",
-  MAX_THINKING_TOKENS: "0",
   BASH_DEFAULT_TIMEOUT_MS: "240000",
 });
 
@@ -60,9 +48,8 @@ let turns = 0, answer = "", error = "";
 const abort = new AbortController();
 const deadline = setTimeout(() => abort.abort(), (job.minutes || 15) * 60_000);
 const harness = job.harness || "claude-code";
-let codexTotals = null;
 
-// Codex CLI and Cursor CLI print JSON lines; agent/events.mjs reads them.
+// Codex CLI and Cursor CLI print JSON lines; events.mjs reads them.
 function readEvent(line) {
   const e = parseEvent(line);
   if (!e) return;
@@ -85,19 +72,26 @@ function runCli(cmd, args, env) {
   });
 }
 const prompt = `${job.task}\n\n${rules}`;
-// The model spend so far, every 10 s: a run that is stopped early still reports what it cost.
-const costTimer = setInterval(() => { try { fs.writeFileSync(path.join(dir, "cost.json"), JSON.stringify({ cost: shim.totals.cost + (codexTotals ? codexTotals.cost : 0) })); } catch {} }, 10_000);
 try {
   if (harness === "codex") {
-    // Codex speaks only the Responses API; the Graphed proxy only chat completions. A local translator sits between
-    // them (agent/responses-shim.mjs), so Codex gets a dummy key and never the Graphed token.
-    const rs = await startResponsesShim({ upstreamUrl: `${process.env.GRAPHED_TOOLS_URL.replace(/\/$/, "")}/openrouter/v1/chat/completions`, token: process.env.GRAPHED_RUNTIME_TOKEN, model: job.model });
-    codexTotals = rs.totals;
     const codexHome = path.join(home, ".codex");
     fs.mkdirSync(codexHome, { recursive: true });
-    fs.writeFileSync(path.join(codexHome, "config.toml"), `model = ${JSON.stringify(job.model)}\nmodel_provider = "graphed"\n\n[model_providers.graphed]\nname = "Graphed"\nbase_url = "http://127.0.0.1:${rs.port}/v1"\nenv_key = "GRAPHED_LLM_KEY"\nwire_api = "responses"\n`);
-    try { await runCli("codex", ["exec", "--json", "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox", prompt], { ...env, CODEX_HOME: codexHome, GRAPHED_LLM_KEY: "local" }); }
-    finally { rs.stop(); }
+    fs.writeFileSync(path.join(codexHome, "config.toml"), `model = ${JSON.stringify(job.model)}
+model_provider = "app"
+check_for_update_on_startup = false
+
+[analytics]
+enabled = false
+
+[features]
+plugins = false
+
+[model_providers.app]
+name = "App"
+base_url = "${MODELS}/v1"
+wire_api = "responses"
+`);
+    await runCli("codex", ["exec", "--json", "--ephemeral", "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox", prompt], { ...env, CODEX_HOME: codexHome });
   } else if (harness === "cursor") {
     const bin = fs.existsSync(path.join(process.env.HOME || "/root", ".local/bin/cursor-agent")) ? path.join(process.env.HOME || "/root", ".local/bin/cursor-agent") : "cursor-agent";
     await runCli(bin, ["-p", "--force", "--output-format", "stream-json", ...(job.model ? ["--model", job.model] : []), prompt], { ...env, CURSOR_API_KEY: process.env.CURSOR_API_KEY || "" });
@@ -150,8 +144,6 @@ try {
 }
 if (abort.signal.aborted && !error) error = `time limit (${job.minutes || 15} min)`;
 clearTimeout(deadline);
-clearInterval(costTimer);
-shim.stop();
 
 let check = { exit: null, out: "" };
 if (job.check_cmd) {
@@ -171,7 +163,7 @@ const result = {
   ok: !error && (job.check_cmd ? check.exit === 0 : /^DONE:/m.test(answer)),
   error, turns, seconds: Math.round((Date.now() - t0) / 1000),
   steps: steps.slice(-80), fetched: [...fetched].slice(0, 60), answer: String(answer).slice(-4000),
-  check, pkgs, llm_cost: shim.totals.cost + (codexTotals ? codexTotals.cost : 0), calls: shim.totals.calls + (codexTotals ? codexTotals.calls : 0), harness,
+  check, pkgs, harness,
 };
 fs.writeFileSync(path.join(dir, "result.json"), JSON.stringify(result));
 process.exit(0);
