@@ -1,5 +1,4 @@
-// Read-only smoke test, run inside the deployed image:
-//   graphed exec --project <slug> --account <act> -- node smoke.mjs
+// Read-only smoke test of a built image: docker run --rm <image> node smoke.mjs
 // Starts a second copy of the server with the worker off, calls the read endpoints, writes
 // nothing, and prints SMOKE ALL PASS.
 import { spawn } from "node:child_process";
@@ -38,6 +37,7 @@ try {
   await check("health", async () => (await get("/api/health")).ok || Promise.reject(new Error("not ok")));
   await check("ui", async () => { const h = await get("/"); if (!h.includes("<title>Tables</title>")) throw new Error("page"); });
   await check("meta", async () => { const m = await get("/api/meta"); if (m.presets.length < 15 || !m.sources.length || !m.models.length) throw new Error("presets"); return `${m.presets.length} enrichments, ${m.sources.length} lead sources`; });
+  await check("busy", async () => { if (typeof (await get("/api/busy")).busy !== "boolean") throw new Error("busy"); });
   await check("tables", async () => { const t = await get("/api/tables"); return `${t.length} tables`; });
   const tables = await get("/api/tables").catch(() => []);
   if (tables[0]) {

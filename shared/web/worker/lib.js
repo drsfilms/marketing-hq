@@ -61,22 +61,58 @@ export function triggers(jobs) {
 export const isPublic = (path, patterns = []) => patterns.some((p) => new RegExp(p).test(path));
 
 /** The hosts whose requests leave through the Worker so it can add a key the container never sees. */
-export const KEYED_HOSTS = ["api.monid.ai", "api.cloudflare.com"];
+export const KEYED_HOSTS = ["api.monid.ai", "api.cloudflare.com", "api.venice.ai"];
 export function credential(url, env) {
   if (url.protocol !== "https:") return undefined;
   if (url.hostname === "api.monid.ai") return env.MONID_API_KEY;
-  // Only the AI Gateway path: this token must not reach the rest of the Cloudflare API.
-  if (url.hostname === "api.cloudflare.com" && env.CLOUDFLARE_ACCOUNT_ID && url.pathname.startsWith(`/client/v4/accounts/${env.CLOUDFLARE_ACCOUNT_ID}/ai/v1/`)) return env.AI_GATEWAY_TOKEN;
+  // Making images and video only: this key must not read or change the Venice account.
+  if (url.hostname === "api.venice.ai" && /^\/api\/v1\/(image|video)\//.test(url.pathname)) return env.VENICE_API_KEY;
+  // Only the AI Gateway paths: this token must not reach the rest of the Cloudflare API.
+  const ai = `/client/v4/accounts/${env.CLOUDFLARE_ACCOUNT_ID}/ai/`;
+  if (url.hostname === "api.cloudflare.com" && env.CLOUDFLARE_ACCOUNT_ID && (url.pathname.startsWith(`${ai}v1/`) || url.pathname === `${ai}run`)) return env.AI_GATEWAY_TOKEN;
   return undefined;
 }
 
-/** What the container gets: the names listed in app.json, plus what every app needs. Never the two keys above. */
+/** Where the container finds its R2 bucket (`files` in app.json). The name exists only inside the container. */
+export const FILES_HOST = "files.internal";
+export async function fileRequest(bucket, request) {
+  const key = decodeURIComponent(new URL(request.url).pathname.slice(1));
+  if (!key) return new Response("no file name", { status: 400 });
+  if (request.method === "PUT") {
+    await bucket.put(key, request.body, { httpMetadata: { contentType: request.headers.get("content-type") || "application/octet-stream" } });
+    return new Response(null, { status: 204 });
+  }
+  if (request.method === "DELETE") {
+    await bucket.delete(key);
+    return new Response(null, { status: 204 });
+  }
+  if (request.method !== "GET") return new Response("not allowed", { status: 405 });
+  const wanted = /^bytes=(\d*)-(\d*)$/.exec(request.headers.get("range") || "");
+  const [, from, to] = wanted && (wanted[1] || wanted[2]) ? wanted : [];
+  const range = from ? { offset: Number(from), ...(to && { length: Number(to) - Number(from) + 1 }) } : to ? { suffix: Number(to) } : undefined;
+  let file;
+  try {
+    file = await bucket.get(key, range && { range });
+  } catch (e) {
+    if (range) return new Response(null, { status: 416 }); // past the end
+    throw e;
+  }
+  if (!file) return new Response("no such file", { status: 404 });
+  const headers = { "content-type": file.httpMetadata?.contentType || "application/octet-stream", "accept-ranges": "bytes", etag: file.httpEtag };
+  if (!range) return new Response(file.body, { headers: { ...headers, "content-length": String(file.size) } });
+  const offset = from ? Number(from) : Math.max(0, file.size - Number(to));
+  const end = from && to ? Math.min(Number(to), file.size - 1) : file.size - 1;
+  return new Response(file.body, { status: 206, headers: { ...headers, "content-length": String(end - offset + 1), "content-range": `bytes ${offset}-${end}/${file.size}` } });
+}
+
+/** What the container gets: the names listed in app.json, plus what every app needs. Never the keys above. */
 export function containerEnv(env, app) {
   const out = {
     PORT: String(app.port),
     HOSTNAME: "0.0.0.0",
     NODE_EXTRA_CA_CERTS: "/etc/cloudflare/certs/cloudflare-containers-ca.crt", // trusts the Worker's interception
   };
+  if (app.files) out.FILES_URL = `http://${FILES_HOST}`;
   for (const name of ["CLOUDFLARE_ACCOUNT_ID", "AI_GATEWAY_ID", ...(app.env || [])]) {
     if (typeof env[name] === "string" && env[name] !== "") out[name] = env[name];
   }
@@ -93,11 +129,12 @@ export function problems(app) {
   if (!Number.isInteger(app.port)) out.push("port: a number");
   if (!app.health?.startsWith("/")) out.push("health: a path");
   if (app.busy && !app.busy.startsWith("/")) out.push("busy: a path");
+  if (app.files !== undefined && typeof app.files !== "boolean") out.push("files: true or false");
   for (const p of app.publicPaths || []) {
     try { new RegExp(p); } catch { out.push(`publicPaths: "${p}" is not a regular expression`); }
     if (!p.startsWith("^/")) out.push(`publicPaths: "${p}" must start with ^/`);
   }
-  for (const secret of ["MONID_API_KEY", "AI_GATEWAY_TOKEN", "CLOUDFLARE_API_TOKEN"]) {
+  for (const secret of ["MONID_API_KEY", "AI_GATEWAY_TOKEN", "VENICE_API_KEY", "CLOUDFLARE_API_TOKEN"]) {
     if (app.env?.includes(secret)) out.push(`env: ${secret} stays in the Worker, do not pass it to the container`);
   }
   for (const name of app.required || []) if (!app.env?.includes(name)) out.push(`required: ${name} is not listed in env`);

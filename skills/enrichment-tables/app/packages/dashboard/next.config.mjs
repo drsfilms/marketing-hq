@@ -9,10 +9,10 @@ const nextConfig = {
   distDir: process.env.NODE_ENV === "development" ? ".next-dev" : ".next",
   output: "standalone",
   // Next 16 promotes these out of `experimental`. Tracing has to stay rooted at
-  // the app directory so graphed.yaml's standalone server path still resolves.
+  // the app directory so the Dockerfile's standalone server path still resolves.
   // instrumentation.ts is picked up without a config flag.
   outputFileTracingRoot: path.join(__dirname, "..", ".."),
-  serverExternalPackages: ["pg", "@electric-sql/pglite", "openai", "@graphed-inc/sdk"],
+  serverExternalPackages: ["pg", "@electric-sql/pglite"],
 };
 
 export default nextConfig;

@@ -72,7 +72,7 @@ function Onboarding({ onStart, onError }: { onStart: (url: string) => Promise<vo
           <input value={url} autoFocus placeholder="yourbusiness.com" onChange={(event) => setUrl(event.target.value)} />
           <button className="btn btn-primary" type="submit">Start research</button>
         </form>
-        <div className="desc">Takes about 5–10 minutes. About 20–40 credits.</div>
+        <div className="desc">Takes about 5–10 minutes. Usually well under $1, never more than the research limit ($2).</div>
         <div className="how">
           <div><b>1 · Voice of customer</b>Hundreds of real comments about the problem your product solves.</div>
           <div><b>2 · Persona matrix</b>Buyer types × pains and desired outcomes, taken from those comments.</div>
@@ -170,8 +170,8 @@ export function Gaps({
             return;
           }
           const prompts: Record<string, string> = {
-            collect: "Collect fresh conversations and rebuild everything (about 20-40 credits)?",
-            matrix: "Rebuild personas and themes from the same conversations, then re-tag (about 10 credits)?",
+            collect: "Collect fresh conversations and rebuild everything (usually under $1)?",
+            matrix: "Rebuild personas and themes from the same conversations, then re-tag (about $0.20)?",
             tag_ads: "Re-map every competitor ad into the matrix?",
           };
           if (value && confirm(prompts[value])) rerun(value).catch((error: Error) => onToast(error.message));

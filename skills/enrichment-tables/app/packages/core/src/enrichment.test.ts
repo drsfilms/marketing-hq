@@ -1,6 +1,7 @@
-// Offline tests: template engine + full worker flow on an in-memory PGlite database with fake
-// Graphed Tools. No network, no credits.  Run: npm test
+// Offline tests: template engine + full worker flow on an in-memory PGlite database with a fake
+// Monid and a fake AI Gateway. No network, no money.  Run: npm test
 import assert from "node:assert/strict";
+import { forgetHealth, timing } from "@app/client";
 
 process.env.PGLITE_DIR = "memory";
 delete process.env.DATABASE_URL;
@@ -49,24 +50,42 @@ assert.equal(R.stableKey("ct-a", "search", "acme"), R.stableKey("ct-a", "search"
 assert.notEqual(R.stableKey("ct-a", "search", "acme"), R.stableKey("ct-a", "search", "other"));
 assert.notEqual(R.stableKey("ct-a", "search", "acme"), R.stableKey("ct-a", "page", "acme"));
 
-// ---- full flow on PGlite with fake tools ----
-const tools = await import("./tools");
-const calls: { id: string; key?: string }[] = [];
-const field = (input: object, key: string): string => {
-  const value = Reflect.get(input, key);
-  if (typeof value !== "string") throw new Error(`expected ${key}`);
-  return value;
+// ---- full flow on PGlite with a fake Monid ----
+timing.second = 0;
+type Call = { endpoint: string; body: Record<string, any>; query: Record<string, any>; maxCost: number; key: string };
+const calls: Call[] = [];
+const down = new Set<string>(); // endpoints that answer 503
+const tooDear: string[] = [];
+const count = (endpoint: string) => calls.filter((c) => c.endpoint === endpoint).length;
+// endpoint → [output, dollars]. A number instead of an output is the provider's status.
+const answers: Record<string, (c: Call) => [unknown, number]> = {
+  "/organizations/enrich": ({ query }) => [{ organization: { name: query.domain.split(".")[0].toUpperCase(), primary_domain: query.domain, industry: "software", estimated_num_employees: 42 } }, 0.026],
+  "/company/enrich/base": ({ body }) => [{ matches: [{ company: { name: { display: body.domain.split(".")[0] }, domain: body.domain, industry: "software" } }] }, 0.01],
+  "/find-email/person": ({ body }) => (body.first_name === "Dan" ? [{ email_status: "valid", valid_email: "dan@acme.com" }, 0.0195] : [{ email_status: "not_found", valid_email: null }, 0]),
+  "/person/work-email": () => [404, 0],
+  "/email-finder": ({ query }) => [{ data: { email: `${query.first_name.toLowerCase()}@${query.domain}` } }, 0.0245],
+  "/people/match": ({ query }) => (query.last_name ? [{ person: { first_name: query.first_name, email: `${query.first_name}.${query.last_name}@${query.domain}`.toLowerCase(), organization: { primary_domain: query.domain } } }, 0.026] : [{ person: null }, 0]),
+  "/verify-email": ({ body }) => [{ email_status: String(body.email).startsWith("bob@") ? "risky" : "valid" }, 0.0039],
+  "/answer": () => [{ answer: "Rockets", citations: [] }, 0.005],
 };
-tools.setFake(async (id, input, key) => {
-  if (!input || typeof input !== "object") throw new Error("expected object input");
-  calls.push({ id, key });
-  if (id === "apollo:organizations.enrich") return { organization: { name: field(input, "domain").split(".")[0].toUpperCase(), industry: "software", estimated_num_employees: 42 } };
-  if (id === "getleads:enrich.from-person") return { results: [{ email: field(input, "firstName") === "Ann" ? "" : `${field(input, "firstName").toLowerCase()}@${field(input, "emailDomain")}` }] };
-  if (id === "leadmagic:people.email-finder") return { email: `${field(input, "firstName").toLowerCase()}.${field(input, "lastName").toLowerCase()}@${field(input, "domain")}` };
-  if (id === "million-verifier:validate") return { result: field(input, "email").startsWith("bob@") ? "catch_all" : "ok" };
-  if (id === "apollo:people.match") throw new Error("API error (404): not found");
-  throw new Error(`unexpected tool ${id}`);
-});
+const models: string[] = [];
+let modelDown = "";
+globalThis.fetch = (async (url: string, init: RequestInit) => {
+  const sent = JSON.parse(String(init.body));
+  if (String(url).includes("chat/completions")) {
+    models.push(sent.model);
+    if (sent.model === modelDown) return Response.json({ error: { message: "overloaded" } }, { status: 503 });
+    return Response.json({ model: sent.model, choices: [{ message: { content: sent.messages[1].content.includes("formula") ? '{"expr":"upper({{First name}})"}' : "hi there" }, finish_reason: "stop" }], usage: { prompt_tokens: 1000, completion_tokens: 100 } });
+  }
+  assert.equal(url, "https://api.monid.ai/v1/run");
+  const call: Call = { endpoint: sent.endpoint, body: sent.input?.body || {}, query: sent.input?.queryParams || {}, maxCost: sent.maxCost, key: (init.headers as Record<string, string>)["idempotency-key"]! };
+  calls.push(call);
+  const [output, usd] = down.has(sent.endpoint) || !answers[sent.endpoint] ? [503, 0] as const : answers[sent.endpoint]!(call);
+  if (usd > sent.maxCost) tooDear.push(`${sent.endpoint} ${usd} > ${sent.maxCost}`);
+  const status = typeof output === "number" ? output : 200;
+  return Response.json({ runId: `r${calls.length}`, status: "COMPLETED", output: status === 200 ? output : null, providerResponse: { httpStatus: status }, cost: { value: usd } });
+}) as typeof fetch;
+const P = await import("./presets");
 const db = await import("./tables");
 await db.migrate();
 const W = await import("./worker");
@@ -83,11 +102,11 @@ const add = async (name: string, type: string, config: unknown, auto = false) =>
 
 const dom = await add("Domain", "formula", { expr: "domainOf({{Website}})" }, true);
 const org = await add("Company", "enrich", { preset: "apollo_company", inputs: { domain: "{{Domain}}" } }, true);
-const ind = await add("Industry", "formula", { expr: "{{Company.organization.industry}}" }, true);
+const ind = await add("Industry", "formula", { expr: "{{Company.industry}}" }, true);
 const em = await add("Email", "waterfall", { kind: "email", verify: true, steps: [
-  { preset: "getleads_email", inputs: { firstName: "{{First name}}", lastName: "{{Last name}}", emailDomain: "{{Domain}}" } },
-  { preset: "leadmagic_email", inputs: { firstName: "{{First name}}", lastName: "{{Last name}}", domain: "{{Domain}}" } },
-  { preset: "apollo_email", inputs: { firstName: "{{First name}}", domain: "{{Domain}}" } },
+  { preset: "anymail_email", inputs: { firstName: "{{First name}}", lastName: "{{Last name}}", domain: "{{Domain}}" } },
+  { preset: "hunter_email", inputs: { firstName: "{{First name}}", lastName: "{{Last name}}", domain: "{{Domain}}" } },
+  { preset: "apollo_email", inputs: { firstName: "{{First name}}", lastName: "{{Last name}}", domain: "{{Domain}}" } },
 ] }, false);
 
 // Only Domain is queued directly; Company + Industry follow by cascade (auto-run).
@@ -97,23 +116,27 @@ const cell = async (r: string | number, c: number) => db.one("SELECT * FROM cell
 assert.equal((await cell(ids[0], dom.id)).display, "acme.com");
 assert.equal((await cell(ids[0], org.id)).display, "ACME");
 assert.equal((await cell(ids[0], ind.id)).display, "software");
-assert.equal((await cell(ids[2], org.id)).status, "skipped");                 // empty domain → no call, no credits
-assert.equal(calls.filter((c) => c.id === "apollo:organizations.enrich").length, 2);
+assert.equal((await cell(ids[2], org.id)).status, "skipped");                 // empty domain → no call, no cost
+assert.equal(count("/organizations/enrich"), 2);
 assert.equal(await cell(ids[0], em.id), null);                                 // not auto-run → untouched
 
-// Waterfall: Bob → getleads finds catch_all → keeps going → leadmagic ok. Ann → getleads empty → leadmagic ok.
+// Waterfall: Bob → Anymail finds nothing → Hunter's address is a catch-all → keeps going → Apollo's is ok. Ann stops at Hunter.
 await db.queueCells(em.id);
 await W.drain(20000);
 const bob = await cell(ids[0], em.id);
 assert.equal(bob.display, "bob.stone@acme.com");
 assert.equal(bob.value.verify, "ok");
-assert.equal(bob.value.source, "leadmagic_email");
-assert.equal((await cell(ids[1], em.id)).display, "ann.lee@beta.io");
-assert.equal((await cell(ids[2], em.id)).display, "");                        // no name → GetLeads + LeadMagic skipped, Apollo no match
-assert.ok(bob.credits > 3);
+assert.equal(bob.value.source, "apollo_email");
+assert.ok(Math.abs(Number(bob.usd) - (0.0245 + 0.0039 + 0.026 + 0.0039)) < 1e-6, `bob cost ${bob.usd}`);
+const ann = await cell(ids[1], em.id);
+assert.equal(ann.display, "ann@beta.io");
+assert.equal(ann.value.source, "hunter_email");
+assert.equal((await cell(ids[2], em.id)).status, "skipped");                  // no name, no domain → nothing is asked
 
-// Idempotency keys carry instance, row, column and attempt.
-assert.ok(calls.every((c) => /^ct-[0-9a-f]{8}-\d+-\d+-a\d+/.test(c.key || "")), "keys");
+// Every request has its own idempotency key.
+const keys = calls.map((c) => c.key);
+assert.ok(keys.every((k) => k?.length >= 16), "keys");
+assert.equal(new Set(keys).size, keys.length);
 
 // Edit a text cell → cascade re-runs Domain → Company → Industry for that row only.
 const before = calls.length;
@@ -128,12 +151,12 @@ assert.equal(calls.length - before, 1);
 assert.equal(await db.queueCells(org.id, null, "empty"), 1);
 await W.drain(20000);
 
-// A second run adds to credits already spent.
-const spent1 = Number((await cell(ids[0], org.id)).credits);
+// A second run adds to what was already spent.
+const spent1 = Number((await cell(ids[0], org.id)).usd);
 await db.queueCells(org.id, [ids[0]]);
 await W.drain(20000);
-const spent2 = Number((await cell(ids[0], org.id)).credits);
-assert.ok(spent2 > spent1, `credits ${spent1} -> ${spent2}`);
+const spent2 = Number((await cell(ids[0], org.id)).usd);
+assert.ok(spent2 > spent1, `spent ${spent1} -> ${spent2}`);
 
 // Editing an input while the cell is running keeps the old attempt, then drops its result.
 await db.pool.query("UPDATE cells SET status = 'running', rerun = false, attempt = billed_attempt + 1 WHERE row_id = $1 AND column_id = $2", [String(ids[0]), org.id]);
@@ -141,11 +164,11 @@ assert.equal(await db.queueCells(org.id, [ids[0]]), 1);
 let running = await cell(ids[0], org.id);
 assert.equal(running.status, "running");
 assert.equal(running.rerun, true);
-assert.equal(await db.settleCell(ids[0], org.id, running.attempt, { status: "done", display: "STALE", value: null, credits: 0.5, error: null }), "requeued");
+assert.equal(await db.settleCell(ids[0], org.id, running.attempt, { status: "done", display: "STALE", value: null, usd: 0.5, error: null }), "requeued");
 running = await cell(ids[0], org.id);
 assert.equal(running.status, "queued");
 assert.notEqual(running.display, "STALE");
-assert.ok(Number(running.credits) >= spent2 + 0.5 - 1e-9);
+assert.ok(Number(running.usd) >= spent2 + 0.5 - 1e-9);
 await W.drain(20000);
 assert.equal((await cell(ids[0], org.id)).display, "ACME");
 
@@ -174,15 +197,75 @@ assert.equal(page.more, false);
 assert.equal(page.cells.length, 1);
 assert.equal(String(page.cells[0].row_id), String(ids[2]));
 
-// A tool error marks the cell error, does not throw, and does not wipe credits already spent.
-const spent3 = Number((await cell(ids[0], org.id)).credits);
-tools.setFake(async () => { throw new Error("API error (500): boom"); });
+// Apollo is down: the backup answers and nobody notices. Both are down: the cell is an error and keeps what was spent.
+down.add("/organizations/enrich");
+await db.queueCells(org.id, [ids[0]]);
+await W.drain(20000);
+assert.equal((await cell(ids[0], org.id)).status, "done", (await cell(ids[0], org.id)).error);
+assert.ok((await cell(ids[0], org.id)).display.toLowerCase().includes("acme"));
+const spent3 = Number((await cell(ids[0], org.id)).usd);
+down.add("/company/enrich/base");
 await db.queueCells(org.id, [ids[0]]);
 await W.drain(20000);
 const errCell = await cell(ids[0], org.id);
 assert.equal(errCell.status, "error");
-assert.match(errCell.error, /boom/);
-assert.equal(Number(errCell.credits), spent3);
+assert.match(errCell.error, /503/);
+assert.equal(Number(errCell.usd), spent3);
+down.clear();
+forgetHealth();
+
+// A waterfall passes over a provider that is down. When nobody found anything and one was down, that is an error, not a blank.
+down.add("/find-email/person");
+await db.queueCells(em.id, [ids[1]]);
+await W.drain(20000);
+assert.equal((await cell(ids[1], em.id)).display, "ann@gamma.dev");
+down.add("/email-finder").add("/people/match");
+await db.queueCells(em.id, [ids[1]]);
+await W.drain(20000);
+assert.equal((await cell(ids[1], em.id)).status, "error");
+down.clear();
+forgetHealth();
+
+// The finder that checks its own addresses is not checked a second time.
+const mapping = { firstName: "Dan", lastName: "Poe", domain: "acme.com" };
+const verifies = count("/verify-email");
+const dan = await R.runCell({ type: "waterfall", config: { kind: "email", verify: true, steps: [{ preset: "anymail_email", inputs: mapping }] } }, ctx, "k-dan");
+assert.equal(dan.display, "dan@acme.com");
+assert.equal(dan.value.verify, "ok");
+assert.equal(count("/verify-email"), verifies);
+
+// A cell never spends more than its limit, backups included.
+const asked = calls.length;
+await assert.rejects(R.runCell({ type: "enrich", config: { preset: "company", inputs: { domain: "acme.com" }, maxUsd: 0.001 } }, ctx, "k-limit"), (e: { code?: string }) => e.code === "BUDGET");
+assert.equal(calls.length, asked);
+for (const p of P.PRESETS) if (!p.local && p.id !== "custom") {
+  assert.ok(P.presetLimit(p.id) >= p.rate, `${p.id}: limit ${P.presetLimit(p.id)} is under its price ${p.rate}`);
+  assert.ok(P.publicPresets().find((x) => x.id === p.id)!.tool, `${p.id} has an endpoint`);
+}
+for (const src of P.publicSources()) assert.ok(src.maxRate >= src.rate, src.id);
+
+// Custom endpoint: any Monid endpoint, with a price limit the user sets.
+const custom = (config: object) => R.runCell({ type: "enrich", config: { preset: "custom", ...config } }, ctx, "k-custom");
+const answer = await custom({ tool: "exa /answer", body: '{"body":{"query":"What does {{Company}} sell?"}}', maxUsd: 0.006, pick: "answer" });
+assert.equal(answer.display, "Rockets");
+assert.equal(calls.at(-1)!.body.query, "What does Acme sell?");
+assert.equal(calls.at(-1)!.maxCost, 0.006);
+await assert.rejects(custom({ tool: "serper:search", body: "{}", maxUsd: 1 }), /provider and the endpoint/);
+await assert.rejects(custom({ tool: "exa /answer", body: "{}" }), /most one row may cost/);
+await assert.rejects(custom({ tool: "exa /answer", body: '{"query2":1}', maxUsd: 1 }), /the input is/);
+
+// An AI cell goes to the gateway, falls back to another model, and records its cost.
+process.env.CLOUDFLARE_ACCOUNT_ID = "acc";
+process.env.CLOUDFLARE_API_TOKEN = "test";
+const ai = { type: "ai", config: { prompt: "Say hi to {{Company}}" } };
+const hi = await R.runCell(ai, ctx, "k-ai");
+assert.equal(hi.display, "hi there");
+assert.ok(hi.usd > 0 && hi.usd < 0.01, `ai cost ${hi.usd}`);
+modelDown = models[0]!;
+assert.equal((await R.runCell(ai, ctx, "k-ai2")).display, "hi there");
+assert.notEqual(models.at(-1), modelDown);
+modelDown = "";
+assert.deepEqual(tooDear, []);
 
 // An older database has rows without source_key. The index must be created after that column.
 await db.pool.query("DROP INDEX IF EXISTS rows_source_key");
@@ -191,12 +274,12 @@ await db.migrate();
 assert.equal((await db.one("SELECT column_name FROM information_schema.columns WHERE table_name = 'rows' AND column_name = 'source_key'")).column_name, "source_key");
 assert.equal((await db.one("SELECT indexname FROM pg_indexes WHERE indexname = 'rows_source_key'")).indexname, "rows_source_key");
 
-const demoSource = await db.queueSource(t.id, "getleads_people", { jobTitles: "head of growth", limit: "10" });
+const demoSource = await db.queueSource(t.id, "find_people", { titles: "head of growth", limit: "10" });
 const demoRow = await db.one("SELECT source, status, input FROM sources WHERE id = $1", [demoSource]);
-assert.equal(demoRow.source, "getleads_people");
+assert.equal(demoRow.source, "find_people");
 assert.equal(demoRow.status, "queued");
 const demoInput = typeof demoRow.input === "string" ? JSON.parse(demoRow.input) : demoRow.input;
-assert.equal(demoInput.jobTitles, "head of growth");
+assert.equal(demoInput.titles, "head of growth");
 assert.equal(demoInput.limit, "10");
 const demoCol = await db.addColumn(t.id, "HQ", "enrich", { preset: "apollo_company", inputs: { domain: "{{Domain}}" } }, false);
 assert.equal(demoCol.name, "HQ");
@@ -208,12 +291,19 @@ assert.equal(upper.queued, ids.length + once.length);
 const { handleApi } = await import("./api");
 const changes = await (await handleApi("GET", new URL(`http://local/api/tables/${t.id}/changes`), null)).json() as { columns: [number, string, number][] };
 assert.ok(changes.columns.some((c) => c[1] === "Upper"));
+const api = async (method: string, path: string, body: unknown = null) => (await handleApi(method, new URL(`http://local${path}`), body)).json() as Promise<any>;
+const est = await api("GET", `/api/columns/${em.id}/estimate?mode=all`);
+assert.ok(est.rows > 0 && est.total > 0 && est.max > est.total, JSON.stringify(est));
+assert.equal((await api("GET", "/api/busy")).busy, true); // the lead search and "Upper" wait
+const meta = await api("GET", "/api/meta");
+assert.ok(meta.presets.length >= 15 && meta.sources.length === 3 && meta.models.length);
+assert.equal(JSON.stringify(meta).toLowerCase().includes("graphed"), false);
 const { agentPrompt } = await import("./prompt");
-const { projectSlug } = await import("./config");
-assert.equal(projectSlug(), "enrichment-tables");
-assert.match(agentPrompt("enrichment-tables"), /node cli\.mjs find 'new:Demo'/);
-assert.match(agentPrompt("enrichment-tables"), /website or who I sell to/);
-assert.match(agentPrompt("enrichment-tables"), /waterfall/);
+const prompt = agentPrompt("https://tables.example.com");
+assert.match(prompt, /app\.mjs call https:\/\/tables\.example\.com/);
+assert.match(prompt, /website or who I sell to/);
+assert.match(prompt, /waterfall/);
+for (const id of prompt.match(/"source":"(\w+)"/g) || []) assert.ok(P.sourceById[id.slice(10, -1)], id);
 
 console.log("all tests passed");
 await db.pool.end();

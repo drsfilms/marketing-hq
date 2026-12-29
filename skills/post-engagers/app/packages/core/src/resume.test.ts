@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { migrate } from "./db/migrate.ts";
 import * as db from "./store.ts";
-import { CallError } from "@app/client";
+import { CallError, forgetHealth, timing } from "@app/client";
 import { planProfileBatches, applyProfileBatch } from "./worker.ts";
 import { enrichPeople } from "./enrich.ts";
-import { confirmedMiss, pool as lanes, tool, ToolTransientError, TOOLS } from "./tools.ts";
+import { Budget, confirmedMiss, pool as lanes, tool, ToolTransientError, STEPS } from "./tools.ts";
 import { claimDueProfile, fetchSince, queueSavedPosts, type TrackedProfile } from "./tracker.ts";
 import { resetCoreEnvCache } from "./config.ts";
 
@@ -20,7 +20,7 @@ assert.equal(confirmedMiss(new CallError("no such endpoint", { code: "ENDPOINT_N
 assert.equal(confirmedMiss(new CallError("slow", { code: "WAIT_TIMEOUT", retry: true })), false);
 assert.equal(confirmedMiss(new Error("vendor 404 not found")), false);
 globalThis.fetch = async () => Response.json({ errorCode: "INSUFFICIENT_BALANCE", message: "wallet is empty" }, { status: 402 });
-await assert.rejects(() => tool(TOOLS.hunter, { query: {} }, "k", { usd: 0 }), ToolTransientError);
+await assert.rejects(() => tool(STEPS.hunter({}), "k", { usd: 0 }), (e) => e instanceof ToolTransientError && e.fatal);
 let saved = false;
 await assert.rejects(() => enrichPeople(
   [{ urn: "ACoAA1", data: { profileUrl: "https://www.linkedin.com/in/jane" } }],
@@ -35,30 +35,53 @@ const lookup = async (d, answers) => {
   globalThis.fetch = async (_, init) => {
     const { endpoint, input } = JSON.parse(init.body);
     asked.push(endpoint);
-    const output = endpoint === "/email-verifier" ? { data: { status: answers.check[input.queryParams.email] } } : answers[endpoint];
+    const output = endpoint === "/verify-email" ? { email_status: answers.check?.[input.body.email] } : answers[endpoint] ?? { matches: [] };
+    if (output === "down") return Response.json({ runId: "r", status: "COMPLETED", output: null, providerResponse: { httpStatus: 503 }, cost: { value: 0 } });
     return Response.json({ runId: "r", status: "COMPLETED", output, cost: { value: 0.01 } });
   };
   let row;
   await enrichPeople([{ urn: "ACoAA1", data: d }], "k", { usd: 0 }, async (_, r) => { row = r; });
-  return { ...row, finders: asked.filter((e) => e !== "/email-verifier").length };
+  return { ...row, finders: asked.filter((e) => e !== "/verify-email").length, asked };
 };
 const jane = { firstName: "Jane", lastName: "Doe", company: "Acme, Inc.", profileUrl: "https://www.linkedin.com/in/jane" };
 const amf = (email, company) => ({ email_status: "valid", valid_email: email, person_company_name: company });
 const apollo = (email, status) => ({ person: { email, email_status: status, linkedin_url: "http://www.linkedin.com/in/jane", organization: { name: "Acme", primary_domain: "acme.com" } } });
 
-// The employer's server accepts everything: an address the provider has confirmed is as good as it gets.
-let found = await lookup(jane, { "/find-email/person": amf("jane@acme.com", "Acme"), check: { "jane@acme.com": "accept_all" } });
-assert.deepEqual([found.email, found.verify, found.firmo.companyDomain, found.finders], ["jane@acme.com", "catch_all", "acme.com", 1]);
+// Anymail Finder has checked its own address: no second check, no other provider.
+timing.second = 0;
+let found = await lookup(jane, { "/find-email/person": amf("jane@acme.com", "Acme") });
+assert.deepEqual([found.email, found.verify, found.firmo.companyDomain, found.asked], ["jane@acme.com", "ok", "acme.com", ["/find-email/person"]]);
 // An address at her side business loses against one at her employer, and never names the employer's domain.
 found = await lookup({ ...jane, lastName: "D." }, {
   "/find-email/person": amf("jane@pottery.com", "Jane's Pottery"), "/people/match": apollo("jdoe@acme.com", "verified"),
-  check: { "jane@pottery.com": "valid", "jdoe@acme.com": "accept_all" },
+  check: { "jdoe@acme.com": "risky" },
 });
-assert.deepEqual([found.email, found.source, found.firmo.companyDomain, found.finders], ["jdoe@acme.com", "apollo", "acme.com", 2]);
+assert.deepEqual([found.email, found.source, found.verify, found.firmo.companyDomain, found.finders], ["jdoe@acme.com", "apollo", "unknown", "acme.com", 2]);
 found = await lookup({ ...jane, lastName: "D." }, {
-  "/find-email/person": amf("jane@pottery.com", "Jane's Pottery"), "/people/match": { person: null }, check: { "jane@pottery.com": "valid" },
+  "/find-email/person": amf("jane@pottery.com", "Jane's Pottery"), "/people/match": { person: null },
 });
 assert.deepEqual([found.email, found.firmo.companyDomain], ["jane@pottery.com", ""]);
+// Data Legion's address is checked; an invalid one is dropped and the search goes on.
+const legion = (email, url) => ({ matches: [{ person: { work_email: email, company_name: "Acme", linkedin_url: url } }] });
+const none = { email_status: "not_found", valid_email: null };
+found = await lookup(jane, { "/find-email/person": none, "/person/work-email": legion("jane@acme.com", "linkedin.com/in/jane"), check: { "jane@acme.com": "valid" } });
+assert.deepEqual([found.email, found.source, found.verify, found.finders], ["jane@acme.com", "datalegion", "ok", 2]);
+found = await lookup(jane, { "/find-email/person": none, "/person/work-email": legion("old@acme.com"), "/people/match": apollo("jane@acme.com", "verified"), check: { "old@acme.com": "invalid", "jane@acme.com": "valid" } });
+assert.deepEqual([found.email, found.source], ["jane@acme.com", "apollo"]);
+found = await lookup(jane, { "/find-email/person": none, "/person/work-email": legion("x@acme.com", "linkedin.com/in/other-jane"), "/people/match": { person: null }, "/email-finder": { data: { email: null } } });
+assert.equal(found.email, "");
+
+// A provider that is down is skipped. Only when every one of them is down does the search fail.
+const warn = console.warn;
+console.warn = () => {};
+found = await lookup(jane, { "/find-email/person": "down", "/person/work-email": legion("jane@acme.com"), check: { "jane@acme.com": "valid" } });
+assert.deepEqual([found.email, found.source], ["jane@acme.com", "datalegion"]);
+assert.match(found.tried.anymailfinder.error, /503/);
+await assert.rejects(() => lookup({ ...jane, companySite: "acme.com" }, { "/find-email/person": "down", "/person/work-email": "down", "/people/match": "down", "/email-finder": "down" }), ToolTransientError);
+// The spending limit stops the search instead.
+await assert.rejects(() => enrichPeople([{ urn: "x", data: jane }], "k", { usd: 0, budget: new Budget(0.01) }, async () => {}), /spending limit/);
+forgetHealth();
+console.warn = warn;
 
 const person = (urn, comment) => ({
   urn, name: urn, headline: "CEO", profileUrl: `https://www.linkedin.com/in/${urn}`,

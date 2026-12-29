@@ -5,23 +5,16 @@ import { z, type ZodType } from "zod";
 // Environment access for every process type (jobs, dashboard routes, scripts).
 //
 // Precedence: variables already present in the environment always win; a
-// project-root .env fills the gaps in local development. In Graphed cloud the
-// platform injects env directly and no .env exists — loading is a no-op there.
+// project-root .env fills the gaps in local development. On Cloudflare the Worker
+// passes the container its environment and no .env exists, so loading does nothing.
 //
 // Convention: never read process.env from app code. Each domain declares a
 // zod schema and calls envSlice() — validated at first use.
 
-export function projectSlug(from?: string): string {
-  const file = join(from ? projectRoot(from) : projectRoot(), "graphed.yaml");
-  if (!existsSync(file)) return "";
-  const match = readFileSync(file, "utf8").match(/^slug:\s*(\S+)\s*$/m);
-  return match ? match[1] : "";
-}
-
 export function projectRoot(from: string = process.cwd()): string {
   let dir = resolve(from);
   while (true) {
-    if (existsSync(join(dir, "graphed.yaml")) || existsSync(join(dir, ".env"))) return dir;
+    if (existsSync(join(dir, "app.json")) || existsSync(join(dir, ".env"))) return dir;
     const parent = dirname(dir);
     if (parent === dir) return resolve(from);
     dir = parent;
@@ -51,18 +44,14 @@ export function envSlice<S extends ZodType>(schema: S): z.infer<S> {
 }
 
 const coreEnvSchema = z.object({
-  // Cloud: injected from databases.primary. Local and tests omit it and use embedded PGlite.
+  // Postgres on Cloudflare (a Worker secret). Local and tests omit it and use embedded PGlite.
   DATABASE_URL: z.string().optional(),
   PGLITE_DIR: z.string().optional(),
   NO_WORKER: z.string().optional(),
-  // Local media folder when project storage env is missing (tests, plain `node`).
-  MEDIA_DIR: z.string().optional(),
-  VISION_MODEL: z.string().optional(),
-  WRITER_MODEL: z.string().optional(),
-  GRAPHED_STORAGE_ENDPOINT: z.string().optional(),
-  GRAPHED_STORAGE_ACCESS_KEY_ID: z.string().optional(),
-  GRAPHED_STORAGE_SECRET_ACCESS_KEY: z.string().optional(),
-  GRAPHED_STORAGE_BUCKET: z.string().optional(),
+  // Limits in US dollars: one ad library of one brand, one market research, and everything in 24 hours.
+  PULL_BUDGET_USD: z.string().optional(),
+  RESEARCH_BUDGET_USD: z.string().optional(),
+  DAILY_BUDGET_USD: z.string().optional(),
 });
 
 let cachedCoreEnv: z.infer<typeof coreEnvSchema> | null = null;

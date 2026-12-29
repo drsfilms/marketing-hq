@@ -1,0 +1,29 @@
+{
+  "slug": "ad-spy",
+  "name": "Ad Spy",
+  "port": 3000,
+  "health": "/api/health",
+  "busy": "/api/busy",
+  "size": "basic",
+  "files": true,
+  "env": [
+    "DATABASE_URL",
+    "PULL_BUDGET_USD",
+    "RESEARCH_BUDGET_USD",
+    "DAILY_BUDGET_USD"
+  ],
+  "required": [
+    "DATABASE_URL"
+  ],
+  "publicPaths": [],
+  "jobs": [
+    {
+      "name": "daily-pull",
+      "command": "node cli.mjs daily",
+      "cron": "0 6 * * *",
+      "timezone": "America/Denver",
+      "timeoutSeconds": 3600,
+      "retries": 1
+    }
+  ]
+}

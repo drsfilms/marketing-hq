@@ -1,25 +1,21 @@
 // @ts-nocheck
 // Landing pages: where competitor ads send traffic, and what those pages look like.
 //   sync    ads.link_url → normalized URL → one landing_pages row per (brand, URL), ads linked
-//   process queued pages 4 at a time: one Apify full-page screenshot run per page and a
-//           serper scrape for the text, then Gemini reads screenshot + text + the ads that
-//           point there → page type, hero, CTA, offer, form, proof, sections, message match, score
-//   report  Sonnet writes market takeaways across every analyzed page (lp_reports)
-// Every vendor call is a Graphed Tool or the Graphed OpenRouter proxy.
+//   process queued pages 4 at a time: a full-page screenshot and the page text, then a model
+//           reads screenshot + text + the ads that point there → page type, hero, CTA, offer,
+//           form, proof, sections, message match, score
+//   report  a stronger model writes market takeaways across every analyzed page (lp_reports)
 import { q, one, pool } from "./db/sql";
-import { get, put, urlFor } from "./storage";
-import { tool, llm, visionModel, writerModel, usageCredits, lanes } from "./tools";
-import { parseJson } from "./analyze";
+import { ask, BEST, Budget, runFirst } from "@app/client";
+import { download } from "@app/client/files";
+import * as steps from "@app/client/steps";
+import { imageSize, put, shrink, urlFor } from "./storage";
+import { lanes, look, pageBudget, spending } from "./tools";
 
 export const PAGE_TYPES = ["homepage", "product page", "feature page", "solution page", "dedicated landing page", "pricing page",
   "demo request", "free trial signup", "webinar or event", "gated content", "blog or article", "comparison page", "app store", "careers page", "broken or 404", "other"];
 export const SECTION_TYPES = ["hero", "logos", "features", "benefits", "how it works", "product demo", "testimonials", "case study", "stats",
   "integrations", "pricing", "comparison", "faq", "form", "cta", "team", "content", "footer", "other"];
-
-// Graphed credits. Serper scrape is a listed rate; the Apify screenshot actor bills compute, so
-// SHOT_RATE is an estimate per page.
-export const SCRAPE_RATE = 0.115;
-export const SHOT_RATE = 0.5;
 
 // ───────────── URL normalization ─────────────
 
@@ -95,40 +91,34 @@ export async function syncPages({ log = () => {} } = {}) {
 
 // ───────────── fetch: screenshot + text ─────────────
 
-// PNG width/height from the IHDR chunk.
-export function pngSize(buf) {
-  if (!buf || buf.length < 24 || buf.readUInt32BE(0) !== 0x89504e47) return null;
-  return { width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) };
-}
-
-// One Apify run per page (about 2 minutes each, several in parallel), so each card fills in as
-// soon as its own page is done. Returns null when the actor fails; the page is then analyzed
-// from its text alone.
-async function screenshot(p, log) {
-  try {
-    const res = await tool("apify:apify~screenshot-url", {
-      urls: [{ url: p.url }],
-      waitUntil: "networkidle2", delay: 1500, viewportWidth: 1280,
-      scrollToBottom: true, delayAfterScrolling: 2000, format: "png",
-    }, `lp-shot-${p.id}-${Date.now()}`, { retries: 1, timeoutSeconds: 420 });
-    const it = (Array.isArray(res) ? res : res?.items || [])[0];
-    if (!it?.screenshotUrl) throw new Error("actor returned no screenshot");
-    for (let i = 0; ; i++) { // the actor's key-value store answers 502 now and then
-      const r = await fetch(it.screenshotUrl, { signal: AbortSignal.timeout(90_000) }).catch((e) => ({ ok: false, status: e.message }));
-      if (r.ok) return { buf: Buffer.from(await r.arrayBuffer()), finalUrl: it.url || p.url };
-      if (i >= 3) throw new Error(`download ${r.status}`);
-      await new Promise((res) => setTimeout(res, 3000 * (i + 1)));
+// A picture of the whole page, from the first provider whose picture can be downloaded and opened. Null when none
+// can; the page is then analyzed from its text alone.
+async function screenshot(p, { budget, key, log }) {
+  let usd = 0;
+  let left = steps.screenshot(p.url);
+  while (left.length) {
+    try {
+      const r = await runFirst(left, { budget, key, timeout: 150 });
+      usd += r.usd;
+      left = left.filter((x) => x !== r.route);
+      const buf = await download(r.output.url, { maxBytes: 40 * 1024 * 1024 });
+      const size = imageSize(buf);
+      if (!size) throw new Error("the file is not a picture");
+      return { buf, size, type: buf[0] === 0xff ? "image/jpeg" : "image/png", usd };
+    } catch (e) {
+      usd += e.usd || 0;
+      log(`landing page ${p.id} screenshot: ${String(e.message || e).slice(0, 200)}`);
+      if (e.fatal || e.usd !== undefined) break; // every provider that was left has been asked
     }
-  } catch (e) {
-    log(`landing page ${p.id} screenshot failed: ${String(e.message || e).slice(0, 200)}`);
-    return null;
   }
+  return { usd };
 }
 
-async function scrape(url) {
-  const r = await tool("serper:scrape", { url, includeMarkdown: true }, `lp-scrape-${url}`.slice(0, 180));
-  const meta = typeof r?.metadata === "object" ? r.metadata : {};
-  return { markdown: String(r?.markdown || r?.text || "").slice(0, 40_000), title: meta.title || meta["og:title"] || null };
+async function pageText(p, { budget, key }) {
+  try {
+    const r = await runFirst(steps.page(p.url, { chars: 40_000 }), { budget, key });
+    return { markdown: r.output.text, title: r.output.title || null, finalUrl: r.output.url, usd: r.usd };
+  } catch (e) { return { markdown: null, title: null, error: e, usd: e.usd || 0 }; }
 }
 
 // ───────────── analysis ─────────────
@@ -179,25 +169,21 @@ const str = (v) => (v == null || v === "" ? null : typeof v === "string" ? v : J
 const int = (v, max = 100) => { const n = Math.round(Number(v)); return Number.isFinite(n) ? Math.max(0, Math.min(max, n)) : null; };
 const pick = (v, list) => { const s = String(v || "").toLowerCase().trim(); return list.includes(s) ? s : s ? "other" : null; };
 
-export async function analyzePage(page, { png, markdown, ads }) {
-  const parts = [];
-  const size = pngSize(png);
-  if (png && png.length <= 14 * 1024 * 1024) parts.push({ type: "image_url", image_url: { url: `data:image/png;base64,${png.toString("base64")}` } });
-  const text = `${PROMPT}
+export async function analyzePage(page, { shot, markdown, ads, budget = pageBudget() }) {
+  let image = shot?.buf && { data: shot.buf, type: shot.type };
+  if (image && image.data.length > 10 * 1024 * 1024) { const data = await shrink(image.data); image = data && { data, type: "image/jpeg" }; }
+  const prompt = `${PROMPT}
 
 Page URL: ${page.final_url || page.url}
-${size ? `Screenshot: ${size.width}x${size.height}px (about ${Math.max(1, Math.round(size.height / 800))} screens tall)` : "No screenshot could be taken; judge from the text."}
+${image ? `Screenshot: ${shot.size.w}x${shot.size.h}px (about ${Math.max(1, Math.round(shot.size.h / 800))} screens tall)` : "No screenshot could be taken; judge from the text."}
 
 Ads that send traffic here:
 ${adsText(ads)}
 
 Page text:
 ${(markdown || "(no text could be read)").slice(0, 24_000)}`;
-  const res = await llm().chat.completions.create({
-    model: visionModel(), temperature: 0.2, response_format: { type: "json_object" },
-    messages: [{ role: "user", content: [...parts, { type: "text", text }] }],
-  });
-  return { j: parseJson(res.choices?.[0]?.message?.content), credits: usageCredits(res.usage) };
+  const r = await look({ prompt, images: image ? [image] : [], tall: true, budget });
+  return { j: r.data, usd: r.usd };
 }
 
 async function savePage(id, j, extra) {
@@ -208,12 +194,12 @@ async function savePage(id, j, extra) {
        primary_cta = $6, offer = $7, has_form = $8, length = $9, score = $10, message_match = $11, summary = $12,
        final_url = coalesce($13, final_url), title = coalesce($14, title), screenshot_key = coalesce($15, screenshot_key),
        shot_width = coalesce($16, shot_width), shot_height = coalesce($17, shot_height), markdown = coalesce($18, markdown),
-       analyzed_at = now(), credits = credits + $19
+       analyzed_at = now(), usd = usd + $19
      WHERE id = $1`,
     [id, JSON.stringify(j), j.page_type, str(j.headline), str(j.subheadline), str(j.primary_cta),
       j.offer && !/^(none|null|n\/a)$/i.test(j.offer) ? str(j.offer) : null, j.form ? !!j.form.present : null,
       ["short", "medium", "long"].includes(j.length) ? j.length : null, int(j.score), int(j.message_match?.score), str(j.summary),
-      extra.finalUrl, extra.title, extra.key, extra.width, extra.height, extra.markdown, extra.credits]);
+      extra.finalUrl, extra.title, extra.key, extra.width, extra.height, extra.markdown, extra.usd]);
 }
 
 const pageAds = (id) => q(
@@ -232,37 +218,36 @@ async function claim() {
 
 async function processPage(p, log) {
   const beat = setInterval(() => pool.query("UPDATE landing_pages SET heartbeat_at = now() WHERE id = $1", [p.id]).catch(() => {}), 60_000);
+  const job = { budget: pageBudget(), key: `page-${p.id}-${p.analyzed_at ? new Date(p.analyzed_at).getTime() : "first"}`, log };
+  let usd = 0;
   try {
-    const [shot, text] = await Promise.all([
-      screenshot(p, log),
-      scrape(p.url).catch((e) => ({ markdown: null, title: null, error: e })),
-    ]);
-    if (!shot && !text.markdown) throw new Error(`no screenshot and no page text${text.error ? `: ${text.error.message}` : ""}`);
-    let key = null; let size = null;
-    if (shot) {
-      size = pngSize(shot.buf);
-      key = `pages/${p.brand_id}/${p.id}-${Date.now()}.png`;
-      await put(key, shot.buf, "image/png");
+    const [shot, text] = await Promise.all([screenshot(p, job), pageText(p, job)]);
+    usd += shot.usd + text.usd;
+    if (!shot.buf && !text.markdown) throw new Error(`no screenshot and no page text${text.error ? `: ${text.error.message}` : ""}`);
+    let key = null;
+    if (shot.buf) {
+      key = `pages/${p.brand_id}/${p.id}-${Date.now()}.${shot.type === "image/png" ? "png" : "jpg"}`;
+      await put(key, shot.buf, shot.type);
     }
-    const ads = await pageAds(p.id);
-    let out;
-    try { out = await analyzePage(p, { png: shot?.buf, markdown: text.markdown, ads }); }
-    catch (e) { if (!/JSON/i.test(e.message)) throw e; out = await analyzePage(p, { png: shot?.buf, markdown: text.markdown, ads }); }
-    const { j, credits } = out;
-    const spent = credits + (text.markdown ? SCRAPE_RATE : 0) + (shot ? SHOT_RATE : 0);
-    await savePage(p.id, j, { finalUrl: shot?.finalUrl || null, title: text.title, key, width: size?.width, height: size?.height, markdown: text.markdown, credits: spent });
-    log(`landing page ${p.id} ${p.url} → ${j.page_type}, score ${j.score} (${spent.toFixed(2)} credits)`);
+    const r = await analyzePage(p, { shot, markdown: text.markdown, ads: await pageAds(p.id), budget: job.budget });
+    usd += r.usd;
+    const { j } = r;
+    await savePage(p.id, j, { finalUrl: text.finalUrl || null, title: text.title, key, width: shot.size?.w, height: shot.size?.h, markdown: text.markdown, usd });
+    log(`landing page ${p.id} ${p.url} → ${j.page_type}, score ${j.score} ($${usd.toFixed(4)})`);
   } catch (e) {
-    await pool.query("UPDATE landing_pages SET status = 'error', error = $2 WHERE id = $1", [p.id, String(e.message || e).slice(0, 500)]);
+    await pool.query("UPDATE landing_pages SET status = 'error', error = $2, usd = usd + $3 WHERE id = $1", [p.id, String(e.message || e).slice(0, 500), usd + (e.usd || 0)]);
     log(`landing page ${p.id} error: ${e.message}`);
   } finally { clearInterval(beat); }
 }
 
-// Work the queue with 4 pages in flight until it is empty (or `limit` pages). Returns pages processed.
+// Work the queue with 4 pages in flight until it is empty, `limit` pages are done, or the daily limit is
+// reached. Returns pages processed.
 export async function drainPages({ log = () => {}, limit = Infinity, lanes: n = 4 } = {}) {
   let done = 0;
   await lanes(Array.from({ length: n }), n, async () => {
     while (done < limit) {
+      if ((await spending()).over) return;
+      if (done >= limit) return;
       done++; // reserve the slot before the await, so parallel lanes cannot pass the limit
       const p = await claim();
       if (!p) { done--; return; }
@@ -324,9 +309,8 @@ export async function writeReport({ log = () => {} } = {}) {
   proof: ${(a.social_proof?.logos || []).slice(0, 6).join(", ")} ${(a.social_proof?.stats || []).slice(0, 3).join("; ")} · sections: ${(a.sections || []).map((s) => s.type).join(" > ")}
   style: ${a.visual_style || ""} · weaknesses: ${(a.weaknesses || []).join("; ")}`;
     }).join("\n");
-    const res = await llm().chat.completions.create({
-      model: writerModel(), temperature: 0.4, max_tokens: 16000, response_format: { type: "json_object" },
-      messages: [{ role: "user", content: `You are a CRO and positioning strategist. Below is every landing page that competitors' paid ads send traffic to, with an analysis of each.
+    const { data, usd } = await ask({ model: BEST, maxTokens: 16_000, json: true, budget: new Budget(1),
+      prompt: `You are a CRO and positioning strategist. Below is every landing page that competitors' paid ads send traffic to, with an analysis of each.
 ${m ? `We are ${m.profile?.name || m.name || m.url} (${m.url})${m.profile?.one_liner ? ` — ${m.profile.one_liner}` : ""}.` : ""}
 
 ${lines}
@@ -340,18 +324,14 @@ Return JSON {
  "by_brand": [{"brand": "", "summary": "how this brand uses landing pages: where it sends traffic, page types, offer, CTA"}],
  "white_space": ["3-5 things no competitor page does that a buyer would want"],
  "playbook": ["5-7 concrete moves for our own ad landing pages, each tied to evidence above"]
-}` }],
-    });
-    const content = cleanReport(parseJson(res.choices?.[0]?.message?.content));
-    const credits = usageCredits(res.usage);
-    if (res.choices?.[0]?.finish_reason === "length" || !content.playbook.length) {
-      throw new Error(`the takeaways came back cut off (${credits.toFixed(1)} credits). Try again.`);
-    }
-    await pool.query("UPDATE lp_reports SET status = 'done', content = $2, credits = $3, pages = $4 WHERE id = $1", [row.id, JSON.stringify(content), credits, pages.length]);
-    log(`landing page report ${row.id}: ${pages.length} pages, ${credits.toFixed(2)} credits`);
+}` });
+    const content = cleanReport(data);
+    if (!content.playbook.length) throw Object.assign(new Error("the takeaways came back without a playbook. Try again."), { usd });
+    await pool.query("UPDATE lp_reports SET status = 'done', content = $2, usd = $3, pages = $4 WHERE id = $1", [row.id, JSON.stringify(content), usd, pages.length]);
+    log(`landing page report ${row.id}: ${pages.length} pages, $${usd.toFixed(4)}`);
     return row.id;
   } catch (e) {
-    await pool.query("UPDATE lp_reports SET status = 'error', error = $2 WHERE id = $1", [row.id, String(e.message || e).slice(0, 400)]);
+    await pool.query("UPDATE lp_reports SET status = 'error', error = $2, usd = $3 WHERE id = $1", [row.id, String(e.message || e).slice(0, 400), e.usd || 0]);
     log(`landing page report error: ${e.message}`);
     return row.id;
   } finally { writing = false; }
@@ -404,12 +384,12 @@ export async function pagesOverview(p) {
   const avg = (k) => { const v = done.map((r) => r[k]).filter((x) => x != null); return v.length ? Math.round(v.reduce((a, b) => a + b, 0) / v.length) : null; };
   const linked = await one(`SELECT count(*) FILTER (WHERE landing_page_id IS NOT NULL)::int linked, count(*) FILTER (WHERE link_url IS NULL OR link_url = '')::int nolink, count(*)::int total FROM ads`);
   await failStaleReports();
-  const report = await one("SELECT id, status, pages, content, error, credits, created_at FROM lp_reports ORDER BY id DESC LIMIT 1");
+  const report = await one("SELECT id, status, pages, content, error, usd, created_at FROM lp_reports ORDER BY id DESC LIMIT 1");
   const goals = count((r) => r.goal);
   return {
     pages: await Promise.all(rows.map(async (r) => ({
-      id: r.id, brandId: r.brand_id, brand: r.brand, logo: r.logo_key ? await urlFor(r.logo_key) : null, url: r.url, domain: r.domain, path: r.path,
-      status: r.status, error: r.error, title: r.title, shot: r.screenshot_key ? await urlFor(r.screenshot_key) : null, shotHeight: r.shot_height,
+      id: r.id, brandId: r.brand_id, brand: r.brand, logo: r.logo_key ? urlFor(r.logo_key) : null, url: r.url, domain: r.domain, path: r.path,
+      status: r.status, error: r.error, title: r.title, shot: r.screenshot_key ? urlFor(r.screenshot_key) : null, shotHeight: r.shot_height,
       type: r.page_type, headline: r.headline, subheadline: r.subheadline, cta: r.primary_cta, offer: r.offer, form: r.has_form, length: r.length,
       score: r.score, match: r.message_match, summary: r.summary, ads: r.ads, activeAds: r.active_ads, platforms: r.platforms || [],
     }))),
@@ -420,7 +400,7 @@ export async function pagesOverview(p) {
       types: count((r) => r.page_type), ctas: count((r) => r.primary_cta && r.primary_cta.trim()).slice(0, 8), lengths: count((r) => r.length),
       adsLinked: linked.linked, adsNoLink: linked.nolink, adsTotal: linked.total, goals,
     },
-    report: report && { id: report.id, status: report.status, pages: report.pages, content: report.content && cleanReport(report.content), error: report.error, credits: report.credits, createdAt: report.created_at },
+    report: report && { id: report.id, status: report.status, pages: report.pages, content: report.content && cleanReport(report.content), error: report.error, usd: report.usd, createdAt: report.created_at },
     running: busy || writing,
   };
 }
@@ -430,9 +410,9 @@ export async function pageDetail(id) {
   if (!p) return null;
   const ads = await one("SELECT count(*)::int n FROM ads WHERE landing_page_id = $1", [id]);
   return {
-    id: p.id, brandId: p.brand_id, brand: p.brand, logo: p.logo_key ? await urlFor(p.logo_key) : null, url: p.url, finalUrl: p.final_url,
-    status: p.status, error: p.error, title: p.title, shot: p.screenshot_key ? await urlFor(p.screenshot_key) : null,
-    shotWidth: p.shot_width, shotHeight: p.shot_height, analysis: p.analysis, markdown: p.markdown, credits: p.credits, analyzedAt: p.analyzed_at,
+    id: p.id, brandId: p.brand_id, brand: p.brand, logo: p.logo_key ? urlFor(p.logo_key) : null, url: p.url, finalUrl: p.final_url,
+    status: p.status, error: p.error, title: p.title, shot: p.screenshot_key ? urlFor(p.screenshot_key) : null,
+    shotWidth: p.shot_width, shotHeight: p.shot_height, analysis: p.analysis, markdown: p.markdown, usd: p.usd, analyzedAt: p.analyzed_at,
     adCount: ads.n, // the drawer pages through them with GET /api/ads?landing=<id>
   };
 }

@@ -1,10 +1,9 @@
 // @ts-nocheck
-// Gemini 3.5 Flash (multimodal, via the Graphed OpenRouter proxy) watches each video, looks at
-// each image, reads the copy, and returns one JSON catalog entry. Results land in typed columns
-// so they can be queried with plain SQL (Claude Code via `graphed exec`).
+// A model watches each video (Gemini) or looks at each image (Claude Haiku), reads the copy, and returns one JSON
+// catalog entry. Results land in typed columns so they can be queried with plain SQL.
 import { q, one, pool } from "./db/sql";
-import { get } from "./storage";
-import { llm, visionModel, usageCredits, lanes } from "./tools";
+import { get, shrink } from "./storage";
+import { adBudget, lanes, look, spending } from "./tools";
 
 export const HOOK_TYPES = ["question", "bold claim", "problem callout", "statistic", "testimonial", "demo", "curiosity", "offer", "pattern interrupt", "social proof", "other"];
 export const STYLES = ["ugc talking head", "founder to camera", "testimonial", "product demo", "screen recording", "motion graphics", "animation", "static product", "lifestyle photo", "meme", "text graphic", "comparison", "before after", "podcast clip", "carousel", "other"];
@@ -43,64 +42,56 @@ const toText = (a) => [
   a.link_url && `Link: ${a.link_url}`,
 ].filter(Boolean).join("\n");
 
-async function mediaParts(ad, { noYoutube = false } = {}) {
-  const parts = [];
-  let videos = 0; let images = 0;
-  if (ad.youtube_url && !noYoutube) { parts.push({ type: "video_url", video_url: { url: ad.youtube_url } }); videos++; }
+const VIDEO_MAX = 14 * 1024 * 1024;
+
+async function mediaOf(ad, { noYoutube = false } = {}) {
+  const videos = []; const images = [];
+  if (ad.youtube_url && !noYoutube) videos.push({ youtube: ad.youtube_url });
   for (const m of ad.media || []) {
-    if (m.kind === "video" && videos < 1) {
-      const key = m.sd || m.key;
-      const buf = await get(key).catch(() => null);
-      if (buf && buf.length <= 14 * 1024 * 1024) {
-        parts.push({ type: "video_url", video_url: { url: `data:${m.type || "video/mp4"};base64,${buf.toString("base64")}` } });
-        videos++;
-        continue;
-      }
-      if (m.poster) { const p = await get(m.poster).catch(() => null); if (p) { parts.push(img(p, "image/jpeg")); images++; } }
-    } else if (m.kind === "image" && images < 6 && !(m.youtube && videos)) { // YouTube thumbnail only when the video was not sent
-      const buf = await get(m.key).catch(() => null);
-      if (buf) { parts.push(img(buf, m.type)); images++; }
+    if (m.kind === "video" && videos.length < 1) {
+      const data = await get(m.sd || m.key).catch(() => null);
+      if (data && data.length <= VIDEO_MAX) { videos.push({ data, type: m.type || "video/mp4" }); continue; }
+      const poster = m.poster && await get(m.poster).catch(() => null);
+      if (poster) images.push({ data: poster, type: "image/jpeg" });
+    } else if (m.kind === "image" && images.length < 6 && !(m.youtube && videos.length)) { // YouTube thumbnail only when the video was not sent
+      let data = await get(m.key).catch(() => null); let type = m.type || "image/jpeg";
+      // Models refuse pictures over about 4 MB.
+      if (data && data.length > 3.5e6) { data = await shrink(data, 1600); type = "image/jpeg"; }
+      if (data) images.push({ data, type });
     }
   }
-  return parts;
+  return { videos, images };
 }
-const img = (buf, type) => ({ type: "image_url", image_url: { url: `data:${type || "image/jpeg"};base64,${buf.toString("base64")}` } });
 
 const arr = (v) => (Array.isArray(v) ? v.map(String).filter(Boolean).slice(0, 20) : v ? [String(v)] : []);
 const str = (v) => (v == null || v === "" ? null : typeof v === "string" ? v : JSON.stringify(v));
 const pick = (v, list) => { const s = String(v || "").toLowerCase().trim(); return list.includes(s) ? s : s ? "other" : null; };
 
-export function parseJson(text) {
-  const t = String(text || "").trim().replace(/^```(?:json)?\s*/i, "").replace(/```\s*$/, "");
-  try { return JSON.parse(t); } catch { /* fall through */ }
-  const m = t.match(/\{[\s\S]*\}/);
-  if (m) return JSON.parse(m[0]);
-  throw new Error("model did not return JSON");
+export async function analyzeAd(ad, { budget = adBudget() } = {}) {
+  const ask = ({ videos, images }) => look({ videos, images, budget,
+    prompt: `${PROMPT}\n\nAd copy:\n${toText(ad)}${videos.length || images.length ? "" : "\n(No media could be loaded; use the copy only.)"}` });
+  const r = await ask(await mediaOf(ad));
+  // A private or removed YouTube video cannot be watched: look at its thumbnail.
+  if (r.note && ad.youtube_url) {
+    const media = await mediaOf(ad, { noYoutube: true });
+    if (media.videos.length || media.images.length) {
+      try { const again = await ask(media); return { j: { ...again.data, analysis_note: r.note }, usd: r.usd + again.usd }; } catch (e) { r.usd += e.usd || 0; }
+    }
+  }
+  return { j: r.note ? { ...r.data, analysis_note: r.note } : r.data, usd: r.usd };
 }
 
-export async function analyzeAd(ad, opts = {}) {
-  const parts = await mediaParts(ad, opts);
-  const res = await llm().chat.completions.create({
-    model: visionModel(),
-    messages: [{ role: "user", content: [...parts, { type: "text", text: `${PROMPT}\n\nAd copy:\n${toText(ad)}${parts.length ? "" : "\n(No media could be loaded; use the copy only.)"}` }] }],
-    response_format: { type: "json_object" },
-    temperature: 0.2,
-  });
-  const j = parseJson(res.choices?.[0]?.message?.content);
-  return { j, credits: usageCredits(res.usage) };
-}
-
-export async function saveAnalysis(id, j, credits) {
+export async function saveAnalysis(id, j, usd) {
   await pool.query(
     `UPDATE ads SET analysis_status = 'done', analysis_error = NULL, analysis = $2, transcript = $3, on_screen_text = $4,
        visual_description = $5, summary = $6, hook = $7, hook_type = $8, angle = $9, offer = $10, creative_style = $11,
        target_audience = $12, emotions = $13, pain_points = $14, benefits = $15, tags = $16, language = $17,
-       duration_seconds = $18, cta = coalesce(cta, $19), analyzed_at = now(), credits = credits + $20
+       duration_seconds = $18, cta = coalesce(cta, $19), analyzed_at = now(), usd = usd + $20
      WHERE id = $1`,
     [id, JSON.stringify(j), str(j.transcript), str(j.on_screen_text), str(j.visual_description), str(j.summary), str(j.hook),
       pick(j.hook_type, HOOK_TYPES), str(j.angle), j.offer && !/^(none|null|n\/a)$/i.test(j.offer) ? str(j.offer) : null,
       pick(j.creative_style, STYLES), str(j.target_audience), arr(j.emotions), arr(j.pain_points), arr(j.benefits),
-      arr(j.tags).map((t) => t.toLowerCase()), str(j.language), Number(j.duration_seconds) || null, str(j.cta), credits]);
+      arr(j.tags).map((t) => t.toLowerCase()), str(j.language), Number(j.duration_seconds) || null, str(j.cta), usd]);
 }
 
 // Claim queued ads one at a time (safe with several workers) and analyze them.
@@ -113,33 +104,23 @@ async function claim() {
      RETURNING *`);
 }
 
-const transient = (e) => /\b(429|50[0-4])\b|ECONNRESET|ETIMEDOUT|fetch failed|timed out/i.test(String((e && e.message) || e));
-
 async function runOne(ad, log) {
   try {
-    let out;
-    for (let i = 0; ; i++) {
-      try { out = await analyzeAd(ad); break; } catch (e) {
-        if (transient(e) && i < 2) { await new Promise((r) => setTimeout(r, 5000 * (i + 1))); continue; }
-        // Long or private YouTube videos fail upstream: fall back to the thumbnail + copy.
-        if (ad.youtube_url) { out = await analyzeAd(ad, { noYoutube: true }); out.j.analysis_note = `video not watched: ${String(e.message).slice(0, 120)}`; break; }
-        throw e;
-      }
-    }
-    const { j, credits } = out;
-    await saveAnalysis(ad.id, j, credits);
-    log(`analyzed ad ${ad.id} (${ad.platform} ${ad.format}) ${credits.toFixed(2)} credits`);
+    const { j, usd } = await analyzeAd(ad);
+    await saveAnalysis(ad.id, j, usd);
+    log(`analyzed ad ${ad.id} (${ad.platform} ${ad.format}) $${usd.toFixed(4)}`);
   } catch (e) {
-    await pool.query("UPDATE ads SET analysis_status = 'error', analysis_error = $2 WHERE id = $1", [ad.id, String(e.message || e).slice(0, 500)]);
+    await pool.query("UPDATE ads SET analysis_status = 'error', analysis_error = $2, usd = usd + $3 WHERE id = $1", [ad.id, String(e.message || e).slice(0, 500), e.usd || 0]);
     log(`ad ${ad.id} analysis error: ${e.message}`);
   }
 }
 
-// Drain the queue with n lanes. Returns how many ads were processed.
+// Drain the queue with n lanes, until it is empty or the daily limit is reached. Returns how many ads were processed.
 export async function drain({ lanes: n = 4, log = () => {}, limit = Infinity } = {}) {
   let done = 0;
   await lanes(Array.from({ length: n }), n, async () => {
     while (done < limit) {
+      if ((await spending()).over) return;
       const ad = await claim();
       if (!ad) return;
       done++;
@@ -149,9 +130,11 @@ export async function drain({ lanes: n = 4, log = () => {}, limit = Infinity } =
   return done;
 }
 
+let busy = false;
+export const analyzing = () => busy;
+
 // Background loop in the web service.
 export function startAnalysis({ log = console.log, every = 5000 } = {}) {
-  let busy = false;
   const tick = async () => {
     if (busy) return;
     busy = true;

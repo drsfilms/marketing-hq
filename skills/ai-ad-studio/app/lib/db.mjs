@@ -1,4 +1,4 @@
-// Postgres. In the cloud DATABASE_URL points at the project's database. Locally (no DATABASE_URL) an
+// Postgres. On Cloudflare DATABASE_URL is a Worker secret. Locally (no DATABASE_URL) an
 // embedded PGlite database in ./.data is used, so the app runs with no server to install.
 import pg from "pg";
 
@@ -35,15 +35,17 @@ export async function migrate() {
       refs        jsonb NOT NULL DEFAULT '[]',           -- storage keys of the reference images
       source_key  text,                                  -- split: the uploaded flat ad
       aspect      text NOT NULL DEFAULT '1:1',           -- 1:1 | 4:5 | 9:16
-      model       text NOT NULL DEFAULT 'nano-banana-2',
+      model       text NOT NULL DEFAULT 'seedream-5.5',
       status      text NOT NULL DEFAULT 'queued',        -- queued | running | done | error
       stage       text,
       error       text,
       original_key text,                                 -- what "Compare original" shows
       thumb_key   text,
       doc         jsonb,                                 -- the layered ad (see public/app.js)
-      plan        jsonb,                                 -- what the LLM planned / read
-      credits     real NOT NULL DEFAULT 0,
+      plan        jsonb,                                 -- what the model planned / read
+      steps       jsonb NOT NULL DEFAULT '{}',           -- finished paid images: { scene: { key }, cut: { key, box, base }, plate }
+      tries       int NOT NULL DEFAULT 0,                -- counts up with every Retry
+      usd         real NOT NULL DEFAULT 0,               -- US dollars spent on this ad
       heartbeat_at timestamptz,
       created_at  timestamptz NOT NULL DEFAULT now(),
       updated_at  timestamptz NOT NULL DEFAULT now()

@@ -1,8 +1,8 @@
-# syntax=docker/dockerfile:1
-FROM node:24-bookworm-slim
+FROM node:24-slim
 WORKDIR /app
+ENV NODE_ENV=production PORT=3000
 COPY package.json package-lock.json* ./
+COPY packages ./packages
 RUN if [ -f package-lock.json ]; then npm ci --omit=dev; else npm install --omit=dev; fi
 COPY . .
-ENV PORT=3000
 CMD ["node", "server.mjs"]

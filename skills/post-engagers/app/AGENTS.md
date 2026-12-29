@@ -7,8 +7,10 @@ one container, an outside Postgres. `app.json` describes it. Read `shared/web/RE
 
 - **Every outside call goes through `packages/core/src/tools.ts`**, which uses the shared client with a price limit.
   Before you add or change an endpoint, read its schema and price with Monid's `/v1/inspect`. Do not guess.
-- **A changed answer must fail, not look empty.** `itemsOf()` throws when the list is missing. Only a provider's 404
-  counts as "nobody found".
+- **Name a backup.** A step in `STEPS` lists its endpoints cheapest first; `runFirst()` asks the next one when one is down.
+- **A changed answer must fail, not look empty.** Each endpoint's `pick` throws when the list or the name is missing, which
+  also moves on to the backup. Only a provider's 404 counts as "nobody found".
+- **Every call of a job draws on its `Budget`** (`jobs.max_usd`). Pass `spend` with the budget to `tool()`.
 - **Migrations are TypeScript Kysely modules**, modeled on `packages/core/src/migrations/0001_post_engagers.ts`. Register
   a new file in `packages/core/src/db/migrate.ts`. Never edit one that has been applied. The server applies them when it
   starts.
@@ -34,8 +36,8 @@ The `credits` column of `jobs` holds US dollars. The name is from the first migr
 ## Tests
 
 `npm test` is offline and free. `pipeline.test.ts` runs a post and a tracked profile from start to finish against a fake
-Monid. Its answers have the shape a paid run returned on 2026-12-29, except the tracked profile's posts, which
-follow Monid's documentation.
+Monid. Its answers have the shape a paid run returned on 2026-12-29, except the tracked profile's posts, Data
+Legion and Anymail Finder's check, which follow Monid's documentation.
 
 ## UI
 

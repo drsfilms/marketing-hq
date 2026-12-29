@@ -6,12 +6,12 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel,
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Fragment, useLayoutEffect, useRef, type MouseEvent, type ReactNode } from "react";
 import { Icon } from "./icons";
-import { estimateDraft, fmtCr, libraryItems, presetIcon, TYPE } from "./model";
+import { estimateDraft, fmtUsd, libraryItems, presetIcon, TYPE } from "./model";
 import { useSheet } from "./provider";
 import type { Draft, Preset } from "./types";
 
 const TABS: [string, string][] = [["all", "All"], ["people", "People"], ["companies", "Companies"], ["web", "Web"], ["ai", "AI"], ["utilities", "Utilities"]];
-const SRC_ICON = { getleads_people: "users", apollo_people: "users", google_maps: "map" } as const;
+const SRC_ICON = { find_people: "users", apollo_people: "users", google_maps: "map" } as const;
 
 export function Drawer() {
   const { state, view, actions } = useSheet();
@@ -114,18 +114,18 @@ function ColumnForm({ draft, error, generating, presets, models }: { draft: Draf
         <>
           <div className="divider" />
           <div className="panel">
-            <div className="panel-head"><span className="pre flush"><span className="pi"><Icon name={presetIcon(preset)} className="sm" /></span></span><b>{preset.name}</b><span className="badge badge-brand badge-mono">{preset.id === "custom" ? "custom" : `${fmtCr(preset.rate)} cr / row`}</span></div>
+            <div className="panel-head"><span className="pre flush"><span className="pi"><Icon name={presetIcon(preset)} className="sm" /></span></span><b>{preset.name}</b><span className="badge badge-brand badge-mono">{preset.id === "custom" ? "custom" : `${fmtUsd(preset.rate)} / row`}</span></div>
             {preset.tool ? <div className="tool-line">{preset.tool}</div> : null}
           </div>
           {preset.id === "custom" ? (
             <>
-              <label className="label">Tool id</label>
-              <input className="mono" value={cfg.tool || ""} placeholder="apify:owner~actor or serper:search" onChange={(event) => set({ ...draft, config: { ...cfg, tool: event.target.value } })} />
-              <label className="label">Request body <span className="opt">(JSON, {"{{Column}}"} in values)</span></label>
+              <label className="label">Monid provider and endpoint</label>
+              <input className="mono" value={cfg.tool || ""} placeholder="exa /answer" onChange={(event) => set({ ...draft, config: { ...cfg, tool: event.target.value } })} />
+              <label className="label">Input <span className="opt">(JSON with body, query or path; {"{{Column}}"} in values)</span></label>
               <Template value={cfg.body || ""} area onChange={(body) => set({ ...draft, config: { ...cfg, body } })} exclude={draft.openedName} />
               <Chips exclude={draft.openedName} onInsert={(token, el) => insertValue(cfg.body || "", token, el, (body) => set({ ...draft, config: { ...cfg, body } }))} />
-              <label className="label">Credits per row <span className="opt">(for the cost preview)</span></label>
-              <input type="number" step="0.001" value={cfg.rate || 0} onChange={(event) => set({ ...draft, config: { ...cfg, rate: Number(event.target.value) || 0 } })} />
+              <label className="label">The most one row may cost <span className="opt">(USD; a dearer call is refused for free)</span></label>
+              <input type="number" step="0.001" min="0" value={cfg.maxUsd ?? ""} onChange={(event) => set({ ...draft, config: { ...cfg, maxUsd: event.target.value } })} />
             </>
           ) : (
             <>
@@ -137,7 +137,7 @@ function ColumnForm({ draft, error, generating, presets, models }: { draft: Draf
             </>
           )}
           <label className="label">Cell shows <span className="opt">(optional path)</span></label>
-          <input className="mono" value={cfg.pick || ""} placeholder={preset.id === "custom" ? "e.g. organic.0.link" : (preset.pick || []).join(" | ") || "whole result"} onChange={(event) => set({ ...draft, config: { ...cfg, pick: event.target.value } })} />
+          <input className="mono" value={cfg.pick || ""} placeholder={preset.id === "custom" ? "e.g. results.0.url" : (preset.pick || []).join(" | ") || "whole result"} onChange={(event) => set({ ...draft, config: { ...cfg, pick: event.target.value } })} />
           {!draft.id && preset.id !== "custom" && preset.outputs.length > 0 && (
             <>
               <div className="section">Add fields as columns</div>
@@ -158,7 +158,7 @@ function ColumnForm({ draft, error, generating, presets, models }: { draft: Draf
             <option value="email">Work email</option>
             <option value="phone">Mobile phone</option>
           </select>
-          {cfg.kind === "email" && <label className="check"><input type="checkbox" checked={!!cfg.verify} onChange={(event) => set({ ...draft, config: { ...cfg, verify: event.target.checked } })} /><span>Verify each email with Million Verifier<small>0.046 cr each. &quot;ok&quot; stops the waterfall, catch-all is kept as a fallback, invalid is dropped.</small></span></label>}
+          {cfg.kind === "email" && <label className="check"><input type="checkbox" checked={!!cfg.verify} onChange={(event) => set({ ...draft, config: { ...cfg, verify: event.target.checked } })} /><span>Verify each email<small>{fmtUsd(presets.find((item) => item.id === "verify_email")?.rate || 0)} each, free when the finder already checked it. &quot;ok&quot; stops the waterfall, catch-all is kept as a fallback, invalid is dropped.</small></span></label>}
           <div className="section">Steps</div>
           <p className="desc tight-10">Run top to bottom. A step with empty inputs is skipped for free.</p>
           {(cfg.steps || []).map((step, index) => {
@@ -168,7 +168,7 @@ function ColumnForm({ draft, error, generating, presets, models }: { draft: Draf
               <div className="step" key={`${step.preset}-${index}`}>
                 <div className="sh">
                   <span className="n">{index + 1}</span><b>{stepPreset.name}</b>
-                  <span className="badge badge-secondary badge-mono">{stepPreset.rate ? `${fmtCr(stepPreset.rate)} cr` : "free"}</span>
+                  <span className="badge badge-secondary badge-mono">{stepPreset.rate ? fmtUsd(stepPreset.rate) : "free"}</span>
                   <Button type="button" variant="ghost" size="icon-xs" title="Up" onClick={() => actions.moveStep(index, -1)}><Icon name="left" className="sm" /></Button>
                   <Button type="button" variant="ghost" size="icon-xs" title="Down" onClick={() => actions.moveStep(index, 1)}><Icon name="right" className="sm" /></Button>
                   <Button type="button" variant="ghost" size="icon-xs" title="Remove" onClick={() => actions.deleteStep(index)}><Icon name="x" className="sm" /></Button>
@@ -197,7 +197,7 @@ function ColumnForm({ draft, error, generating, presets, models }: { draft: Draf
           <select value={cfg.model || ""} onChange={(event) => set({ ...draft, config: { ...cfg, model: event.target.value } })}>
             {models.map((model) => <option key={model.id} value={model.id}>{model.name}</option>)}
           </select>
-          <label className="check"><input type="checkbox" checked={!!cfg.web} onChange={(event) => set({ ...draft, config: { ...cfg, web: event.target.checked } })} /><span>Web research agent<small>Google search and page reads before it answers. About 1–3 credits per row.</small></span></label>
+          <label className="check"><input type="checkbox" checked={!!cfg.web} onChange={(event) => set({ ...draft, config: { ...cfg, web: event.target.checked } })} /><span>Web research agent<small>Google search and page reads before it answers. About $0.01 per row, $0.08 with the best model.</small></span></label>
           <label className="label">Output fields <span className="opt">(optional, comma separated)</span></label>
           <input value={draft.fieldsText} placeholder="ceo_name, pricing_model, b2b_or_b2c" onChange={(event) => set({ ...draft, fieldsText: event.target.value })} />
           <p className="desc">With fields, the AI returns JSON and {draft.id ? "you can add each field as a column from a cell's result." : "each field becomes its own column."}</p>
@@ -255,7 +255,7 @@ function RunCondition({ startOpen, children }: { startOpen: boolean; children: R
 function ColumnFooter({ draft, rows, presets }: { draft: Draft; rows: number; presets: Preset[] }) {
   const { actions } = useSheet();
   const per = estimateDraft(draft, presets);
-  const cost = per ? ` · ≈${fmtCr(per * rows)} cr` : "";
+  const cost = per ? ` · ≈${fmtUsd(per * rows)}` : "";
   return draft.id ? (
     <>
       <Button type="button" variant="outline" onClick={actions.closeDrawer}>Cancel</Button>
@@ -348,7 +348,7 @@ function Inspector({ drawer }: { drawer: { rowId: string; colId: number; cell: i
     <>
       <div className="badge-row">
         <span className={`badge ${badge}`}>{cell.status || "empty"}</span>
-        {cell.credits ? <span className="badge"><Icon name="coins" className="sm" />{fmtCr(cell.credits)} credits</span> : null}
+        {cell.usd ? <span className="badge"><Icon name="coins" className="sm" />{fmtUsd(cell.usd)}</span> : null}
         <span className="badge badge-secondary"><Icon name={kind.icon} className="sm" />{kind.name}</span>
       </div>
       {cell.error && <div className={`alert ${cell.status === "error" ? "" : "alert-muted"}`}><Icon name="alert" /><span>{cell.error}</span></div>}
@@ -389,7 +389,7 @@ function Sources({ sourceId, values }: { sourceId: string; values: Record<string
           <div key={item.id} className={`type row ${item.id === source.id ? "on" : ""}`} onClick={() => actions.openSources(item.id)}>
             <span className="ti paid"><Icon name={SRC_ICON[item.id as keyof typeof SRC_ICON] || "users"} /></span>
             <div className="copy"><b>{item.name}</b><br /><span>{item.desc}</span></div>
-            <span className="badge badge-secondary badge-mono">{item.rate ? `${fmtCr(item.rate)} cr/${item.rateUnit}` : "free"}</span>
+            <span className="badge badge-secondary badge-mono">{item.rate ? `${fmtUsd(item.rate)}/${item.rateUnit}` : "free"}</span>
           </div>
         ))}
       </div>
@@ -575,7 +575,7 @@ export function BulkBar() {
       ...runnable.map((column) => ({
         text: column.name,
         icon: (TYPE[column.type] || TYPE.text!).icon,
-        hint: column.perRow ? `≈${fmtCr(column.perRow * state.selected.size)} cr` : "free",
+        hint: column.perRow ? `≈${fmtUsd(column.perRow * state.selected.size)}` : "free",
         run: () => void actions.runRows(column, [...state.selected]),
       })),
     ]);

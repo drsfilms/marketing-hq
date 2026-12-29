@@ -4,7 +4,7 @@
 // so an alarm asks the app every minute whether it is busy (`busy` in app.json, a path that answers {"busy": bool})
 // and keeps it up until it is not. If the container dies while busy, the alarm starts it again and the app picks up
 // its own queue. Scheduled commands run inside the same container and are followed by the same alarm.
-import { KEYED_HOSTS, containerEnv, missing } from "./lib.js";
+import { FILES_HOST, KEYED_HOSTS, containerEnv, missing } from "./lib.js";
 
 const MINUTE = 60_000;
 const BOOT_SECONDS = 90;
@@ -81,6 +81,7 @@ export class Runner {
     if (unset.length) throw Object.assign(new Error(`Not set up yet. Set the Worker secret ${unset.join(", ")}.`), { setup: true });
     this.healthy = false;
     for (const host of KEYED_HOSTS) await this.container.interceptOutboundHttps(host, this.ctx.exports.Outbound);
+    if (this.app.files) await this.container.interceptOutboundHttp(FILES_HOST, this.ctx.exports.Files);
     await this.storage.put({ version, boot: crypto.randomUUID() });
     this.container.start({
       image: this.container.images.app,

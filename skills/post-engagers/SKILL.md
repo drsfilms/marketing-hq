@@ -1,6 +1,6 @@
 ---
 name: post-engagers
-description: "When the user wants leads from LinkedIn engagement, or asks to track who reacts to or comments on a post or a profile every day: a LinkedIn engager tool for their team. Deploys a hosted Post Engagers app on the user's own Cloudflare account: paste a post or track profiles daily, and the people who reacted or commented land with a full profile and a work email from an Anymail Finder → Apollo → Hunter waterfall checked by Hunter, in a searchable table with CSV export. Lookups are paid through Monid. By default ask for a post or profile and queue the first list from the terminal; do not send the user into the app to paste the URL. For a one-off pull, see enrich-linkedin-engagers."
+description: "When the user wants leads from LinkedIn engagement, or asks to track who reacts to or comments on a post or a profile every day: a LinkedIn engager tool for their team. Deploys a hosted Post Engagers app on the user's own Cloudflare account: paste a post or track profiles daily, and the people who reacted or commented land with a full profile and a work email from an Anymail Finder → Data Legion → Apollo → Hunter waterfall, checked, in a searchable table with CSV export. Lookups are paid through Monid. By default ask for a post or profile and queue the first list from the terminal; do not send the user into the app to paste the URL. For a one-off pull, see enrich-linkedin-engagers."
 argument-hint: "[linkedin post url | linkedin profile url]"
 ---
 
@@ -76,11 +76,12 @@ Unless the user already gave a LinkedIn post URL or a profile URL, ask one quest
 to watch every morning.
 
 The first scrape uses a profile cap of 25 unless they name a different cap. **Tell them the cost in dollars and wait for
-a yes before you queue anything.** For 25 people plan on at most about $1 in the usual case. Do not raise the cap or track
+a yes before you queue anything.** For 25 people plan on about
+$0.55, and pass the amount they agree to as `maxUsd`. Do not raise the cap or track
 more than one profile until they agree.
 
 ```sh
-$RUN call https://<app>/api/jobs '{"url":"<post url>","maxProfiles":25}'
+$RUN call https://<app>/api/jobs '{"url":"<post url>","maxProfiles":25,"maxUsd":1}'
 $RUN call https://<app>/api/tracked '{"url":"https://www.linkedin.com/in/<user>","backfillDays":7,"maxProfiles":25}'
 ```
 
@@ -116,22 +117,27 @@ Accepted post URLs: `linkedin.com/posts/<slug>-activity-<id>-…` (also `-ugcPos
 
 ## Cost
 
-Prices from Monid's `/v1/inspect` on 2026-12-29. Every call carries a limit just above its price, so a price rise stops the
-job instead of costing more.
+Prices from Monid's `/v1/inspect` on 2026-12-29. Every call carries a limit just above its price, so a price rise moves on
+to the backup or stops the job instead of costing more.
 
-| Step | Provider and endpoint | US dollars |
-| --- | --- | --- |
-| Reactions and comments of a post | `anyapi /linkedin.post_reactions`, `/linkedin.post_comments` | about 0.0077 per post |
-| Profile | `anyapi /linkedin.profile` | 0.004 per person |
-| Email 1 | `anymailfinder /find-email/person` | about 0.02 per email found |
-| Email 2 | `apollo /people/match` | about 0.026 per match |
-| Email 3 | `hunterio /email-finder` | about 0.025 per email found |
-| Check | `hunterio /email-verifier` | about 0.012 per email |
-| Tracked profile check | `anyapi /linkedin.profile_posts_full` | about 0.005 per page of posts, 6 pages at most |
+| Step | First choice | US dollars | When it is down |
+| --- | --- | --- | --- |
+| Reactions and comments of a post | `anyapi /linkedin.post_reactions`, `/linkedin.post_comments` | about 0.005 per post | two other sources, up to 0.0077 |
+| Profile | `anyapi /linkedin.profile`, cheapest working source | about 0.0015 per person | two other sources, about 0.004 |
+| Email 1 | `anymailfinder /find-email/person` | 0.0195 per email found, already checked | the next email provider |
+| Email 2 | `datalegion /person/work-email` | 0.01 per person found | the next one |
+| Email 3 | `apollo /people/match` | 0.026 per match | the next one |
+| Email 4 | `hunterio /email-finder` | 0.0245 per email found | |
+| Check for emails 2 to 4 | `anymailfinder /verify-email` | 0.0039 per email | `hunterio /email-verifier`, 0.01225 |
+| Tracked profile check | `anyapi /linkedin.profile_posts_full` | 0.004 per page of posts, 6 pages at most | another source, 0.005 |
 
 Each email provider runs only for people whose search is still open (see [How it works](#how-it-works)). A person found at
-the first provider costs about $0.04 in all; the worst case, where all three find an email and only the last is good, is
-about $0.11.
+the first provider costs about $0.02 in all; the worst case, where every provider finds an email and only the last is good,
+is about $0.09.
+
+**Every scrape has a spending limit.** Pass `maxUsd`, or leave it out for $0.02 plus $0.04 per person in the cap ($1.02 for
+25). When the limit is reached the scrape stops and keeps what it has. A retry may spend that much again, or its own
+`maxUsd`. Backups count toward the same limit.
 
 The profile cap defaults to 50 and cannot go above 200. It limits the profile and email steps. People profiled in the last
 30 days are reused across posts at no cost, and their email is not looked up again unless their company changed. The app
@@ -141,7 +147,7 @@ records what each job really cost. The cost of a tracked profile's check is not 
 
 | Name | Default | Meaning |
 | --- | --- | --- |
-| `EMAIL_WATERFALL` | `anymailfinder,apollo,hunter` | which providers, in which order |
+| `EMAIL_WATERFALL` | `anymailfinder,datalegion,apollo,hunter` | which providers, in which order |
 | `MAX_PROFILES_PER_JOB` | `50` | the default cap |
 | `PROFILE_REFRESH_DAYS` | `30` | how long a profile is reused |
 | `TRACK_MIN_AGE_HOURS` | `20` | how old a tracked post must be before it is scraped |
@@ -154,13 +160,13 @@ The time of the daily check is in `jobs` in `app.json`.
   saved with its cost. A `running` job without a heartbeat for 3 minutes is taken over.
 - Every call carries an idempotency key built from a random per-database id, the job, the attempt and the input, so a
   resumed stage does not pay twice.
-- A provider outage, a timeout or an empty wallet leaves those people unfinished. The job stops and can be retried. A
-  confirmed "nobody found" does not.
+- When an endpoint is down, gone or too slow, the app asks the next one in the table. After three failures in a row it is
+  asked last for ten minutes. The job stops, and can be retried, only when no source of a step answers, the wallet is empty
+  or the spending limit is reached.
 - One row per person, keyed on the LinkedIn member id (`ACoAA…`). Company pages that react are skipped.
-- **Verified** means Hunter says `valid`. Many companies' mail servers accept every address; Hunter then says `accept_all`
-  and the app shows `catch-all`. If the provider confirmed such an address itself, the search ends there, because no other
-  provider can do better. It is usually right, but it is not counted as verified. `invalid` and `disposable` are dropped,
-  and so are free mail addresses such as Gmail.
+- **Verified** means Anymail Finder's live check of the mailbox says `valid`. The addresses it finds itself are already
+  checked. When the check cannot decide, the address is kept as unverified. If Apollo has confirmed such an address, the
+  search ends there. Invalid and disposable addresses are dropped, and so are free mail addresses such as Gmail.
 - An address at another company than the profile's current one, such as a side business, is only a fallback. Then the
   company domain stays empty.
 - Hunter runs only when the employer's domain is known, from the profile's website list or from Apollo. Given only a
@@ -169,9 +175,10 @@ The time of the daily check is in `jobs` in `app.json`.
 - Tracking scrapes each post once, after it is 20 hours old, so most of its engagement is in. Posts by other authors are
   skipped.
 
-A paid run on 2026-12-29 (one post, 5 people) confirmed the answers of every endpoint except the tracked profile's posts.
-All 5 got a work email: 1 verified, 4 catch-all. Check the first tracked profile by hand. An answer without the expected
-list fails the job; it does not look like an empty post.
+A paid run on 2026-12-29 (one post, 5 people) confirmed the answers of the LinkedIn, Anymail Finder, Apollo and Hunter
+endpoints. Not seen for real yet: the cheaper LinkedIn sources, Data Legion, Anymail Finder's check and the tracked
+profile's posts. Look at the first scrape and the first tracked profile by hand. An answer without the expected list fails
+the job; it does not look like an empty post.
 
 ## Done
 

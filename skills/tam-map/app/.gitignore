@@ -2,5 +2,8 @@ node_modules/
 .data/
 .env
 .env.local
-.graphed.json
 *.log
+
+# Made by shared/web/app.mjs
+.cloudflare/
+packages/client/

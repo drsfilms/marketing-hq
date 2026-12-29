@@ -1,7 +1,7 @@
 import { Kysely, sql } from "kysely";
 
 // Enrichment spreadsheet. `up` is safe to run again: an older database already
-// has these tables without source_key, billed_attempt, and rerun. Creating the
+// has these tables without source_key, billed_attempt, rerun and usd. Creating the
 // index before that column exists is what used to stop the server from booting.
 export async function ensureSchema(db: Kysely<any>): Promise<void> {
   await db.schema
@@ -48,7 +48,7 @@ export async function ensureSchema(db: Kysely<any>): Promise<void> {
     .addColumn("error", "text")
     .addColumn("attempt", "integer", (col) => col.notNull().defaultTo(0))
     .addColumn("billed_attempt", "integer", (col) => col.notNull().defaultTo(0))
-    .addColumn("credits", "double precision", (col) => col.notNull().defaultTo(0))
+    .addColumn("usd", "double precision", (col) => col.notNull().defaultTo(0))
     .addColumn("rerun", "boolean", (col) => col.notNull().defaultTo(false))
     .addColumn("updated_at", "timestamptz", (col) => col.notNull().defaultTo(sql`now()`))
     .addColumn("heartbeat_at", "timestamptz")
@@ -65,7 +65,7 @@ export async function ensureSchema(db: Kysely<any>): Promise<void> {
     .addColumn("status", "text", (col) => col.notNull().defaultTo("queued"))
     .addColumn("error", "text")
     .addColumn("added", "integer", (col) => col.notNull().defaultTo(0))
-    .addColumn("credits", "double precision", (col) => col.notNull().defaultTo(0))
+    .addColumn("usd", "double precision", (col) => col.notNull().defaultTo(0))
     .addColumn("created_at", "timestamptz", (col) => col.notNull().defaultTo(sql`now()`))
     .addColumn("heartbeat_at", "timestamptz")
     .execute();
@@ -81,6 +81,8 @@ export async function ensureSchema(db: Kysely<any>): Promise<void> {
   await sql`ALTER TABLE cells ADD COLUMN IF NOT EXISTS billed_attempt int NOT NULL DEFAULT 0`.execute(db);
   await sql`ALTER TABLE cells ADD COLUMN IF NOT EXISTS rerun boolean NOT NULL DEFAULT false`.execute(db);
   await sql`ALTER TABLE rows ADD COLUMN IF NOT EXISTS source_key text`.execute(db);
+  await sql`ALTER TABLE cells ADD COLUMN IF NOT EXISTS usd double precision NOT NULL DEFAULT 0`.execute(db);
+  await sql`ALTER TABLE sources ADD COLUMN IF NOT EXISTS usd double precision NOT NULL DEFAULT 0`.execute(db);
 
   await sql`CREATE INDEX IF NOT EXISTS rows_table ON rows(table_id, id)`.execute(db);
   await sql`CREATE UNIQUE INDEX IF NOT EXISTS rows_source_key ON rows(table_id, source_key)`.execute(db);

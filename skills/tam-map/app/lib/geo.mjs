@@ -1,7 +1,7 @@
-// Places for the USA bubble map. City → lat/lng through one Haiku call per 80 cities (cached in the
+// Places for the USA bubble map. City → lat/lng through one model call per 80 cities (cached in the
 // geo table, so each city is paid for once); a state centroid is the fallback.
 import * as db from "./db.mjs";
-import { chatJson, FAST } from "./tools.mjs";
+import { FAST, write } from "./tools.mjs";
 
 export const STATES = {
   AL: ["Alabama", 32.8, -86.8], AK: ["Alaska", 61.4, -152.3], AZ: ["Arizona", 34.2, -111.7], AR: ["Arkansas", 34.9, -92.4],
@@ -28,20 +28,18 @@ export function stateCode(s) {
 export const isUS = (c) => !c.country || /^(us|usa|united states( of america)?)$/i.test(String(c.country).trim());
 export const placeKey = (c) => { const st = stateCode(c.state); return c.city && st ? `${String(c.city).trim().toLowerCase()}, ${st}` : null; };
 
-// Fill lat/lng on US accounts that have none. Returns credits used.
-export async function geocode(ws, { job_id, chat = chatJson } = {}) {
+// Fill lat/lng on US accounts that have none.
+export async function geocode(ws, ctx) {
   const rows = await db.all(`SELECT id, company FROM accounts WHERE ws_id = ? AND lat IS NULL`, ws.id);
   const us = rows.filter((r) => isUS(r.company) && stateCode(r.company.state));
   const want = [...new Set(us.map((r) => placeKey(r.company)).filter(Boolean))];
   const have = new Map((want.length ? await db.all(`SELECT * FROM geo WHERE place = ANY(?::text[])`, want) : []).map((g) => [g.place, g]));
   const missing = want.filter((p) => !have.has(p));
-  let credits = 0;
   for (let i = 0; i < missing.length; i += 80) {
     const batch = missing.slice(i, i + 80);
     try {
-      const { data, credits: c } = await chat({ model: FAST, maxTokens: 4000, system: "You are a geocoder for US cities.",
+      const data = await write(ctx, "geocode (LLM)", { model: FAST, system: "You are a geocoder for US cities.",
         prompt: `Give the latitude and longitude of each US city (2 decimals). Unknown → null. Return {"places":[{"i":<n>,"lat":<num>,"lng":<num>}]}.\n\n${batch.map((p, k) => `${k}. ${p}`).join("\n")}` });
-      credits += c;
       for (const x of data.places || []) {
         const p = batch[x.i];
         const st = STATES[p?.split(", ")[1]];
@@ -52,12 +50,10 @@ export async function geocode(ws, { job_id, chat = chatJson } = {}) {
       }
     } catch (e) { console.error("geocode:", e.message); }
   }
-  await db.spend({ ws_id: ws.id, job_id, what: "geocode (LLM)", credits });
   for (const r of us) {
     const g = have.get(placeKey(r.company));
     const st = STATES[stateCode(r.company.state)];
     const [lat, lng] = g ? [g.lat, g.lng] : [st[1], st[2]];
     await db.update("accounts", r.id, { lat, lng });
   }
-  return credits;
 }

@@ -10,7 +10,11 @@ Every web app in this repository runs the same way on Cloudflare:
 | Path | What it is |
 | --- | --- |
 | `app.mjs` | the only command: `prepare`, `test`, `dev`, `deploy`, `secret`, `call` |
-| `client/` | `run()` for Monid and `llm()` for AI Gateway. The JavaScript twin of `shared/monid.py` |
+| `client/index.js` | `run()` and `runFirst()` for Monid, `llm()` and `ask()` for AI Gateway. The JavaScript twin of `shared/monid.py` |
+| `client/steps.js` | common lookups (search, news, company, people, emails, phones …), each with its backup endpoints |
+| `client/files.js` | files an app keeps: R2 on Cloudflare, a folder elsewhere; `share()` makes a link for outside tools |
+| `client/images.js` | make, edit and cut out images: Venice credits first, then Monid, each model with a backup |
+| `../models.json` | which image model each step uses, and the order of the providers. Shared with the Python skills |
 | `worker/` | the Worker and the container's life. Copied into `<app>/.cloudflare` when it is needed |
 | `template/` | the smallest app that works. Copy it to start a new one |
 
@@ -39,6 +43,7 @@ themselves. `packages/client` and `.cloudflare` are generated: they are in `.git
 | `slug`, `name` | the Worker's name and the title |
 | `port`, `health` | where the app listens, and a path that answers 200 once it is ready |
 | `busy` | a path that answers `{"busy": true}` while work goes on in the background. The container stays up until it is false |
+| `files` | `true` gives the app its own R2 bucket, made at the first deploy. Used through `@app/client/files` |
 | `start` | a shell command to use instead of the image's `CMD`, for example `npm run db:migrate && exec node server.js` |
 | `size` | `lite` (256 MB), `basic` (1 GB, the default), `standard-1` (4 GB) and up |
 | `sleepMinutes` | idle time before the container stops; 10 by default |
@@ -54,21 +59,45 @@ themselves. `packages/client` and `.cloudflare` are generated: they are in `.git
 `api.monid.ai` and to this account's AI Gateway pass through the Worker, which adds the key. An app that asks for one of
 them in `env` is refused.
 
+`VENICE_API_KEY` is optional and works the same way, for apps that make images. Its Venice membership credits are used
+first. Without it, or when the credits are used up, the same step goes on with Monid.
+
 `AI_GATEWAY_TOKEN` is a Cloudflare API token with the AI Gateway permissions only. Set `AI_GATEWAY_ID` in `vars` to use a
 gateway other than `default`, and set a spending limit on that gateway in the dashboard.
 
 ## The client
 
 ```js
-import { run, llm, CallError } from "@app/client";
+import { run, runFirst, lookup, ask, llm, FAST, Budget, CallError } from "@app/client";
+import { company } from "@app/client/steps";
 
 const { output, usd } = await run("provider", "/endpoint", { body: { ... }, maxCost: 0.01, key: "job-7-step-2" });
-const answer = await llm({ model: "...", messages: [...] });
+const { data } = await ask({ system: "...", prompt: "...", model: FAST, json: true }); // the next model answers when one is down
+const { output: acme } = await lookup(company("acme.com"), { key: "job-7-company" });   // null when nobody knows it
+
+const budget = new Budget(0.5); // dollars for the whole job
+const { output: email } = await runFirst([
+  { provider: "cheap", endpoint: "/a", body: { ... }, maxCost: 0.01, pick: (o) => o.email },
+  { provider: "backup", endpoint: "/b", query: { ... }, maxCost: 0.03, pick: (o) => o.data.email },
+], { budget, key: "job-7-step-2" });
 ```
 
 - Every paid call names a limit in dollars. Monid refuses a dearer call without charging.
 - Every call carries an idempotency key. Pass your own `key` when a restart must not pay twice: the same key and input
   returns the first run's answer for free.
+- `runFirst()` asks the same question of several endpoints, cheapest first. It moves on when one is down, gone, too slow,
+  dearer than its limit, or answers something `pick` cannot use. It stops at "no such person" (404), an empty wallet,
+  a missing key, and the job's `Budget`. After three failures in a row an endpoint is asked last for ten minutes.
+- `lookup()` is `runFirst()` with a miss given back as `null`.
+- `@app/client/files`: `put`, `get`, `open` (for a media route, with ranges), `remove`. The container's own disk is lost when
+  it stops, so keep nothing there. `share(key)` gives a tool that fetches its input a signed link; `unshare(key)` ends it.
+- `@app/client/images`: `makeImage({ step: "ad.draft", prompt, images, width, height })` and `cutout()`. The step's model is
+  in `shared/models.json`. It is tried on every provider in order, then its backup model is. A content refusal stops the
+  step. To use other models in one project, put a `marketing-models.json` with only the keys that differ in its folder and
+  run `app.mjs` from there: `{"steps": {"ad.final": {"model": "krea-3"}}, "providers": ["monid"]}`.
+- Look in `steps.js` before mapping an endpoint yourself. Every route of a step answers in the same shape.
+- `llm()` takes one model or a list of them, and returns `usd`, worked out from the tokens. `ask()` is the short form for
+  a prompt in, text or JSON out. `watch()` is `ask()` with videos, sound, images or YouTube links.
 - An error is a `CallError` with `retry`, `code`, `providerStatus` and what the failed call cost.
 - Look up a new endpoint's schema and price with Monid's `/v1/discover` and `/v1/inspect` first. Both are free.
 
@@ -89,7 +118,7 @@ A later `deploy` replaces the container when no work is running in it.
 ## Tests
 
 ```sh
-cd shared/web && node --test client/index.test.js worker/worker.test.js
+cd shared/web && node --test client/index.test.js client/steps.test.js client/files.test.js client/images.test.js worker/worker.test.js
 ```
 
 They are offline and free.
