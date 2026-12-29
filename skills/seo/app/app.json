@@ -1,0 +1,20 @@
+{
+  "slug": "seo",
+  "name": "SEO articles",
+  "port": 3000,
+  "health": "/api/health",
+  "busy": "/api/busy",
+  "size": "basic",
+  "env": [
+    "DATABASE_URL",
+    "GOOGLE_CREDENTIALS",
+    "GHOST_API_URL", "GHOST_ADMIN_API_KEY",
+    "WP_URL", "WP_USERNAME", "WP_APPLICATION_PASSWORD",
+    "STRAPI_API_URL", "STRAPI_API_TOKEN"
+  ],
+  "required": ["DATABASE_URL"],
+  "jobs": [
+    { "name": "seo-publish-daily", "command": "node_modules/.bin/tsx packages/core/src/jobs/publish-daily.ts", "cron": "0 12 * * *", "timezone": "America/New_York", "timeoutSeconds": 3600, "retries": 0 },
+    { "name": "seo-refresh", "command": "node_modules/.bin/tsx packages/core/src/jobs/refresh.ts", "cron": "0 6 * * *", "timezone": "America/New_York", "timeoutSeconds": 5400, "retries": 0 }
+  ]
+}
