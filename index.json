@@ -154,7 +154,7 @@
       "name": "ai-video-editor",
       "version": "0.1.0",
       "path": "skills/ai-video-editor",
-      "summary": "Deploy a hosted video review and editing app: upload cameras, mics and screen recordings, word-by-word transcripts, an agent-written edit document rendered on parallel Modal sandboxes (a one-hour podcast in about 4 minutes), frame comments, script cuts and an @agent task queue",
+      "summary": "Deploy a hosted video review and editing app: upload cameras, mics and screen recordings, word-by-word transcripts, an agent-written edit document rendered in parallel sandboxes, frame comments, script cuts and an @agent task queue, on your own Cloudflare account",
       "thumbnails": {
         "light": "thumbnails/light.webp",
         "dark": "thumbnails/dark.webp"

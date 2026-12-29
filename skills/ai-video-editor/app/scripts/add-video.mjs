@@ -1,61 +1,62 @@
 #!/usr/bin/env node
-// Add a video to the review app. Runs on your Mac (needs ffmpeg + the graphed CLI, logged in).
+// Add a finished video to a project in the review app, as its first or next version. Runs on your machine (Node 22, ffmpeg).
+// Create the project in the app first; its page has the token (Copy for agent).
 //
-//   node scripts/add-video.mjs <video.mp4> --slug my-video --title "My video"
-//        [--speakers "Sam,Alex"]      names for speaker 1, 2, … in the transcript
-//        [--no-transcript]            comments only, no word script
-//        [--transcript words.json]    use a Graphed transcription result you already have (no new run)
-//        [--version v1]               a new cut of the same project: --version v2 (replaces the review video)
-//        [--token ave_...]            project agent token (Copy for agent): publish through the app's agent API
+//   node add-video.mjs <video.mp4> --site https://… --token ave_…      (or AVE_SITE / AVE_TOKEN)
+//        [--version v2]               default v1; the same name again replaces that version
 //        [--changes "..."]            what changed in this cut, shown in the version history
-//        [--site https://…]           the app's URL (or AVE_SITE); needed with --token
-//        [--project <slug>] [--account <act_…>]   default: graphed.yaml and .graphed.json in the app folder
+//        [--title "..."]              a new title for the project
+//        [--speakers "Sam,Alex"]      names of the people, in the order they first speak
+//        [--no-transcript]            comments only, no word script
+//        [--transcript words.json]    a transcript you already have, no new run: {"segments":[{"speaker","words":[{"word","start","end"}]}]}
 //        [--work <dir>]
 //
 // Steps (each one is skipped when its output already exists, so a re-run resumes):
-//   1. ffmpeg -> fMP4 HLS, 6 s segments (video copied when it is H.264, else x264)
-//   2. upload every file to storage videos/<slug>/<version>/hls/ (graphed storage upload, 6 at a time)
-//   3. mono 64k MP3 -> storage -> graphed:transcription (WhisperX, 0.144 credits per second of audio)
-//   4. meta.json + transcript.json -> storage videos/<slug>/<version>/, then publish: POST /agent/publish_version
-//      with --token (or AVE_TOKEN), else `graphed exec … node cli.mjs register <slug>` (new projects)
+//   1. ffmpeg -> fMP4 HLS, 6 s segments (video copied when it is H.264, else x264), and a mono 32k MP3 of the sound
+//   2. PUT every file to the app, 6 at a time
+//   3. publish_version. The app then transcribes the sound, which costs money: about $0.06 to $0.10 an hour, up to
+//      $0.22 when a backup service has to do it.
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync, readdirSync, statSync, appendFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, writeFileSync, readdirSync, statSync, appendFileSync, renameSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve, basename } from "node:path";
-import { fileURLToPath } from "node:url";
-import { toWords } from "../words.mjs";
 
 const args = process.argv.slice(2);
 const flag = (n) => { const i = args.indexOf(n); return i >= 0 ? args[i + 1] : undefined; };
-// The Graphed project and account come from the app folder this script lives in, unless flags say other.
-const APP = new URL("../", import.meta.url);
-const readApp = (f) => { try { return readFileSync(new URL(f, APP), "utf8"); } catch { return ""; } };
-const PROJECT = flag("--project") || readApp("graphed.yaml").match(/^slug:\s*(\S+)/m)?.[1] || "ai-video-editor";
-const ACCOUNT = flag("--account") || process.env.GRAPHED_ACCOUNT || (() => { try { return JSON.parse(readApp(".graphed.json")).account_id; } catch { return ""; } })();
-const SITE = (flag("--site") || process.env.AVE_SITE || "").replace(/\/$/, "");
 const has = (n) => args.includes(n);
+const SITE = (flag("--site") || process.env.AVE_SITE || "").replace(/\/$/, ""), token = flag("--token") || process.env.AVE_TOKEN;
 const src = args[0] && !args[0].startsWith("--") ? args[0] : undefined;   // the video file comes first
-const slug = flag("--slug");
-if (!src || !slug || !existsSync(src)) {
-  console.error('usage: node scripts/add-video.mjs <video.mp4> --slug my-video --title "My video" [--speakers "A,B"] [--no-transcript | --transcript file.json]');
+if (!src || !SITE || !token || !existsSync(src)) {
+  console.error('usage: node add-video.mjs <video.mp4> --site <app url> --token <ave_…> [--version v2] [--changes "…"] [--speakers "A,B"] [--no-transcript | --transcript file.json]');
   process.exit(1);
 }
-if (!/^[a-z0-9][a-z0-9-]{1,62}$/.test(slug)) { console.error("slug: lowercase letters, digits, dashes"); process.exit(1); }
-const title = flag("--title") || basename(src).replace(/\.[^.]+$/, "");
 const version = flag("--version") || "v1";
-if (!/^[\w.-]{1,20}$/.test(version)) { console.error("version: like v1, v2"); process.exit(1); }
-const work = resolve(flag("--work") || join(homedir(), ".cache", "video-review", `${slug}-${version}`));
-const HLS = `videos/${slug}/${version}/hls/`;   // each version gets its own folder, so a new cut never mixes with old segments
+if (!/^\w[\w.-]{0,19}$/.test(version)) { console.error("version: like v1, v2"); process.exit(1); }
+const call = async (path, init) => {
+  for (let i = 1; ; i++) {
+    const r = await fetch(`${SITE}/agent/${path}`, { ...init, headers: { ...init.headers, Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(300_000) })
+      .catch((e) => ({ ok: false, status: 0, json: async () => ({ error: e.cause?.code || e.message }) }));
+    const out = await r.json().catch(() => ({}));
+    if (r.ok) return out;
+    if (i >= 6 || (r.status && r.status < 500 && r.status !== 429)) throw new Error(`${path}: ${r.status || ""} ${out.error || ""}`);
+    await new Promise((ok) => setTimeout(ok, 2000 * i));
+  }
+};
+const tool = (name, body = {}) => call(name, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+const { slug } = await tool("get_project");      // a wrong token stops here, before any work
+// the work folder belongs to this file: another cut under the same version name starts from the beginning
+const st = statSync(src), id = createHash("sha1").update(`${SITE}|${resolve(src)}|${st.size}|${st.mtimeMs}`).digest("hex").slice(0, 8);
+const work = resolve(flag("--work") || join(homedir(), ".cache", "video-review", `${slug}-${version}-${id}`));
 const hlsDir = join(work, "hls");
 mkdirSync(hlsDir, { recursive: true });
-const G = ["--project", PROJECT, ...(ACCOUNT ? ["--account", ACCOUNT] : [])];
 
 const run = (cmd, argv, { quiet } = {}) => new Promise((ok, bad) => {
-  // graphed runs from the app folder, so it finds .graphed.json (the account) when no --account is given
-  const p = spawn(cmd, argv, { stdio: ["ignore", "pipe", "pipe"], ...(cmd === "graphed" ? { cwd: fileURLToPath(APP) } : {}) });
+  const p = spawn(cmd, argv, { stdio: ["ignore", "pipe", "pipe"] });
   let out = "", err = "";
   p.stdout.on("data", (d) => { out += d; if (!quiet) process.stdout.write(d); });
   p.stderr.on("data", (d) => { err += d; if (!quiet) process.stderr.write(d); });
+  p.on("error", (e) => bad(e.code === "ENOENT" ? new Error(`${cmd} is not installed`) : e));
   p.on("close", (code) => code === 0 ? ok(out) : bad(new Error(`${cmd} ${argv.slice(0, 3).join(" ")} … exit ${code}\n${err.slice(-1500)}`)));
 });
 const step = (m) => console.log(`\n== ${m}`);
@@ -74,6 +75,11 @@ if (!existsSync(join(hlsDir, "index.m3u8"))) {
   // write the playlist last so a killed run re-encodes instead of uploading half a stream
   writeFileSync(join(hlsDir, "index.m3u8"), readFileSync(join(hlsDir, "index.m3u8.tmp")));
 }
+const ownTranscript = flag("--transcript"), listen = as && !ownTranscript && !has("--no-transcript"), mp3 = join(work, "audio.mp3");
+if (listen && !existsSync(mp3)) {
+  await run("ffmpeg", ["-hide_banner", "-loglevel", "error", "-y", "-i", src, "-vn", "-ac", "1", "-ar", "16000", "-b:a", "32k", "-f", "mp3", `${mp3}.tmp`]);
+  renameSync(`${mp3}.tmp`, mp3);
+}
 const files = readdirSync(hlsDir).filter((f) => f === "init.mp4" || f.endsWith(".m4s") || f === "index.m3u8").sort();
 const size = files.filter((f) => f !== "index.m3u8").reduce((a, f) => a + statSync(join(hlsDir, f)).size, 0);
 
@@ -81,63 +87,36 @@ const size = files.filter((f) => f !== "index.m3u8").reduce((a, f) => a + statSy
 const doneLog = join(work, "uploaded.txt");
 const done = new Set(existsSync(doneLog) ? readFileSync(doneLog, "utf8").split("\n").filter(Boolean) : []);
 const todo = files.filter((f) => !done.has(f));
-step(`upload ${todo.length} of ${files.length} files (${(size / 1e9).toFixed(2)} GB) to ${HLS}`);
+step(`upload ${todo.length} of ${files.length} files (${(size / 1e9).toFixed(2)} GB)`);
+const put = async (name, data) => {
+  if (data.length > 90e6) throw new Error(`${name} is ${Math.round(data.length / 1e6)} MB and one file may have 90 MB. Export the video at a lower bitrate (or as something other than H.264, then this script encodes it).`);
+  await call(`version/${version}/${name}`, { method: "PUT", body: data });
+};
 let n = 0;
 async function upload(f) {
-  for (let a = 1; ; a++) {
-    try {
-      await run("graphed", ["storage", "upload", join(hlsDir, f), HLS + f, ...G,
-        "--content-type", f.endsWith(".m3u8") ? "application/vnd.apple.mpegurl" : "video/mp4"], { quiet: true });
-      appendFileSync(doneLog, f + "\n");
-      if (++n % 20 === 0 || n === todo.length) console.log(`  ${n}/${todo.length}`);
-      return;
-    } catch (e) { if (a >= 4) throw e; await new Promise((r) => setTimeout(r, 2000 * a)); }
-  }
+  await put(`hls/${f}`, readFileSync(join(hlsDir, f)));
+  appendFileSync(doneLog, f + "\n");
+  if (++n % 20 === 0 || n === todo.length) console.log(`  ${n}/${todo.length}`);
 }
 const queue = [...todo];
 await Promise.all(Array.from({ length: 6 }, async () => { while (queue.length) await upload(queue.shift()); }));
 
-// ---------- 3. transcript ----------
-const outT = join(work, "transcript.json");
-if (!has("--no-transcript") && !existsSync(outT)) {
-  let raw;
-  if (flag("--transcript")) raw = JSON.parse(readFileSync(flag("--transcript"), "utf8"));
-  else {
-    if (!as) throw new Error("no audio stream: use --no-transcript");
-    const rawFile = join(work, "transcription.raw.json");
-    if (!existsSync(rawFile)) {
-      step(`transcribe ${duration.toFixed(0)} s with graphed:transcription (~${Math.ceil(duration * 0.14375)} credits)`);
-      const mp3 = join(work, "audio.mp3");
-      if (!existsSync(mp3)) await run("ffmpeg", ["-hide_banner", "-loglevel", "error", "-y", "-i", src, "-vn", "-ac", "1", "-ar", "16000", "-b:a", "64k", mp3]);
-      await run("graphed", ["storage", "upload", mp3, `videos/${slug}/audio.mp3`, ...G, "--content-type", "audio/mpeg"], { quiet: true });
-      const url = (await run("graphed", ["storage", "url", `videos/${slug}/audio.mp3`, ...G, "--expires-in", "3600"], { quiet: true })).trim().split("\n").pop();
-      writeFileSync(join(work, "tx-body.json"), JSON.stringify({ url, language: flag("--language") || "en" }));
-      await run("graphed", ["tools", "run", "graphed:transcription", "--body-file", join(work, "tx-body.json"), ...G, "--wait", "--timeout", "3600", "--out", rawFile], { quiet: true });
-    }
-    raw = JSON.parse(readFileSync(rawFile, "utf8"));
-  }
-  const names = (flag("--speakers") || "").split(",").map((x) => x.trim()).filter(Boolean);
-  writeFileSync(outT, JSON.stringify(toWords(raw, duration, { names })));
-}
-
-// ---------- 4. register ----------
-step("register");
-const meta = { slug, title, version, hls_prefix: HLS, duration, size, file: basename(src).replace(/\.[^.]+$/, "") + ".mp4" };
-writeFileSync(join(work, "meta.json"), JSON.stringify(meta, null, 2));
-const VP = `videos/${slug}/${version}/`;
-for (const [file, key] of [[join(work, "meta.json"), VP + "meta.json"], [join(work, "meta.json"), `videos/${slug}/meta.json`], ...(existsSync(outT) ? [[outT, VP + "transcript.json"]] : [])])
-  await run("graphed", ["storage", "upload", file, key, ...G, "--content-type", "application/json"], { quiet: true });
-const token = flag("--token") || process.env.AVE_TOKEN;
-if (token) {
-  if (!SITE) { console.error("pass --site <app url> (or AVE_SITE) to publish with --token"); process.exit(1); }
-  const r = await fetch(`${SITE}/agent/publish_version`, { method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-    body: JSON.stringify({ version, changes: flag("--changes"), ...(flag("--title") ? { title } : {}) }) });
-  const out = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(`publish_version: ${r.status} ${out.error || ""}`);
-  console.log(`published ${version}: ${out.review_url}`);
-} else {
-  const extra = flag("--changes") ? ["--changes", flag("--changes")] : [];
-  await run("graphed", ["exec", ...G, "--timeout", "300", "--", "node", "cli.mjs", "register", slug, ...(flag("--title") ? ["--title", title] : []), ...extra]);
-}
-console.log(`\nDone. Open ${SITE || "<app url>"}/p/${slug}/ (private). Turn on a share link from the project list.`);
+// ---------- 3. publish ----------
+step("publish");
+const names = (flag("--speakers") || "").split(",").map((x) => x.trim()).filter(Boolean);
+await put("meta.json", Buffer.from(JSON.stringify({ duration, size, file: basename(src).replace(/\.[^.]+$/, "") + ".mp4" })));
+// always sent: a version published again must not keep the old words
+await put("transcript.json", Buffer.from(ownTranscript ? readFileSync(ownTranscript) : "null"));
+if (listen) await put("audio.mp3", readFileSync(mp3));
+const out = await tool("publish_version", { version, changes: flag("--changes"), title: flag("--title"), speakers: names, ...(listen && { transcribe: true }) });
+console.log(`published ${version}: ${out.review_url} (private; turn on a share link from the project list)`);
 console.log(`Work files (safe to delete): ${work}`);
+if (listen) {
+  process.stdout.write("transcribing (you may stop waiting, the app goes on)");
+  for (;;) {
+    await new Promise((ok) => setTimeout(ok, 10_000));
+    const t = (await tool("get_project")).transcript;
+    if (!["queued", "working"].includes(t?.status)) { console.log(t?.status === "failed" ? `\ntranscript failed: ${t.error}` : "\ntranscript done"); process.exitCode = t?.status === "failed" ? 1 : 0; break; }
+    process.stdout.write(".");
+  }
+}

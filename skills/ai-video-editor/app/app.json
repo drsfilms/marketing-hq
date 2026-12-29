@@ -1,0 +1,13 @@
+{
+  "slug": "ai-video-editor",
+  "name": "AI Video Editor",
+  "port": 3000,
+  "health": "/health",
+  "busy": "/api/busy",
+  "size": "standard-1",
+  "env": ["DATABASE_URL"],
+  "required": ["DATABASE_URL"],
+  "files": true,
+  "sandbox": "standard-4",
+  "publicPaths": ["^/public/.*$", "^/agent(/.*)?$"]
+}

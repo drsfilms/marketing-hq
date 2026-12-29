@@ -1,20 +1,18 @@
 // Agent side of the app.
-//   1. /agent/*  per-project bearer token (graphed.yaml makes /agent/ public; this file checks the token)
+//   1. /agent/*  per-project bearer token (app.json makes /agent/ public; this file checks the token)
 //      REST:  POST /agent/<tool> {json args}     GET /agent/tools
 //      MCP:   POST /agent/mcp  (JSON-RPC, streamable HTTP, plain JSON replies, no sessions)
 //      Both run the same TOOLS table below.
+//      Files:  PUT /agent/upload/<source>/<part>, GET /agent/file/<source>[/audio]  signed links, one hour, no token
+//              PUT /agent/version/<version>/<file>  a finished video, for scripts/add-video.mjs (token)
 //   2. "@agent ..." comments -> agent_tasks rows that an agent claims, works and answers.
 //   3. Background worker: transcribe every uploaded source (one mic = one speaker = the source label).
-import { spawn, execFile } from "node:child_process";
-import { promisify } from "node:util";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { readFileSync, rmSync, statSync } from "node:fs";
-import { PutObjectCommand } from "@aws-sdk/client-s3";
-import { Graphed } from "@graphed-inc/sdk";
-import { db, s3, Bucket, signGet, getText, newToken, exportList, upsertProject, SITE, setSite, PART_SIZE, createMultipart, signPart, completeMultipart,
-  listParts, removeSource, retireCuts, sourceAudioKey, withVerified, RUNNER, IS_LEAD } from "./lib.mjs";
+import { readFileSync } from "node:fs";
+import * as files from "@app/client/files";
+import { db, getText, newToken, exportList, upsertProject, SITE, setSite, signLink, linkIsGood, startSource, storePart, storedParts, partBytes, finishSource,
+  removeSource, retireCuts, sourceAudioKey, spent, RUNNER, IS_LEAD } from "./lib.mjs";
 import { toWords, mergeSources } from "./words.mjs";
+import { speech } from "./speech.mjs";
 import { projectSources, normalizeEdit, planChunks, queueRender, syncSources, CHUNK_S } from "./render.mjs";
 
 export const AGENT = "Agent";
@@ -105,21 +103,33 @@ async function addComment(p, { t_ms, t_end_ms, body, parent_id, author }) {
 
 // Make a new review version live from storage: videos/<slug>/<version>/{meta.json, hls/index.m3u8, transcript.json}
 // (scripts/add-video.mjs uploads those). Keeps title, chapters, share link and comments.
-export async function publishVersion(slug, { version, title, changes, by }) {
+// transcribe: its sound (videos/<slug>/<version>/audio.mp3) is transcribed afterwards, `speakers` names the people in it.
+export async function publishVersion(slug, { version, title, changes, by, transcribe, speakers }) {
   if (!/^[\w.-]{1,20}$/.test(version || "")) throw new Error("version like v2 required");
   const prefix = `videos/${slug}/${version}/`;
   let meta = {};
   try { meta = JSON.parse(await getText(prefix + "meta.json")); } catch { /* optional */ }
   let playlist;
   try { playlist = await getText(prefix + "hls/index.m3u8"); }
-  catch { throw new Error(`no ${prefix}hls/index.m3u8 in storage: run scripts/add-video.mjs first`); }
+  catch { throw new Error(`no ${prefix}hls/index.m3u8 in storage: scripts/add-video.mjs uploads it`); }
   let transcript = null;
   try { transcript = JSON.parse(await getText(prefix + "transcript.json")); } catch { /* no transcript */ }
   const { rows: [cur] } = await db.query(`select title from projects where slug = $1`, [slug]);
+  const names = (Array.isArray(speakers) ? speakers : []).map((x) => String(x).trim().slice(0, 80)).filter(Boolean).slice(0, 20);
+  transcript &&= toWords(transcript, meta.duration, { names });      // the uploader's own transcript, as it is or as {segments: [...]}
   await retireCuts(slug, version);   // the same version name again: its cuts point into the old transcript
   await upsertProject({ ...meta, slug, version, title: title || cur?.title || meta.title || slug, hls_prefix: prefix + "hls/", playlist, transcript });
   await db.query(`insert into versions (project, version, changes, by) values ($1,$2,$3,$4)`, [slug, version, changes || null, by || null]);
-  return { version, review_url: `${SITE}/p/${slug}/`, words: transcript?.words?.length || 0 };
+  if (transcribe && !transcript) await db.query(`insert into jobs (kind, project, ref) values ('version_tx', $1, $2)`,
+    [slug, JSON.stringify({ version, speakers: names })]);
+  return { version, review_url: `${SITE}/p/${slug}/`, words: transcript?.words?.length || 0, transcript: transcribe && !transcript ? "queued" : transcript ? "done" : "none" };
+}
+
+// The transcript of a version that add-video.mjs published: { status: queued | working | done | failed, error } or null.
+export async function versionTranscript(slug, version) {
+  const { rows } = await db.query(`select status, error, ref from jobs where project = $1 and kind = 'version_tx' order by id desc limit 10`, [slug]);
+  const j = rows.find((r) => JSON.parse(r.ref).version === version);
+  return j ? { status: j.status, error: j.error } : null;
 }
 
 // ---------- the tool table: REST and MCP both call these ----------
@@ -137,6 +147,7 @@ export const TOOLS = [
       const [{ open }] = (await db.query(`select count(*)::int as open from comments where asset = $1 and parent_id is null and not resolved`, [p.slug])).rows;
       const tasks = (await db.query(`select status, count(*)::int as n from agent_tasks where project = $1 group by status`, [p.slug])).rows;
       return { slug: p.slug, title: p.title, version: p.has_edit ? p.version : null, review_url: `${SITE}/p/${p.slug}/`,
+        transcript: !p.has_edit ? null : p.transcript?.words?.length ? { status: "done" } : await versionTranscript(p.slug, p.version) || { status: "none" },
         share_url: p.share_on ? `${SITE}/public/${p.share_token}/` : null, versions, sources, open_comments: open,
         tasks: Object.fromEntries(tasks.map((t) => [t.status, t.n])) };
     } },
@@ -171,7 +182,7 @@ export const TOOLS = [
       const s = (await db.query(`select * from sources where id = $1 and project = $2`, [a.source_id, p.slug])).rows[0];
       if (!s) throw new Error("no such source");
       if (s.status !== "ready") throw new Error("upload not finished");
-      return { id: s.id, label: s.label, file_name: s.file_name, size: Number(s.size), url: await signGet(s.key), audio_url: s.tx_status === "done" ? await signGet(`videos/${p.slug}/sources/${s.id}-audio.mp3`).catch(() => null) : null };
+      return { id: s.id, label: s.label, file_name: s.file_name, size: Number(s.size), url: await signLink(`/agent/file/${s.id}`), audio_url: s.tx_status === "done" ? await signLink(`/agent/file/${s.id}/audio`) : null };
     } },
   { name: "list_tasks", description: "The @agent queue. kind comment: a reviewer asked for a change (the comment, its time range, the transcript words in that range). kind first_cut: the owner's brief for the first edit from the sources (guide section 7). status queued (default), working, done, failed or all.",
     input: S({ status: { type: "string", enum: ["queued", "working", "done", "failed", "all"] } }), run: async (p, a) => {
@@ -233,36 +244,25 @@ export const TOOLS = [
   { name: "add_source", description: "Start uploading a raw source file (camera, mic, screen) from your machine: returns the source id, the part size and signed PUT URLs for the first parts. PUT each part's bytes, then complete_source. scripts/upload-sources.mjs does all of it.",
     input: S({ file_name: str("file name"), size: int("bytes"), label: str("who/what it is, e.g. 'Sam mic' or 'Wide camera'"), content_type: str("MIME type") }, ["file_name", "size"]),
     run: async (p, a) => {
-      const size = Number(a.size), name = String(a.file_name || "").slice(0, 200);
-      if (!name || !(size > 0)) throw new Error("file_name and size required");
-      const label = (a.label?.trim() || name.replace(/\.[^.]+$/, "")).slice(0, 120);
-      const { rows: [row] } = await db.query(`insert into sources (project, label, file_name, content_type, size, key) values ($1,$2,$3,$4,$5,'') returning id`,
-        [p.slug, label, name, a.content_type || null, size]);
-      const key = `videos/${p.slug}/sources/${row.id}-${name.replace(/[^\w.-]+/g, "_").slice(-120)}`;
-      const uploadId = await createMultipart(key, a.content_type);
-      await db.query(`update sources set key = $2, upload_id = $3 where id = $1`, [row.id, key, uploadId]);
-      const parts = Math.ceil(size / PART_SIZE), urls = {};
-      for (let n = 1; n <= Math.min(parts, 20); n++) urls[n] = await signPart(key, uploadId, n);
-      return { source_id: row.id, label, part_size: PART_SIZE, parts, urls };
+      const s = await startSource(p.slug, a);
+      return { source_id: s.id, label: s.label, part_size: s.part_size, parts: s.parts, urls: await partLinks(s.id, Array.from({ length: Math.min(s.parts, 20) }, (_, i) => i + 1)) };
     } },
   { name: "source_parts", description: "More signed PUT URLs for an upload started with add_source (up to 50 part numbers per call), and the part numbers already uploaded (to resume).",
     input: S({ source_id: int("source id"), parts: { type: "array", items: { type: "integer" } } }, ["source_id", "parts"]),
     run: async (p, a) => {
       const { rows: [s] } = await db.query(`select * from sources where id = $1 and project = $2`, [a.source_id, p.slug]);
       if (!s || s.status !== "uploading") throw new Error("no upload in progress for that source");
-      const urls = {};
-      for (const n of (a.parts || []).map(Number).filter((n) => n >= 1 && n <= 10000).slice(0, 50)) urls[n] = await signPart(s.key, s.upload_id, n);
-      const done = (await listParts(s.key, s.upload_id)).map((x) => ({ n: x.PartNumber, size: x.Size }));
-      return { urls, uploaded: done, size: Number(s.size), part_size: PART_SIZE, file_name: s.file_name, label: s.label };
+      const wanted = (a.parts || []).map(Number).filter((n) => n >= 1 && partBytes(s, n) > 0).slice(0, 50);
+      return { urls: await partLinks(s.id, wanted), uploaded: (await storedParts(s)).map((x) => ({ n: x.part, size: x.size })),
+        size: Number(s.size), part_size: files.PART, file_name: s.file_name, label: s.label };
     } },
-  { name: "complete_source", description: "Finish an upload: joins the parts, marks the source ready and queues its transcription (about 0.144 credits per second of audio).",
+  { name: "complete_source", description: "Finish an upload: joins the parts, marks the source ready and queues its transcription, which costs money: about $0.06 to $0.10 an hour of sound, up to $0.22 when a backup service has to do it. Ask the user before you upload.",
     input: S({ source_id: int("source id") }, ["source_id"]),
     run: async (p, a) => {
       const { rows: [s] } = await db.query(`select * from sources where id = $1 and project = $2`, [a.source_id, p.slug]);
       if (!s) throw new Error("no such source");
       if (s.status === "ready") return { ok: true };
-      const bytes = await completeMultipart(s.key, s.upload_id);
-      await db.query(`update sources set status = 'ready', upload_id = null where id = $1`, [s.id]);
+      const bytes = await finishSource(s);
       await queueSourceTranscript({ ...s, status: "ready" });
       return { ok: true, bytes };
     } },
@@ -297,31 +297,48 @@ export const TOOLS = [
       const { rows: [j] } = await db.query(`insert into jobs (kind, project, ref) values ('sync', $1, $1) returning id`, [p.slug]);
       return { ok: true, job_id: j.id };
     } },
-  { name: "render", description: "Render the saved draft edit in the cloud (ffmpeg on parallel Modal sandboxes, 30 s chunks; chunks that did not change since an earlier render are reused) and publish it as a new review version when done. Poll render_status.",
+  { name: "render", description: "Render the saved draft edit in the cloud (ffmpeg in several sandboxes at once, 30 s chunks; chunks that did not change since an earlier render are reused) and publish it as a new review version when done. Poll render_status.",
     input: S({ version: str("e.g. v2 (default: next number)"), changes: str("one paragraph: what changed in this cut") }),
     run: async (p, a) => {
       const { rows: [d] } = await db.query(`select edit_draft from projects where slug = $1`, [p.slug]);
       if (!d?.edit_draft) throw new Error("no draft edit: save_edit first");
       return queueRender(p.slug, { edit: d.edit_draft, version: a.version, changes: a.changes, by: AGENT });
     } },
-  { name: "render_status", description: "A render's progress: status (queued, rendering, done, failed), chunks total / reused / done, error, timings and cost. Default: the latest render.",
+  { name: "render_status", description: "A render's progress: status (queued, rendering, done, failed), chunks total / reused / done, error, timings and an estimate of the cost in dollars. Default: the latest render.",
     input: S({ render_id: int("render id from render") }), run: async (p, a) => {
       const { rows: [r] } = await db.query(`select id, version, status, chunks_total, chunks_cached, chunks_done, error, stats, created_at, started_at, finished_at
         from renders where project = $1 ${a.render_id ? "and id = $2" : ""} order by id desc limit 1`, a.render_id ? [p.slug, a.render_id] : [p.slug]);
       if (!r) throw new Error("no render yet");
       return { ...r, review_url: r.status === "done" ? `${SITE}/p/${p.slug}/` : null };
     } },
-  { name: "publish_version", description: "Make a new review version live. Upload it first with scripts/add-video.mjs (it puts videos/<slug>/<version>/ in storage and calls this for you when given --token). Keeps title, share link and comments; old comments keep their old timecodes.",
-    input: S({ version: str("e.g. v2"), changes: str("one paragraph: what changed in this cut"), title: str("optional new title") }, ["version"]),
+  { name: "publish_version", description: "Make a new review version live. scripts/add-video.mjs uploads the video and calls this for you. Keeps title, share link and comments; old comments keep their old timecodes.",
+    input: S({ version: str("e.g. v2"), changes: str("one paragraph: what changed in this cut"), title: str("optional new title"),
+      transcribe: { type: "boolean", description: "transcribe its sound afterwards (costs money, see complete_source); get_project shows when it is done" }, speakers: { type: "array", items: { type: "string" }, description: "names of the people, in the order they first speak" } }, ["version"]),
     run: async (p, a) => publishVersion(p.slug, { ...a, by: AGENT }) },
 ];
 
 // ---------- HTTP: REST + MCP ----------
 const send = (res, code, obj) => { res.writeHead(code, { "Content-Type": "application/json", "Cache-Control": "no-store" }); res.end(JSON.stringify(obj)); };
 const SERVER_INFO = { name: "ai-video-editor", version: "1.0.0" };
-const INSTRUCTIONS = "AI Video Editor: one video project. Call get_guide first (rules, tools, workflows), then get_project. Work the @agent queue with list_tasks -> claim_task -> edit (tesseract-video skill) -> scripts/add-video.mjs --token -> complete_task. A first_cut task is the owner's brief for the first edit from the sources (guide section 7).";
+const INSTRUCTIONS = "AI Video Editor: one video project. Call get_guide first (rules, tools, workflows), then get_project. Work the @agent queue with list_tasks -> claim_task -> change the edit -> save_edit -> render -> complete_task. A first_cut task is the owner's brief for the first edit from the sources (guide section 7).";
 
-export async function agentRoute(req, res, path, readBody) {
+const partLinks = async (id, numbers) => Object.fromEntries(await Promise.all(numbers.map(async (n) => [n, await signLink(`/agent/upload/${id}/${n}`)])));
+
+const VERSION_FILES = /^(meta\.json|transcript\.json|audio\.mp3|hls\/(index\.m3u8|init\.mp4|seg_\d{4,6}\.m4s))$/;
+export async function agentRoute(req, res, path, { readBody, readBytes, sendFile }) {
+  let m;
+  if ((m = path.match(/^\/agent\/(upload|file)\/(\d{1,9})(?:\/(\d{1,5}|audio))?$/))) {      // signed links
+    if (!(await linkIsGood(path, new URL(req.url, "http://x").searchParams))) return send(res, 403, { error: "This link has expired. Ask for a new one." });
+    const { rows: [s] } = await db.query(`select * from sources where id = $1`, [Number(m[2])]);
+    if (!s) return send(res, 404, { error: "no such source" });
+    if (m[1] === "file" && req.method === "GET") return sendFile(req, res, m[3] ? sourceAudioKey(s) : s.key, m[3] ? null : s.file_name);
+    if (m[1] === "upload" && req.method === "PUT") {
+      try { await storePart(s, Number(m[3]), await readBytes(req, files.PART)); return send(res, 200, { ok: true }); }
+      catch (e) { return send(res, 409, { error: e.message }); }
+    }
+    return send(res, 405, { error: "method not allowed" });
+  }
+  if ((m = path.match(/^\/agent\/scripts\/((?:add-video|upload-sources)\.mjs)$/))) { res.writeHead(200, { "Content-Type": "text/javascript; charset=utf-8" }); return res.end(readFileSync(new URL(`./scripts/${m[1]}`, import.meta.url))); }
   const p = await projectForToken(req);
   if (!p) return send(res, 401, { error: "Send Authorization: Bearer <agent token>. Get the token from Copy for agent on the project page." });
   setSite(req);
@@ -341,6 +358,12 @@ export async function agentRoute(req, res, path, readBody) {
     return send(res, 200, { project: p.slug, tools: TOOLS.map((t) => ({ name: t.name, description: t.description, input: t.input })),
       usage: "POST /agent/<tool> with a JSON body; MCP at POST /agent/mcp; guide: GET /agent/guide" });
   if (path === "/agent/guide") { res.writeHead(200, { "Content-Type": "text/markdown; charset=utf-8" }); return res.end(guide()); }
+  if ((m = path.match(/^\/agent\/version\/([\w.-]{1,20})\/(.+)$/))) {
+    if (req.method !== "PUT" || m[1].startsWith(".") || ["sources", "renders"].includes(m[1]) || !VERSION_FILES.test(m[2])) return send(res, 400, { error: "PUT /agent/version/<version>/<file>: see scripts/add-video.mjs for the files" });
+    const key = `videos/${p.slug}/${m[1]}/${m[2]}`;
+    await files.put(key, await readBytes(req, 95e6), /\.(m4s|mp4)$/.test(key) ? "video/mp4" : files.typeOf(key));
+    return send(res, 200, { ok: true });
+  }
   const tool = TOOLS.find((t) => `/agent/${t.name}` === path);
   if (!tool) return send(res, 404, { error: "no such tool; GET /agent/tools lists them" });
   try {
@@ -379,71 +402,33 @@ export async function queueSourceTranscript(s) {
   await db.query(`insert into jobs (kind, project, ref) values ('source_tx', $1, $2)`, [s.project, String(s.id)]);
 }
 
-const run = (cmd, args) => new Promise((ok, bad) => {
-  const p = spawn(cmd, args, { stdio: ["ignore", "ignore", "pipe"] }); let err = "";
-  p.stderr.on("data", (d) => { err = (err + d).slice(-3000); });
-  p.on("error", bad);
-  p.on("close", (c) => c === 0 ? ok() : bad(new Error(err.trim().split("\n").slice(-3).join(" ") || `${cmd} exit ${c}`)));
-});
-
-// Seconds of sound in a file or behind a link: the first audio stream, or (unless trackOnly) the whole file when
-// the stream has no length of its own. null = not known.
-const execFileP = promisify(execFile);
-async function audioSeconds(input, { trackOnly = false } = {}) {
-  for (let i = 0; i < 2; i++) {
-    try {
-      const raw = JSON.parse((await execFileP("ffprobe", ["-v", "error", "-select_streams", "a:0", "-show_entries", "stream=duration:format=duration", "-of", "json", input],
-        { maxBuffer: 4e6 })).stdout);
-      const s = Number(raw.streams?.[0]?.duration), f = Number(raw.format?.duration);
-      return s > 0 ? s : !trackOnly && f > 0 ? f : null;
-    } catch { /* one more try */ }
-  }
-  return null;
-}
-// The audio made from a source is short when it misses more than 2 s (or 0.5 %) of the source's sound.
-export const audioShort = (got, want) => got != null && want != null && got < want - Math.max(2, want * 0.005);
-
-let graphed;
 async function transcribeSource(job) {
-  const { rows: [s] } = await db.query(`select * from sources where id = $1`, [Number(job.ref)]);
+  const { rows: [s] } = await db.query(`select s.*, p.language from sources s join projects p on p.slug = s.project where s.id = $1`, [Number(job.ref)]);
   if (!s || s.status !== "ready") return;
   await db.query(`update sources set tx_status = 'working', tx_error = null where id = $1`, [s.id]);
-  const mp3 = join(tmpdir(), `src-${s.id}-${Date.now()}.mp3`);
-  try {
-    // mono 16 kHz 32k MP3: speech only, ~14 MB per hour (one PutObject stays under the 64 MiB gateway limit up to ~4 h)
-    // ffmpeg reads the source through a size-checked local link (lib.mjs withVerified): every byte it asks for comes
-    // whole from storage, or this throws and no transcript is made or paid for. The stored size must also equal the
-    // uploaded size.
-    let want = null;
-    try {
-      await withVerified(s.key, { size: s.size }, async (url) => {
-        want = await audioSeconds(url, { trackOnly: true });
-        await run("ffmpeg", ["-hide_banner", "-loglevel", "error", "-y", "-i", url, "-vn", "-ac", "1", "-ar", "16000", "-b:a", "32k", mp3]);
-      });
-    } catch (e) {
-      if (/does not contain any stream|matches no streams|Output file is empty/i.test(e.message)) {
-        await db.query(`update sources set tx_status = 'skipped', tx_error = 'no audio track' where id = $1`, [s.id]); return;
-      }
-      throw e;
-    }
-    // Second gate, when the source states its sound track's own length (MP4, MOV, WAV, ...; WebM and MKV state only
-    // the file's length, which says nothing about the track): the audio must be as long as that track. Every byte
-    // was read, so a short result means a damaged file. It is refused, not transcribed short.
-    const got = await audioSeconds(mp3);
-    if (audioShort(got, want)) throw new Error(`the audio came out ${got.toFixed(1)} s long, the source's sound track is ${want.toFixed(1)} s. The file may be damaged: export it again and upload it again.`);
-    const key = sourceAudioKey(s);
-    await s3.send(new PutObjectCommand({ Bucket, Key: key, Body: readFileSync(mp3), ContentType: "audio/mpeg", ContentLength: statSync(mp3).size }));
-    graphed ||= new Graphed();
-    // Graphed Tools sometimes answers a good request with 502/503: retry those (Nov 2026)
-    let raw;
-    for (let i = 1; ; i++) {
-      try { raw = await graphed.tools.run("graphed:transcription", { url: await signGet(key), language: "en" }, { timeoutSeconds: 3600, downloadTimeoutMs: 600000 }); break; }
-      catch (e) { if (i >= 4 || !/50[234]|ECONNRESET|fetch failed/i.test(String(e.message))) throw e; await new Promise((r) => setTimeout(r, 5000 * i)); }
-    }
-    const { rows: [cur] } = await db.query(`select label from sources where id = $1`, [s.id]);
-    const tr = toWords(raw, raw.duration_seconds, { speaker: cur?.label || s.label });
-    await db.query(`update sources set tx_status = 'done', transcript = $2, tx_words = $3 where id = $1`, [s.id, JSON.stringify(tr), tr.words.length]);
-  } finally { rmSync(mp3, { force: true }); }
+  const book = (usd) => Promise.all([spent(s.project, "transcript", s.file_name, usd), db.query(`update sources set tx_usd = coalesce(tx_usd, 0) + $2 where id = $1`, [s.id, usd])]);
+  let r;
+  try { r = await speech({ key: s.key, size: s.size, audioKey: sourceAudioKey(s), job: `source-${s.id}-${job.id}`, language: s.language }); }
+  catch (e) { await book(e.spent || 0); throw e; }
+  if (!r) { await db.query(`update sources set tx_status = 'skipped', tx_error = 'no audio track' where id = $1`, [s.id]); return; }
+  await book(r.usd);
+  const { rows: [cur] } = await db.query(`select label from sources where id = $1`, [s.id]);
+  const tr = toWords({ segments: [{ words: r.words }] }, r.seconds, { speaker: cur?.label || s.label });
+  await db.query(`update sources set tx_status = 'done', transcript = $2, tx_words = $3 where id = $1`, [s.id, JSON.stringify(tr), tr.words.length]);
+}
+
+async function transcribeVersion(job) {
+  const { version, speakers } = JSON.parse(job.ref), dir = `videos/${job.project}/${version}/`;
+  const { rows: [p] } = await db.query(`select language from projects where slug = $1`, [job.project]);
+  if (!p) return;
+  let r;
+  try { r = await speech({ key: `${dir}audio.mp3`, audioKey: `${dir}speech.mp3`, job: `version-${job.project}-${version}-${job.id}`, language: p.language, speakers: speakers.length !== 1 }); }
+  catch (e) { await spent(job.project, "transcript", version, e.spent || 0); throw e; }
+  if (!r) throw new Error("the video has no sound");
+  await spent(job.project, "transcript", version, r.usd);
+  const tr = toWords({ segments: [{ words: r.words }] }, r.seconds, speakers.length === 1 ? { speaker: speakers[0] } : { names: speakers });
+  await files.put(`${dir}transcript.json`, Buffer.from(JSON.stringify(tr)));
+  await db.query(`update projects set transcript = $3, updated_at = now() where slug = $1 and version = $2`, [job.project, version, JSON.stringify(tr)]);
 }
 
 export async function startWorker() {
@@ -458,6 +443,7 @@ export async function startWorker() {
         where id = (select id from jobs where status = 'queued' order by id for update skip locked limit 1) and ${IS_LEAD} returning *`, [RUNNER]));
       if (!job) return;
       if (job.kind === "source_tx") await transcribeSource(job);
+      if (job.kind === "version_tx") await transcribeVersion(job);
       if (job.kind === "sync") await syncSources(job.project);
       await db.query(`update jobs set status = 'done', finished_at = now() where id = $1`, [job.id]);
     } catch (e) {

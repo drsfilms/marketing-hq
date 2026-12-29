@@ -1,20 +1,22 @@
 // AI Video Editor: many projects (one video each), each with its own transcript, comments and script cuts.
 //
-// Private (Graphed login at the gateway):
+// Private (the login is in front of the app, Cloudflare Access):
 //   GET  /                              project list (home.html)
 //   GET  /api/projects                  list with comment / cut counts and share links
-//   PATCH /api/projects/:slug           {title?, chapters?, inserts?}
+//   PATCH /api/projects/:slug           {title?, chapters?, inserts?, language?}
 //   POST /api/projects/:slug/share      {on: bool} or {rotate: true}
 //   GET|POST|DELETE /api/projects/:slug/first-cut   the brief for the agent's first edit (POST {goal, format, length, notes, by})
 //   DELETE /api/projects/:slug          drops the project, its comments + cuts and its storage objects
+//   GET  /api/spending?days=30          what transcripts and renders cost, by project
+//   GET  /api/busy                      {busy}: work is going on, do not put the app to sleep
 //   /p/:slug[/...]                      review page + project API (below)
 //
-// Public (graphed.yaml public.paths ^/public/): only a project with sharing on, by its share token
+// Public (app.json publicPaths ^/public/): only a project with sharing on, by its share token
 //   /public/:token[/...]                review page + project API (below)
 //
 // Project API, under either prefix:
 //   GET  /                     review page (index.html)
-//   GET  /hls/<file>           index.m3u8 from Postgres, segments 302 -> presigned storage URL
+//   GET  /hls/<file>           index.m3u8 from Postgres, segments from storage
 //   GET  /api/project          title, duration, chapters, inserts, segment count
 //   GET  /api/transcript       words
 //   GET|POST /api/comments, PATCH|DELETE /api/comments/:id
@@ -22,18 +24,21 @@
 //   GET  /api/segments, GET /api/export.md|csv
 import http from "node:http";
 import { readFileSync } from "node:fs";
-import { db, migrate, signGet, delKeys, projectKeys, removeSource, isCloudRender, takeLead, newToken, segmentsOf, tc, cutInfo, exportList, PART_SIZE, createMultipart,
-  signPart, completeMultipart, SLUG, newVideoPrompt, projectPrompt, setSite } from "./lib.mjs";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
+import * as files from "@app/client/files";
+import { db, migrate, delKeys, projectKeys, removeSource, isCloudRender, takeLead, newToken, segmentsOf, exportList, cutInfo, SLUG, projectPrompt, setSite,
+  startSource, storePart, storedParts, finishSource, spending } from "./lib.mjs";
 import { startRenderWorker } from "./render.mjs";
 import { guide } from "./agent.mjs";
-import { agentRoute, startWorker, taskForComment, queueSourceTranscript, agentToken, requestFirstCut, firstCutState } from "./agent.mjs";
+import { agentRoute, startWorker, versionTranscript, taskForComment, queueSourceTranscript, agentToken, requestFirstCut, firstCutState } from "./agent.mjs";
 
 const PORT = Number(process.env.PORT || 3000);
 const file = (n) => readFileSync(new URL(n, import.meta.url), "utf8");
 await migrate();
-// AVE_WORKERS=off (smoke.mjs): pages and API only. That process takes no background work and leaves work in
+// NO_WORKER=1 (smoke.mjs): pages and API only. That process takes no background work and leaves work in
 // progress alone, so a check can run next to the live app.
-if (process.env.AVE_WORKERS !== "off") { await takeLead(); await startWorker(); startRenderWorker(); }
+if (!process.env.NO_WORKER) { await takeLead(); await startWorker(); startRenderWorker(); }
 
 // ---------- project cache (playlist + transcript are big; load once per updated_at) ----------
 const cache = new Map();
@@ -66,6 +71,25 @@ const readBody = (req) => new Promise((ok, bad) => {
   req.on("data", (c) => { s += c; if (s.length > 2e6) bad(new Error("too big")); });
   req.on("end", () => { try { ok(s ? JSON.parse(s) : {}); } catch (e) { bad(e); } });
 });
+const readBytes = async (req, max) => {
+  const all = []; let n = 0;
+  for await (const c of req) { n += c.length; if (n > max) throw new Error("too big"); all.push(c); }
+  return Buffer.concat(all);
+};
+// A stored file, whole or the byte range a player asks for. `name`: what a browser saves it as.
+async function sendFile(req, res, key, name, type) {
+  const r = await files.open(key, { range: req.headers.range });
+  if (!r) return json(res, 404, { error: "this file is not in storage" });
+  const head = { "Cache-Control": "private, max-age=3600", "Accept-Ranges": "bytes", "Content-Type": type || r.headers.get("content-type") || "application/octet-stream" };
+  for (const h of ["content-length", "content-range"]) if (r.headers.get(h)) head[h] = r.headers.get(h);
+  // an uploaded file is only ever shown as sound, a picture or a video, never as a page of this site
+  if (!/^(video|audio|image\/(png|jpeg|webp|gif))/.test(head["Content-Type"])) head["Content-Type"] = "application/octet-stream";
+  head["X-Content-Type-Options"] = "nosniff";
+  if (name) head["Content-Disposition"] = `inline; filename*=UTF-8''${encodeURIComponent(name)}`;
+  res.writeHead(r.status, head);
+  if (!r.body || req.method === "HEAD") { r.body?.cancel().catch(() => {}); return res.end(); }
+  await pipeline(Readable.fromWeb(r.body), res).catch(() => res.destroy());      // the player went away
+}
 const html = (res, s) => { res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" }); res.end(s); };
 const sharePath = (p) => p.share_on && p.share_token ? `/public/${p.share_token}` : null;
 
@@ -93,12 +117,12 @@ async function projectRoute(req, res, u, p, rest, base, shared) {
       return res.end(p.playlist);
     }
     if (!p.segments.includes(m[1])) return json(res, 404, { error: "no such segment" });
-    res.writeHead(302, { Location: await signGet(p.hls_prefix + m[1]), "Cache-Control": "no-store" });
-    return res.end();
+    return sendFile(req, res, p.hls_prefix + m[1], null, "video/mp4");
   }
   if (rest === "/api/project")
     return json(res, 200, { slug: p.slug, title: p.title, version: p.version, duration: p.duration, size: p.size,
       file: p.file, chapters: p.chapters, inserts: p.inserts, segments: p.segments.length, words: W.length, shared,
+      transcript: W.length || shared ? undefined : await versionTranscript(p.slug, p.version), language: shared ? undefined : p.language,
       has_edit: !!p.playlist,
       rendered: isCloudRender(p),     // chunked HLS from the cloud renderer: the browser MP4 rebuild does not apply
       render: shared ? undefined : (await db.query(`select id, version, status, chunks_total, chunks_cached, chunks_done, error, stats, finished_at
@@ -172,7 +196,7 @@ async function projectRoute(req, res, u, p, rest, base, shared) {
 // ---------- private project admin ----------
 async function listProjects() {
   const { rows } = await db.query(`
-    select p.slug, p.title, p.version, p.duration, p.share_on, p.share_token, p.created_at, p.updated_at,
+    select p.slug, p.title, p.version, p.language, p.duration, p.share_on, p.share_token, p.created_at, p.updated_at,
       p.playlist is not null as has_edit,
       (select count(*)::int from sources s where s.project = p.slug and s.status = 'ready') as sources,
       jsonb_array_length(coalesce(p.transcript->'words', '[]'::jsonb)) as words,
@@ -186,6 +210,7 @@ async function listProjects() {
   return rows.map(({ share_token, ...r }) => ({ ...r, share: r.share_on && share_token ? `/public/${share_token}` : null }));
 }
 
+const language = (v) => (/^[a-z]{2}$/.test(v || "") ? v : null);      // null: detect it
 async function adminRoute(req, res, p) {
   let m;
   if (p === "/" || p === "/index.html") return html(res, file("./home.html"));
@@ -199,13 +224,17 @@ async function adminRoute(req, res, p) {
     for (let i = 1; i < 100; i++) {
       const slug = i === 1 ? base : `${base}-${i}`;
       if (!SLUG.test(slug)) return json(res, 400, { error: "bad slug" });
-      const r = await db.query(`insert into projects (slug, title, hls_prefix, playlist) values ($1, $2, null, null)
-        on conflict (slug) do nothing returning slug`, [slug, title]);
+      const r = await db.query(`insert into projects (slug, title, hls_prefix, playlist, language) values ($1, $2, null, null, $3)
+        on conflict (slug) do nothing returning slug`, [slug, title, language(b.language)]);
       if (r.rowCount) return json(res, 200, { slug });
     }
     return json(res, 409, { error: "slug taken" });
   }
-  if (p === "/api/agent-prompt") { res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" }); return res.end(newVideoPrompt()); }
+  if (p === "/api/spending") return json(res, 200, await spending(Math.min(365, Math.max(1, Number(new URL(req.url, "http://x").searchParams.get("days")) || 30))));
+  if (p === "/api/busy") {
+    const { rows: [r] } = await db.query(`select exists (select 1 from jobs where status in ('queued','working')) or exists (select 1 from renders where status in ('queued','rendering')) as busy`);
+    return json(res, 200, r);
+  }
   if ((m = p.match(/^\/api\/projects\/([\w-]+)\/agent-token$/)) && req.method === "POST") {
     await agentToken(m[1], { rotate: true });
     return json(res, 200, { ok: true });
@@ -231,47 +260,38 @@ async function adminRoute(req, res, p) {
 
   // ---------- source files (camera angles, screen recordings, audio) ----------
   if ((m = p.match(/^\/api\/projects\/([\w-]+)\/sources$/)) && req.method === "GET") {
-    const { rows } = await db.query(`select id, label, file_name, content_type, size, status, tx_status, tx_words, tx_error, created_at
+    const { rows } = await db.query(`select id, label, file_name, content_type, size, status, tx_status, tx_words, tx_error, tx_usd, created_at
       from sources where project = $1 order by id`, [m[1]]);
     return json(res, 200, rows);
   }
   if ((m = p.match(/^\/api\/projects\/([\w-]+)\/sources$/)) && req.method === "POST") {
     const b = await readBody(req);
     if (!(await bySlug(m[1]))) return json(res, 404, { error: "no such project" });
-    const size = Number(b.size), name = String(b.file_name || "").slice(0, 200);
-    if (!name || !(size > 0)) return json(res, 400, { error: "file_name and size required" });
-    const safe = name.replace(/[^\w.-]+/g, "_").slice(-120);
-    const label = (b.label?.trim() || name.replace(/\.[^.]+$/, "")).slice(0, 120);
-    const { rows: [row] } = await db.query(`insert into sources (project, label, file_name, content_type, size, key)
-      values ($1,$2,$3,$4,$5,'') returning id`, [m[1], label, name, b.content_type || null, size]);
-    const key = `videos/${m[1]}/sources/${row.id}-${safe}`;
-    const uploadId = await createMultipart(key, b.content_type);
-    await db.query(`update sources set key = $2, upload_id = $3 where id = $1`, [row.id, key, uploadId]);
-    return json(res, 200, { id: row.id, label, part_size: PART_SIZE, parts: Math.ceil(size / PART_SIZE) });
+    try { return json(res, 200, await startSource(m[1], b)); }
+    catch (e) { return json(res, 400, { error: e.message }); }
   }
-  if ((m = p.match(/^\/api\/sources\/(\d+)(\/[a-z]+)?$/))) {
+  if ((m = p.match(/^\/api\/sources\/(\d{1,9})(\/[a-z]+)?(?:\/(\d{1,5}))?$/))) {
     const { rows: [s] } = await db.query(`select * from sources where id = $1`, [Number(m[1])]);
     if (!s) return json(res, 404, { error: "no such source" });
     const act = m[2] || "";
-    if (act === "/parts" && req.method === "POST") {        // signed PUT URLs for a batch of part numbers
+    if (act === "/parts" && req.method === "POST") {        // where to PUT each part
       if (s.status !== "uploading") return json(res, 409, { error: "upload already finished" });
       const nums = ((await readBody(req)).parts || []).map(Number).filter((n) => n >= 1 && n <= 10000).slice(0, 50);
-      const urls = {};
-      for (const n of nums) urls[n] = await signPart(s.key, s.upload_id, n);
-      return json(res, 200, { urls });
+      return json(res, 200, { urls: Object.fromEntries(nums.map((n) => [n, `/api/sources/${s.id}/parts/${n}`])), uploaded: (await storedParts(s)).map((x) => x.part) });
+    }
+    if (act === "/parts" && m[3] && req.method === "PUT") {
+      try { await storePart(s, Number(m[3]), await readBytes(req, files.PART)); return json(res, 200, { ok: true }); }
+      catch (e) { return json(res, 409, { error: e.message }); }
     }
     if (act === "/complete" && req.method === "POST") {
       if (s.status === "ready") return json(res, 200, { ok: true });
-      const bytes = await completeMultipart(s.key, s.upload_id);
-      if (bytes && bytes !== Number(s.size)) console.warn(`source ${s.id}: got ${bytes} bytes, expected ${s.size}`);
-      await db.query(`update sources set status = 'ready', upload_id = null where id = $1`, [s.id]);
+      const bytes = await finishSource(s);
       await queueSourceTranscript({ ...s, status: "ready" });    // one mic = one speaker: label every word with this source
       return json(res, 200, { ok: true, bytes });
     }
-    if (act === "/file" && req.method === "GET") {           // preview / download: presigned GET, 1 h
+    if (act === "/file" && req.method === "GET") {           // preview / download
       if (s.status !== "ready") return json(res, 409, { error: "still uploading" });
-      res.writeHead(302, { Location: await signGet(s.key), "Cache-Control": "no-store" });
-      return res.end();
+      return sendFile(req, res, s.key, s.file_name);
     }
     if (act === "/transcribe" && req.method === "POST") {
       if (s.status !== "ready") return json(res, 409, { error: "still uploading" });
@@ -300,9 +320,9 @@ async function adminRoute(req, res, p) {
   if ((m = p.match(/^\/api\/projects\/([\w-]+)$/)) && req.method === "PATCH") {
     const b = await readBody(req);
     await db.query(`update projects set title = coalesce($2, title), chapters = coalesce($3, chapters),
-      inserts = coalesce($4, inserts), updated_at = now() where slug = $1`,
+      inserts = coalesce($4, inserts), language = case when $5 then $6 else language end, updated_at = now() where slug = $1`,
       [m[1], b.title?.trim()?.slice(0, 200) || null, Array.isArray(b.chapters) ? JSON.stringify(b.chapters) : null,
-       Array.isArray(b.inserts) ? JSON.stringify(b.inserts) : null]);
+       Array.isArray(b.inserts) ? JSON.stringify(b.inserts) : null, "language" in b, language(b.language)]);
     return json(res, 200, { ok: true });
   }
   if ((m = p.match(/^\/api\/projects\/([\w-]+)$/)) && req.method === "DELETE") {
@@ -328,11 +348,11 @@ http.createServer(async (req, res) => {
   res.on("finish", () => { if (p !== "/health") console.log(`${req.method} ${p.replace(/^\/public\/[^/]+/, "/public/…")} ${res.statusCode} ${Date.now() - t0}ms`); });
   try {
     if (p === "/health") return res.end("ok");
-    // The gateway opens /public/ and /agent/ without a login, by the path as it was sent. A path that reads
+    // The Worker opens /public/ and /agent/ without a login, by the path as it was sent. A path that reads
     // differently once it is normalized ("/public/../api/projects", "/agent\..\api", "//x/api") gets no route here.
     if (req.url.startsWith("/") && req.url.split("?")[0] !== p) return json(res, 404, { error: "not found" });
-    if (p === "/" || p.startsWith("/p/") || p.startsWith("/api/")) setSite(req);   // private pages: the gateway has checked the login
-    if (p === "/agent" || p.startsWith("/agent/")) return await agentRoute(req, res, p, readBody);   // bearer token, see agent.mjs
+    if (p === "/" || p.startsWith("/p/") || p.startsWith("/api/")) setSite(req);   // private pages: the login has been checked
+    if (p === "/agent" || p.startsWith("/agent/")) return await agentRoute(req, res, p, { readBody, readBytes, sendFile });   // bearer token, see agent.mjs
     let m;
     if ((m = p.match(/^\/public\/([\w-]{16,64})(\/.*)?$/))) {
       const proj = await byToken(m[1]);
