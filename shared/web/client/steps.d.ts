@@ -1,0 +1,59 @@
+import type { Route } from "./index.js";
+
+export function first(o: any, ...paths: string[]): any;
+export function unreadable(o: any, what: string): never;
+export function domainOf(value: unknown): string;
+
+export interface WebResult { title?: string; url: string; snippet?: string; domain?: string; position?: number }
+export function webSearch(o: { q: string; num?: number; country?: string; language?: string }): Route<WebResult[]>[];
+export interface NewsItem { title?: string; url: string; source?: string; date?: string | number; snippet?: string }
+export function news(o: { q: string; num?: number; country?: string; language?: string }): Route<NewsItem[]>[];
+export function page(url: string, o?: { chars?: number }): Route<{ url: string; title?: string; description?: string; text: string }>[];
+export interface Answer { answer: string; citations: Array<{ title?: string; url: string }> }
+export function answer(question: string): Route<Answer>[];
+export interface Place {
+  name: string; category?: string; website?: string; domain?: string; phone?: string; address?: string; city?: string; region?: string;
+  rating?: number; reviews?: number; url?: string;
+}
+export function maps(o: { query: string; location: string; limit?: number }): Route<Place[]>[];
+
+export interface Company {
+  name?: string; domain?: string; website?: string; linkedin?: string; industry?: string; description?: string; size?: string; employees?: number;
+  founded?: number; city?: string; state?: string; country?: string; phone?: string; revenue?: number; revenueText?: string; funding?: number;
+  stage?: string; technologies?: string[]; keywords?: string[]; raw: any;
+}
+export function company(domain: string, o?: { full?: boolean }): Route<Company | null>[];
+export interface LinkedinCompany {
+  name: string; description?: string; tagline?: string; industry?: string; employees?: number; size?: string; followers?: number; founded?: number;
+  headquarters?: string; website?: string; url: string;
+}
+export function linkedinCompany(url: string): Route<LinkedinCompany>[];
+export function techStack(domain: string): Route<string[]>[];
+export interface Round { date?: string; stage?: string; usd?: number; investors: string[]; valuation?: number; url?: string }
+export function funding(domain: string): Route<Round[] | null>[];
+export function siteTraffic(domain: string): Route<{ keywords?: number; traffic?: number; trafficValue?: number; top3?: number; top10?: number; visits?: number; rank?: number } | null>[];
+export interface Job { title: string; url?: string; city?: string; region?: string; date?: string }
+export function jobs(o: { domain: string; days?: number; titles?: string[]; limit?: number }): Route<Job[]>[];
+export function apolloJobs(id: string): Route<Job[]>[];
+
+export interface Person {
+  name: string; firstName?: string; lastName?: string; title?: string; seniority?: string; linkedin?: string; company?: string; domain?: string;
+  industry?: string; companySize?: string | number; location?: string;
+}
+export const LEVELS: string[];
+export function findPeople(o: { domains?: string[]; titles?: string[]; levels?: string[]; countries?: string[]; sizes?: string[]; about?: string; limit?: number }): Route<Person[]>[];
+export interface Profile {
+  firstName: string; lastName?: string; headline?: string; about?: string; location?: string; followers?: number; title?: string; company?: string;
+  companyLinkedin?: string; url: string; raw: any;
+}
+export function linkedinProfile(url: string): Route<Profile | null>[];
+
+export type EmailStatus = "ok" | "catch_all" | "unknown" | "invalid" | "disposable";
+export function verifyEmail(email: string): Route<EmailStatus>[];
+export interface Who { firstName?: string; lastName?: string; name?: string; domain?: string; company?: string; linkedin?: string }
+export interface FoundEmail { email: string; status?: EmailStatus; title?: string; company?: string; domain?: string; linkedin?: string }
+export type Finder = "anymailfinder" | "datalegion" | "outbound" | "hunter" | "apollo";
+/** One finder's route, or null when it cannot use what is known about the person. */
+export const EMAIL: Record<Finder, (p: Who) => Route<FoundEmail | null> | null>;
+export function findEmail(p: Who, order?: Finder[]): Route<FoundEmail | null>[];
+export function findPhone(p: Who): Route<{ phone: string; status?: string } | null>[];

@@ -52,9 +52,27 @@ export function runFirst<T = any>(
   routes: Route<T>[],
   options?: { key?: string; budget?: Budget; timeout?: number },
 ): Promise<{ output: T; usd: number; runId: string; route: Route<T> }>;
+/** `runFirst`, with "no such person or company" given back as `output: null`. */
+export function lookup<T = any>(
+  routes: Route<T>[],
+  options?: { key?: string; budget?: Budget; timeout?: number },
+): Promise<{ output: T | null; usd: number; runId?: string; route?: Route<T> }>;
 export function forgetHealth(): void;
 
+/** Model lists for `llm`: the first one is asked, the others are its backups. */
+export const FAST: string[];
+export const BEST: string[];
 export function llm(
-  body: Record<string, unknown>,
-  options?: { api?: "chat/completions" | "messages" | "responses"; gateway?: string; fallback?: string[] },
-): Promise<any>;
+  body: Record<string, unknown> & { model: string | string[] },
+  options?: { api?: "chat/completions" | "messages" | "responses"; gateway?: string; budget?: Budget },
+): Promise<any & { usd: number; model: string }>;
+/** A system text and a prompt in, text (or parsed JSON) out. */
+export function ask(options: {
+  system?: string;
+  prompt: string | Array<Record<string, unknown>>;
+  model?: string | string[];
+  maxTokens?: number;
+  json?: boolean;
+  budget?: Budget;
+}): Promise<{ text: string; data: any; usd: number; model: string }>;
+export function parseJson(text: string): any;

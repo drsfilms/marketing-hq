@@ -24,7 +24,7 @@ export function prepare(dir) {
   const to = join(dir, "packages/client");
   rmSync(to, { recursive: true, force: true });
   mkdirSync(to, { recursive: true });
-  for (const f of ["package.json", "index.js", "index.d.ts"]) cpSync(join(HERE, "client", f), join(to, f));
+  for (const f of ["package.json", "index.js", "index.d.ts", "steps.js", "steps.d.ts"]) cpSync(join(HERE, "client", f), join(to, f));
   writeFileSync(join(to, "README.md"), NOTE);
 }
 

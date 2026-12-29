@@ -10,7 +10,8 @@ Every web app in this repository runs the same way on Cloudflare:
 | Path | What it is |
 | --- | --- |
 | `app.mjs` | the only command: `prepare`, `test`, `dev`, `deploy`, `secret`, `call` |
-| `client/` | `run()` and `runFirst()` for Monid, `llm()` for AI Gateway. The JavaScript twin of `shared/monid.py` |
+| `client/index.js` | `run()` and `runFirst()` for Monid, `llm()` and `ask()` for AI Gateway. The JavaScript twin of `shared/monid.py` |
+| `client/steps.js` | common lookups (search, news, company, people, emails, phones …), each with its backup endpoints |
 | `worker/` | the Worker and the container's life. Copied into `<app>/.cloudflare` when it is needed |
 | `template/` | the smallest app that works. Copy it to start a new one |
 
@@ -60,10 +61,12 @@ gateway other than `default`, and set a spending limit on that gateway in the da
 ## The client
 
 ```js
-import { run, runFirst, llm, Budget, CallError } from "@app/client";
+import { run, runFirst, lookup, ask, llm, FAST, Budget, CallError } from "@app/client";
+import { company } from "@app/client/steps";
 
 const { output, usd } = await run("provider", "/endpoint", { body: { ... }, maxCost: 0.01, key: "job-7-step-2" });
-const answer = await llm({ model: "...", messages: [...] }, { fallback: ["another-model"] });
+const { data } = await ask({ system: "...", prompt: "...", model: FAST, json: true }); // the next model answers when one is down
+const { output: acme } = await lookup(company("acme.com"), { key: "job-7-company" });   // null when nobody knows it
 
 const budget = new Budget(0.5); // dollars for the whole job
 const { output: email } = await runFirst([
@@ -78,6 +81,10 @@ const { output: email } = await runFirst([
 - `runFirst()` asks the same question of several endpoints, cheapest first. It moves on when one is down, gone, too slow,
   dearer than its limit, or answers something `pick` cannot use. It stops at "no such person" (404), an empty wallet,
   a missing key, and the job's `Budget`. After three failures in a row an endpoint is asked last for ten minutes.
+- `lookup()` is `runFirst()` with a miss given back as `null`.
+- Look in `steps.js` before mapping an endpoint yourself. Every route of a step answers in the same shape.
+- `llm()` takes one model or a list of them, and returns `usd`, worked out from the tokens. `ask()` is the short form for
+  a prompt in, text or JSON out.
 - An error is a `CallError` with `retry`, `code`, `providerStatus` and what the failed call cost.
 - Look up a new endpoint's schema and price with Monid's `/v1/discover` and `/v1/inspect` first. Both are free.
 
@@ -98,7 +105,7 @@ A later `deploy` replaces the container when no work is running in it.
 ## Tests
 
 ```sh
-cd shared/web && node --test client/index.test.js worker/worker.test.js
+cd shared/web && node --test client/index.test.js client/steps.test.js worker/worker.test.js
 ```
 
 They are offline and free.

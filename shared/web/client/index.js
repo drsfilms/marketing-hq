@@ -123,6 +123,19 @@ export class Budget {
   }
 }
 
+/** `runFirst`, with a provider's "no such thing" given back as `output: null` instead of an error. */
+export async function lookup(routes, options) {
+  try {
+    const r = await runFirst(routes, options);
+    return { ...r, output: r.output ?? null };
+  } catch (e) {
+    if (e instanceof CallError && e.providerStatus === 404) return { output: null, usd: e.usd, runId: e.runId, route: undefined };
+    throw e;
+  }
+}
+
+const overBudget = (b) => new CallError(`the spending limit of $${b.limit.toFixed(2)} is reached ($${b.usd.toFixed(3)} spent)`, { code: "BUDGET", fatal: true });
+
 // Endpoints that failed three times in a row go to the back of the queue for ten minutes, so a job with a hundred
 // rows does not wait for the same dead endpoint a hundred times.
 const health = new Map();
@@ -179,30 +192,110 @@ export async function runFirst(routes, { key = randomUUID(), budget = new Budget
       paid += cost;
     }
   }
-  failure ||= noMatch || new CallError(`the spending limit of $${budget.limit.toFixed(2)} is reached ($${budget.usd.toFixed(3)} spent)`, { code: "BUDGET", fatal: true });
+  failure ||= noMatch || overBudget(budget);
   throw Object.assign(failure, { usd: paid });
 }
 
+// US dollars per million tokens, in and out (Cloudflare's catalogue, 2026-12-29). The gateway's answer has no price,
+// so a call's cost is worked out from its token count. A model that is not listed counts as the dearest one here.
+const PRICES = {
+  "anthropic/claude-haiku-5.5": [0.1, 0.5],
+  "anthropic/claude-sonnet-5.6": [2, 10],
+  "anthropic/claude-opus-5.6": [4, 20],
+  "openai/gpt-6-luna": [0.1, 0.5],
+  "google/gemini-3.8-flash": [0.75, 3.75],
+  "google/gemini-3.5-flash": [1.5, 9],
+};
+const priceOf = (model, usage) => {
+  const [i, o] = PRICES[model] || [4, 20];
+  return ((usage?.prompt_tokens ?? usage?.input_tokens ?? 0) * i + (usage?.completion_tokens ?? usage?.output_tokens ?? 0) * o) / 1e6;
+};
+
+/** Model lists for `llm`: the first one is asked, the others are its backups. */
+export const FAST = ["anthropic/claude-haiku-5.5", "openai/gpt-6-luna", "google/gemini-3.8-flash"];
+export const BEST = ["anthropic/claude-sonnet-5.6", "google/gemini-3.5-flash", "anthropic/claude-opus-5.6"];
+
 /**
- * One LLM call through Cloudflare AI Gateway. `body` is the request of the chosen API; model names look like
- * "anthropic/claude-sonnet-5.6". Returns the raw answer.
- * api: "chat/completions" (OpenAI shape), "messages" (Anthropic shape) or "responses".
- * fallback: other model names to ask, in this order, when the model is unavailable.
- * Billed to the account's prepaid AI Gateway credits, so always set the token limit of the API you use.
+ * One LLM call through Cloudflare AI Gateway. `body` is the request of the chosen API. `body.model` is one name, or a
+ * list such as FAST or BEST: the next one is asked when a model is unavailable. Returns the raw answer, plus
+ * `usd` (worked out from the tokens) and `model`.
+ *
+ * api      "chat/completions" (OpenAI shape), "messages" (Anthropic shape) or "responses".
+ * budget   the job's Budget. Nothing is sent once it is used up; the cost of the answer is added to it.
+ * Billed to the account's prepaid AI Gateway credits, so always set the token limit of the API you use. Current models
+ * think before they answer and that counts too: give them 4,000 tokens or more. Do not send `temperature`.
  */
-export async function llm(body, { api = "chat/completions", gateway = process.env.AI_GATEWAY_ID || "default", fallback = [] } = {}) {
+export async function llm(body, { api = "chat/completions", gateway = process.env.AI_GATEWAY_ID || "default", budget } = {}) {
   const account = process.env.CLOUDFLARE_ACCOUNT_ID;
   if (!account) throw new CallError("CLOUDFLARE_ACCOUNT_ID is not set", { fatal: true });
-  const models = [body.model, ...fallback.filter((m) => m !== body.model)];
+  if (budget && !budget.fits(1e-6)) throw overBudget(budget);
+  const models = [body.model].flat();
   for (const [i, model] of models.entries()) {
+    const request = { ...body, model };
+    // OpenAI's reasoning models know the limit under another name.
+    if (api === "chat/completions" && /^openai\/(gpt-[5-9]|o\d)/.test(model) && request.max_tokens) {
+      request.max_completion_tokens = request.max_tokens;
+      delete request.max_tokens;
+    }
     try {
-      return await http(`https://api.cloudflare.com/client/v4/accounts/${account}/ai/v1/${api}`, {
-        body: { ...body, model }, who: "AI Gateway", tries: 3, key: process.env.CLOUDFLARE_API_TOKEN?.trim(), headers: { "cf-aig-gateway-id": gateway },
+      const answer = await http(`https://api.cloudflare.com/client/v4/accounts/${account}/ai/v1/${api}`, {
+        body: request, who: "AI Gateway", tries: 3, key: process.env.CLOUDFLARE_API_TOKEN?.trim(), headers: { "cf-aig-gateway-id": gateway },
         hints: { 401: ". Set the AI_GATEWAY_TOKEN secret: an API token with AI Gateway Run." },
       });
+      const usd = priceOf(model, answer.usage);
+      if (budget) budget.usd += usd;
+      return Object.assign(answer, { usd, model });
     } catch (e) {
       if (e.fatal || i === models.length - 1) throw e;
       console.warn(`${model} failed, asking ${models[i + 1]}: ${String(e.message).slice(0, 200)}`);
     }
   }
+}
+
+/**
+ * The common case of `llm`: a system text and a prompt in, text out. With `json` the answer is parsed, and asked for
+ * once more when it is not JSON. Returns { text, data, usd, model }. An error carries `usd`, what was spent anyway.
+ * `prompt` is a string, or a list of content parts when there are images.
+ */
+export async function ask({ system, prompt, model = FAST, maxTokens = 4000, json = false, budget }) {
+  let usd = 0, wrong;
+  for (let n = 0; n < (json ? 2 : 1); n++) {
+    const messages = [
+      { role: "system", content: [system, json && "Reply with one JSON value only. No prose, no code fence."].filter(Boolean).join("\n\n") },
+      { role: "user", content: prompt },
+    ].filter((m) => m.content);
+    let r;
+    try {
+      r = await llm({ model, max_tokens: maxTokens, messages }, { budget });
+    } catch (e) {
+      throw Object.assign(e, { usd: usd + (e.usd || 0) });
+    }
+    usd += r.usd;
+    const choice = r.choices?.[0];
+    const text = String(choice?.message?.content || "").trim();
+    try {
+      if (choice?.finish_reason === "length") throw new Error(`stopped at ${maxTokens} tokens`);
+      if (!text) throw new Error(`empty (${choice?.finish_reason || "no choice"})`);
+      return { text, data: json ? parseJson(text) : undefined, usd, model: r.model };
+    } catch (e) {
+      wrong = `The answer of ${r.model} is ${e.message}`;
+    }
+  }
+  throw new CallError(wrong, { usd });
+}
+
+/** The first JSON object or list in a text, with or without prose or a code fence around it. */
+export function parseJson(text) {
+  const s = String(text ?? "");
+  try { return JSON.parse(s); } catch { /* look inside */ }
+  for (let start = s.search(/[[{]/); start >= 0 && start < s.length; ) {
+    for (let end = s.length; end > start; end--) {
+      if (s[end - 1] !== "}" && s[end - 1] !== "]") continue;
+      try { return JSON.parse(s.slice(start, end)); } catch { /* a shorter piece may do */ }
+    }
+    const next = s.slice(start + 1).search(/[[{]/);
+    if (next < 0) break;
+    start += 1 + next;
+  }
+  throw new Error(`not JSON: ${s.slice(0, 200)}`);
 }

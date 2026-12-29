@@ -1,7 +1,7 @@
 // Offline: node --test. Every request goes to a fake fetch.
 import assert from "node:assert/strict";
 import { beforeEach, test } from "node:test";
-import { Budget, CallError, forgetHealth, llm, run, runFirst, timing } from "./index.js";
+import { ask, Budget, CallError, FAST, forgetHealth, llm, lookup, run, runFirst, timing } from "./index.js";
 
 timing.second = 0;
 let calls, answers;
@@ -156,11 +156,33 @@ test("a call that never came back counts in full, and calls side by side share o
   await assert.rejects(runFirst(routes, { budget }), (e) => e.code === "BUDGET");
 });
 
-test("llm asks the fallback model when the first one is unavailable", async () => {
+test("llm asks the next model, names the token limit the way it wants, and adds up the cost", async () => {
   process.env.CLOUDFLARE_ACCOUNT_ID = "acc";
-  answers = [[400, { errors: [{ message: "model not found" }] }], [200, { choices: [] }]];
-  await llm({ model: "a/one" }, { fallback: ["b/two"] });
-  assert.deepEqual(calls.map((c) => c.body.model), ["a/one", "b/two"]);
+  answers = [[400, { errors: [{ message: "model not found" }] }], [200, { choices: [], usage: { prompt_tokens: 1e6, completion_tokens: 1e6 } }]];
+  const budget = new Budget(1);
+  const r = await llm({ model: FAST, max_tokens: 50 }, { budget });
+  assert.deepEqual(calls.map((c) => [c.body.model, c.body.max_tokens, c.body.max_completion_tokens]), [[FAST[0], 50, undefined], ["openai/gpt-6-luna", undefined, 50]]);
+  assert.ok(Math.abs(r.usd - 0.6) < 1e-9 && r.model === "openai/gpt-6-luna");
+  assert.equal(budget.usd, r.usd);
+  budget.usd = 1;
+  await assert.rejects(llm({ model: FAST }, { budget }), (e) => e.code === "BUDGET");
+  assert.equal(calls.length, 2);
+});
+
+test("ask reads JSON out of prose, and asks once more when there is none", async () => {
+  const say = (content, finish_reason = "stop") => [200, { choices: [{ message: { content }, finish_reason }], usage: { prompt_tokens: 1e6 } }];
+  answers = [say("sorry"), say('Sure [see below]:\n```json\n{"a": [1]}\n```')];
+  const r = await ask({ system: "s", prompt: "p", json: true });
+  assert.deepEqual(r.data, { a: [1] });
+  assert.ok(Math.abs(r.usd - 0.2) < 1e-9);
+  answers = [say("cut", "length")];
+  await assert.rejects(ask({ prompt: "p" }), (e) => /tokens/.test(e.message) && e.usd > 0);
+});
+
+test("lookup gives a miss back as null", async () => {
+  forgetHealth();
+  answers = [[404, done({ output: null, providerResponse: { httpStatus: 404 } })]];
+  assert.equal((await lookup(routes)).output, null);
 });
 
 test("a miss of a weakMiss route is checked with the next one", async () => {
