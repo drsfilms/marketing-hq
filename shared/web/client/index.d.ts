@@ -75,4 +75,16 @@ export function ask(options: {
   json?: boolean;
   budget?: Budget;
 }): Promise<{ text: string; data: any; usd: number; model: string }>;
+/** Models that watch a video with its sound. */
+export const WATCH: string[];
+/** `ask` with videos, sound and images: `media` holds files (together under 14 MB) or YouTube links. */
+export function watch(options: {
+  system?: string;
+  prompt: string;
+  media: Array<{ data: Uint8Array; type: string } | { youtube: string }>;
+  model?: string | string[];
+  maxTokens?: number;
+  json?: boolean;
+  budget?: Budget;
+}): Promise<{ text: string; data: any; usd: number; model: string }>;
 export function parseJson(text: string): any;

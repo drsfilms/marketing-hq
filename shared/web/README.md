@@ -90,7 +90,7 @@ const { output: email } = await runFirst([
 - `@app/client/images`: `image()` and `cutout()`. Seedream 5.5 first, Nano Banana 2.1 as its backup, or the other way round.
 - Look in `steps.js` before mapping an endpoint yourself. Every route of a step answers in the same shape.
 - `llm()` takes one model or a list of them, and returns `usd`, worked out from the tokens. `ask()` is the short form for
-  a prompt in, text or JSON out.
+  a prompt in, text or JSON out. `watch()` is `ask()` with videos, sound, images or YouTube links.
 - An error is a `CallError` with `retry`, `code`, `providerStatus` and what the failed call cost.
 - Look up a new endpoint's schema and price with Monid's `/v1/discover` and `/v1/inspect` first. Both are free.
 

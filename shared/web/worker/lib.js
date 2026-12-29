@@ -65,8 +65,9 @@ export const KEYED_HOSTS = ["api.monid.ai", "api.cloudflare.com"];
 export function credential(url, env) {
   if (url.protocol !== "https:") return undefined;
   if (url.hostname === "api.monid.ai") return env.MONID_API_KEY;
-  // Only the AI Gateway path: this token must not reach the rest of the Cloudflare API.
-  if (url.hostname === "api.cloudflare.com" && env.CLOUDFLARE_ACCOUNT_ID && url.pathname.startsWith(`/client/v4/accounts/${env.CLOUDFLARE_ACCOUNT_ID}/ai/v1/`)) return env.AI_GATEWAY_TOKEN;
+  // Only the AI Gateway paths: this token must not reach the rest of the Cloudflare API.
+  const ai = `/client/v4/accounts/${env.CLOUDFLARE_ACCOUNT_ID}/ai/`;
+  if (url.hostname === "api.cloudflare.com" && env.CLOUDFLARE_ACCOUNT_ID && (url.pathname.startsWith(`${ai}v1/`) || url.pathname === `${ai}run`)) return env.AI_GATEWAY_TOKEN;
   return undefined;
 }
 

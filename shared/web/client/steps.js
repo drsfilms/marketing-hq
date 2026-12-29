@@ -95,6 +95,28 @@ export function page(url, { chars = 50_000 } = {}) {
   ];
 }
 
+/**
+ * A picture of a whole page → { url } (a link that expires, so download it right away). Pop-ups and cookie banners are
+ * closed where the provider can. $0.00015, backups $0.001 to $0.0048.
+ */
+export function screenshot(url, { width = 1280 } = {}) {
+  const full = /^https?:\/\//i.test(url) ? url : `https://${url}`;
+  const pick = (o) => {
+    // The page's own address is in the answer too: take the link that is named like a picture or a file.
+    const links = [];
+    (function walk(v, name) {
+      if (typeof v === "string") { if (/^https?:\/\//.test(v) && /screenshot|image|download|file/i.test(name) && v !== full) links.push(v); } else if (v && typeof v === "object") for (const [k, x] of Object.entries(v)) walk(x, `${name}.${k}`);
+    })(o, "");
+    return links.length ? { url: links[0] } : unreadable(o, "a picture");
+  };
+  return [
+    { provider: "litescrape", endpoint: "/web/screenshot", body: { url: full, full_page: true, remove_overlay: true, viewport: { width, height: 800 }, respond_timing: "visible-content" }, maxCost: cost(0.00015), pick },
+    { provider: "mrscraper", endpoint: "/scrape/screenshot", body: { url: full, screenshot: "full", waitUntil: "networkidle2", timeout: 90 }, maxCost: cost(0.001), pick, timeout: 180 },
+    { provider: "context.dev", endpoint: "/web/screenshot", query: { directUrl: full, fullScreenshot: true, handleCookiePopup: true, waitForMs: 2000, timeoutMS: 90_000 }, maxCost: cost(0.002), pick },
+    { provider: "dataforseo", endpoint: "/onpage/page-screenshot", body: { url: full, full_page_screenshot: true, disable_cookie_popup: true, browser_screen_width: width }, maxCost: cost(0.0048), pick },
+  ];
+}
+
 /** An answer from the web with its sources → { answer, citations: [{ title, url }] } */
 export function answer(question) {
   const blocks = (b) => (b || []).map((x) => first(x, "snippet", "text", "content") || blocks(first(x, "list", "items"))).flat().filter((x) => typeof x === "string").join("\n");
@@ -118,6 +140,72 @@ export function maps({ query, location, limit = 20 }) {
     { provider: "anyapi", endpoint: "/maps.search", body: { query, location, limit: Math.min(limit, 20), max_cost_usd: 0.0005 }, maxCost: 0.0005, pick: (o) => list(o?.data?.items, row, "name").slice(0, limit) },
   ];
 }
+
+// ---------------------------------------------------------------- what people say
+// Posts and comments → [{ url, title, text, author, score, date }]. The `sft` tools are free with a daily limit per
+// workspace (200 for all of them together), so there is a paid backup behind each one.
+
+const plain = (v) => (typeof v === "string" ? v.replace(/<[^>]+>/g, " ").replace(/&(?:#x27|#39|apos);/g, "'").replace(/&quot;/g, '"').replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&").trim() : undefined);
+const who = (v) => (typeof v === "string" ? v : first(v || {}, "handle", "name", "username", "nickname"));
+const said = (rows, at, must = "text") => list(rows, (r) => ({
+  url: at || first(r, "url", "permalink"), title: r.title, text: plain(first(r, "text", "body", "content", "content_text", "content_html", "description", "caption.text", "selftext")),
+  author: who(first(r, "author", "user", "authorName", "username", "channel")), score: num(first(r, "likes", "score", "ups", "engagement.likes", "like_count", "likeCount", "reactionCount")),
+  date: first(r, "postedAt", "published_at", "datePublished", "created_at_iso", "createdUtc", "created_utc", "taken_at", "publishedTime"),
+}), must);
+const thread = (rows) => (Array.isArray(rows) ? rows.flatMap((c) => [c, ...thread(Array.isArray(c?.replies) ? c.replies : c?.replies?.items || c?.replies?.comments)]) : []).filter((c) => c && typeof c === "object");
+
+/** Reddit posts about a topic, from the past year. Free, backup $0.00188. */
+export function redditSearch(q, { num: n = 25 } = {}) {
+  const rows = (o) => said(o?.posts, undefined, "title").slice(0, n);
+  return [
+    { provider: "sft", endpoint: "/free/reddit/search", body: { query: q, sort: "relevance", postedWithin: "this-year", limit: Math.min(n, 25) }, maxCost: 0, pick: rows, weakMiss: true },
+    { provider: "scrapecreators", endpoint: "/reddit/search", query: { query: q, sort: "relevance", timeframe: "year", trim: true }, maxCost: cost(0.00188), pick: rows },
+  ];
+}
+/** The comments of one Reddit post, best first. Free, backups from $0.00015. */
+export function redditComments(url, { num: n = 25 } = {}) {
+  const rows = (o) => said(Array.isArray(o?.comments) ? thread(o.comments) : unreadable(o, "comments"), url).sort((a, b) => (b.score || 0) - (a.score || 0)).slice(0, n);
+  return [
+    { provider: "sft", endpoint: "/free/reddit/comments", body: { post: url, limit: 25 }, maxCost: 0, pick: rows, weakMiss: true },
+    { provider: "litescrape", endpoint: "/reddit/post", query: { url: url.split("?")[0], limit: 50 }, maxCost: cost(0.00015), pick: rows, weakMiss: true },
+    { provider: "scrapecreators", endpoint: "/reddit/post-comments", query: { url, trim: true, sort: "top" }, maxCost: cost(0.00188), pick: rows },
+  ];
+}
+/** YouTube videos about a topic. Free, backup $0.00188. */
+export function youtubeSearch(q, { num: n = 10 } = {}) {
+  const rows = (o) => said(o?.videos, undefined, "url").slice(0, n);
+  return [
+    { provider: "sft", endpoint: "/free/youtube/search", body: { query: q, limit: Math.min(n, 10) }, maxCost: 0, pick: rows, weakMiss: true },
+    { provider: "scrapecreators", endpoint: "/youtube/search", query: { query: q, type: "videos" }, maxCost: cost(0.00188), pick: rows },
+  ];
+}
+/** The top comments under one YouTube video. Free, backups $0.00188. A video with its comments off is a 404. */
+export function youtubeComments(url, { num: n = 25 } = {}) {
+  const rows = (o) => said(o?.comments, url).slice(0, n);
+  return [
+    { provider: "sft", endpoint: "/free/youtube/comments", body: { video: url, limit: 20 }, maxCost: 0, pick: rows },
+    { provider: "scrapecreators", endpoint: "/youtube/video-comments", query: { url, order: "top" }, maxCost: cost(0.00188), pick: rows },
+  ];
+}
+/** Public LinkedIn posts about a topic. $0.0012, backup $0.00188. */
+export function linkedinPosts(q, { num: n = 15 } = {}) {
+  return [
+    { provider: "anyapi", endpoint: "/linkedin.web_search_posts", body: { query: q, datePosted: "last-year", max_cost_usd: 0.0014 }, maxCost: 0.0014, pick: (o) => (o?.found === false ? [] : said(o?.data?.posts).slice(0, n)) },
+    { provider: "scrapecreators", endpoint: "/linkedin/search-posts", query: { query: q, date_posted: "last-year" }, maxCost: cost(0.00188), pick: (o) => said(o?.posts).slice(0, n) },
+  ];
+}
+/** Threads posts about a topic. $0.0012, backup $0.00188. */
+export function threadsPosts(q, { num: n = 20 } = {}) {
+  const link = (rows) => rows?.map?.((p) => ({ ...p, url: p.url || (p.code ? `https://www.threads.net/post/${p.code}` : undefined) }));
+  return [
+    { provider: "anyapi", endpoint: "/threads.search", body: { query: q, max_cost_usd: 0.0014 }, maxCost: 0.0014, pick: (o) => (o?.found === false ? [] : said(link(o?.data?.posts)).slice(0, n)) },
+    { provider: "scrapecreators", endpoint: "/threads/search", query: { query: q, trim: true }, maxCost: cost(0.00188), pick: (o) => said(link(o?.posts)).slice(0, n) },
+  ];
+}
+/** Pages about a topic with their text → [{ url, title, text }]. $0.004, no backup here: use webSearch and page. */
+export const webPages = (q, { num: n = 6, chars = 2500, exclude } = {}) => [
+  { provider: "exa", endpoint: "/search", body: { query: q, type: "lite", numResults: Math.min(n, 10), ...(exclude?.length && { excludeDomains: exclude }), contents: { text: { maxCharacters: chars } } }, maxCost: cost(0.004), pick: (o) => said(o?.results) },
+];
 
 // ---------------------------------------------------------------- companies
 

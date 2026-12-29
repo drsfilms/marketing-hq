@@ -9,6 +9,16 @@ export function webSearch(o: { q: string; num?: number; country?: string; langua
 export interface NewsItem { title?: string; url: string; source?: string; date?: string | number; snippet?: string }
 export function news(o: { q: string; num?: number; country?: string; language?: string }): Route<NewsItem[]>[];
 export function page(url: string, o?: { chars?: number }): Route<{ url: string; title?: string; description?: string; text: string }>[];
+/** The link expires: download it right away. */
+export function screenshot(url: string, o?: { width?: number }): Route<{ url: string }>[];
+export interface Said { url?: string; title?: string; text?: string; author?: string; score?: number; date?: string | number }
+export function redditSearch(q: string, o?: { num?: number }): Route<Said[]>[];
+export function redditComments(url: string, o?: { num?: number }): Route<Said[]>[];
+export function youtubeSearch(q: string, o?: { num?: number }): Route<Said[]>[];
+export function youtubeComments(url: string, o?: { num?: number }): Route<Said[]>[];
+export function linkedinPosts(q: string, o?: { num?: number }): Route<Said[]>[];
+export function threadsPosts(q: string, o?: { num?: number }): Route<Said[]>[];
+export function webPages(q: string, o?: { num?: number; chars?: number; exclude?: string[] }): Route<Said[]>[];
 export interface Answer { answer: string; citations: Array<{ title?: string; url: string }> }
 export function answer(question: string): Route<Answer>[];
 export interface Place {

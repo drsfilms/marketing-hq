@@ -38,6 +38,8 @@ test("each key goes to its own host and path only", () => {
   assert.equal(key("https://api.monid.ai.evil.com/v1/run"), undefined);
   assert.equal(key("https://api.cloudflare.com/client/v4/accounts/acc/ai/v1/messages"), "a");
   assert.equal(key("https://api.cloudflare.com/client/v4/accounts/acc/ai/v1/../../workers/scripts"), undefined);
+  assert.equal(key("https://api.cloudflare.com/client/v4/accounts/acc/ai/run"), "a");
+  assert.equal(key("https://api.cloudflare.com/client/v4/accounts/acc/ai/run/../models"), undefined);
   assert.equal(key("https://api.cloudflare.com/client/v4/accounts/other/ai/v1/messages"), undefined);
 });
 

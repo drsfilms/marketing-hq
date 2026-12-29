@@ -226,26 +226,35 @@ export const BEST = ["anthropic/claude-sonnet-5.6", "google/gemini-3.5-flash", "
  * Billed to the account's prepaid AI Gateway credits, so always set the token limit of the API you use. Current models
  * think before they answer and that counts too: give them 4,000 tokens or more. Do not send `temperature`.
  */
-export async function llm(body, { api = "chat/completions", gateway = process.env.AI_GATEWAY_ID || "default", budget } = {}) {
+export async function llm(body, { api = "chat/completions", gateway: name = process.env.AI_GATEWAY_ID || "default", budget } = {}) {
   const account = process.env.CLOUDFLARE_ACCOUNT_ID;
   if (!account) throw new CallError("CLOUDFLARE_ACCOUNT_ID is not set", { fatal: true });
-  if (budget && !budget.fits(1e-6)) throw overBudget(budget);
-  const models = [body.model].flat();
-  for (const [i, model] of models.entries()) {
+  return firstModel(body.model, budget, async (model) => {
     const request = { ...body, model };
     // OpenAI's reasoning models know the limit under another name.
     if (api === "chat/completions" && /^openai\/(gpt-[5-9]|o\d)/.test(model) && request.max_tokens) {
       request.max_completion_tokens = request.max_tokens;
       delete request.max_tokens;
     }
+    const answer = await gateway(account, `v1/${api}`, request, name);
+    return Object.assign(answer, { usd: priceOf(model, answer.usage), model });
+  });
+}
+
+const gateway = (account, path, body, name) => http(`https://api.cloudflare.com/client/v4/accounts/${account}/ai/${path}`, {
+  body, who: "AI Gateway", tries: 3, key: process.env.CLOUDFLARE_API_TOKEN?.trim(), headers: { "cf-aig-gateway-id": name },
+  hints: { 401: ". Set the AI_GATEWAY_TOKEN secret: an API token with AI Gateway Run." },
+});
+
+// Asks the models in order until one answers, and books what the answer cost.
+async function firstModel(models, budget, call) {
+  models = [models].flat();
+  for (const [i, model] of models.entries()) {
+    if (budget && !budget.fits(1e-6)) throw overBudget(budget);
     try {
-      const answer = await http(`https://api.cloudflare.com/client/v4/accounts/${account}/ai/v1/${api}`, {
-        body: request, who: "AI Gateway", tries: 3, key: process.env.CLOUDFLARE_API_TOKEN?.trim(), headers: { "cf-aig-gateway-id": gateway },
-        hints: { 401: ". Set the AI_GATEWAY_TOKEN secret: an API token with AI Gateway Run." },
-      });
-      const usd = priceOf(model, answer.usage);
-      if (budget) budget.usd += usd;
-      return Object.assign(answer, { usd, model });
+      const r = await call(model);
+      if (budget) budget.usd += r.usd;
+      return r;
     } catch (e) {
       if (e.fatal || i === models.length - 1) throw e;
       console.warn(`${model} failed, asking ${models[i + 1]}: ${String(e.message).slice(0, 200)}`);
@@ -259,30 +268,72 @@ export async function llm(body, { api = "chat/completions", gateway = process.en
  * `prompt` is a string, or a list of content parts when there are images.
  */
 export async function ask({ system, prompt, model = FAST, maxTokens = 4000, json = false, budget }) {
+  const messages = [{ role: "system", content: systemText(system, json) }, { role: "user", content: prompt }].filter((m) => m.content);
+  return readAnswer({ json, maxTokens }, async () => {
+    const r = await llm({ model, max_tokens: maxTokens, messages }, { budget });
+    const choice = r.choices?.[0];
+    return { text: choice?.message?.content, cut: choice?.finish_reason === "length", end: choice?.finish_reason, usd: r.usd, model: r.model };
+  });
+}
+
+const systemText = (system, json) => [system, json && "Reply with one JSON value only. No prose, no code fence."].filter(Boolean).join("\n\n");
+
+// `call` gives { text, cut, end, usd, model }. An answer that cannot be used is asked for once more when JSON is wanted.
+async function readAnswer({ json, maxTokens }, call) {
   let usd = 0, wrong;
   for (let n = 0; n < (json ? 2 : 1); n++) {
-    const messages = [
-      { role: "system", content: [system, json && "Reply with one JSON value only. No prose, no code fence."].filter(Boolean).join("\n\n") },
-      { role: "user", content: prompt },
-    ].filter((m) => m.content);
     let r;
     try {
-      r = await llm({ model, max_tokens: maxTokens, messages }, { budget });
+      r = await call();
     } catch (e) {
       throw Object.assign(e, { usd: usd + (e.usd || 0) });
     }
     usd += r.usd;
-    const choice = r.choices?.[0];
-    const text = String(choice?.message?.content || "").trim();
+    const text = String(r.text || "").trim();
     try {
-      if (choice?.finish_reason === "length") throw new Error(`stopped at ${maxTokens} tokens`);
-      if (!text) throw new Error(`empty (${choice?.finish_reason || "no choice"})`);
+      if (r.cut) throw new Error(`stopped at ${maxTokens} tokens`);
+      if (!text) throw new Error(`empty (${r.end || "no choice"})`);
       return { text, data: json ? parseJson(text) : undefined, usd, model: r.model };
     } catch (e) {
       wrong = `The answer of ${r.model} is ${e.message}`;
     }
   }
   throw new CallError(wrong, { usd });
+}
+
+/** Models that watch a video with its sound. */
+export const WATCH = ["google/gemini-3.8-flash", "google/gemini-3.5-flash"];
+
+/**
+ * `ask` for media: `media` is a list of { data: Buffer, type } (video, audio, image) or { youtube: url }. The same answer
+ * as `ask`. Only Gemini takes video, in its own request shape. One request holds about 20 MB, and base64 adds a third, so
+ * keep the files together under 14 MB.
+ */
+export async function watch({ system, prompt, media, model = WATCH, maxTokens = 8000, json = false, budget }) {
+  const account = process.env.CLOUDFLARE_ACCOUNT_ID;
+  if (!account) throw new CallError("CLOUDFLARE_ACCOUNT_ID is not set", { fatal: true });
+  const about = systemText(system, json);
+  const input = {
+    ...(about && { systemInstruction: { parts: [{ text: about }] } }),
+    contents: [{ role: "user", parts: [
+      ...media.map((m) => (m.youtube
+        ? { fileData: { fileUri: m.youtube, mimeType: "video/mp4" } }
+        : { inlineData: { mimeType: m.type, data: Buffer.from(m.data).toString("base64") } })),
+      { text: prompt },
+    ] }],
+    generationConfig: { maxOutputTokens: maxTokens, ...(json && { responseMimeType: "application/json" }) },
+  };
+  return readAnswer({ json, maxTokens }, () => firstModel(model, budget, async (name) => {
+    const r = await gateway(account, "run", { model: name, input }, process.env.AI_GATEWAY_ID || "default");
+    const answer = r.candidates ? r : r.result || r;
+    const u = answer.usageMetadata || {};
+    const c = answer.candidates?.[0];
+    return {
+      text: (c?.content?.parts || []).filter((p) => p.text && !p.thought).map((p) => p.text).join(""),
+      cut: c?.finishReason === "MAX_TOKENS", end: c?.finishReason || answer.promptFeedback?.blockReason, model: name,
+      usd: priceOf(name, { prompt_tokens: u.promptTokenCount, completion_tokens: (u.candidatesTokenCount || 0) + (u.thoughtsTokenCount || 0) }),
+    };
+  }));
 }
 
 /** The first JSON object or list in a text, with or without prose or a code fence around it. */

@@ -16,6 +16,29 @@ const samples = {
   page: [s.page("a.com"), [
     { url: "https://a.com", title: "T", content: "hello", target_status: 200 }, { url: "https://a.com", title: "T", content: "hello" },
   ], (r) => r.text === "hello" && r.url === "https://a.com"],
+  screenshot: [s.screenshot("a.com"), [
+    { url: "https://a.com/", title: "T", screenshot: { download_link: "https://f.com/s.png" } }, { html: "<a href='https://a.com'>", image: "https://f.com/s.png" },
+    { status: "ok", domain: "a.com", screenshot: "https://f.com/s.png", screenshotType: "fullPage" }, [{ items: [{ screenshot: "https://f.com/s.png" }] }],
+  ], (r) => r.url === "https://f.com/s.png"],
+  redditSearch: [s.redditSearch("x"), [
+    { posts: [{ url: "https://r.com/1", title: "T", text: "hi", author: { handle: "ann" }, likes: 3 }] }, { posts: [{ url: "https://r.com/1", title: "T", selftext: "hi", author: "ann", score: 3 }] },
+  ], (r) => r[0].url === "https://r.com/1" && r[0].author === "ann" && r[0].score === 3 && r[0].text === "hi"],
+  redditComments: [s.redditComments("https://r.com/1"), [
+    { comments: [{ text: "low", author: { handle: "bob" }, likes: 1, replies: 2 }, { text: "hi", author: { handle: "ann" }, likes: 3 }] },
+    { post: {}, comments: [{ content_html: "<p>hi</p>", author: "ann", score: 3 }] },
+    { comments: [{ body: "low", author: "bob", score: 1, replies: { items: [{ body: "hi", author: "ann", score: 3 }] } }] },
+  ], (r) => r[0].text === "hi" && r[0].author === "ann" && r[0].url === "https://r.com/1"],
+  youtubeSearch: [s.youtubeSearch("x"), Array(2).fill({ videos: [{ url: "https://y.com/1", title: "T", channel: { name: "C" } }] }), (r) => r[0].url === "https://y.com/1" && r[0].title === "T"],
+  youtubeComments: [s.youtubeComments("https://y.com/1"), [
+    { comments: [{ text: "hi", author: { name: "ann" }, likes: 3 }] }, { comments: [{ content: "hi", author: { name: "ann" }, engagement: { likes: 3 } }] },
+  ], (r) => r[0].text === "hi" && r[0].author === "ann" && r[0].score === 3],
+  linkedinPosts: [s.linkedinPosts("x"), [
+    { found: true, data: { posts: [{ url: "https://l.com/1", text: "hi", authorName: "ann", reactionCount: 3 }] } }, { posts: [{ url: "https://l.com/1", description: "hi", author: { name: "ann" }, likeCount: 3 }] },
+  ], (r) => r[0].text === "hi" && r[0].author === "ann" && r[0].score === 3],
+  threadsPosts: [s.threadsPosts("x"), [
+    { found: true, data: { posts: [{ url: "https://www.threads.net/post/a", text: "hi", username: "ann", likeCount: 3 }] } }, { posts: [{ code: "a", caption: { text: "hi" }, user: { username: "ann" }, like_count: 3 }] },
+  ], (r) => r[0].text === "hi" && r[0].author === "ann" && r[0].score === 3 && r[0].url.endsWith("/post/a")],
+  webPages: [s.webPages("x"), [{ results: [{ url: "https://a.com", title: "T", text: "hi" }] }], (r) => r[0].text === "hi" && r[0].url === "https://a.com"],
   answer: [s.answer("q?"), [
     { answer: "Yes.", citations: [{ title: "T", url: "https://a.com" }] },
     { text_blocks: [{ type: "paragraph", snippet: "Yes." }], references: [{ index: 0, source: "T", link: "https://a.com" }] },
@@ -76,7 +99,7 @@ for (const [name, [routes, outputs, right]] of Object.entries(samples)) {
   test(`${name}: every route reads its provider's answer into the same shape`, () => {
     assert.equal(routes.length, outputs.length);
     for (const [i, r] of routes.entries()) {
-      assert.ok(r.maxCost > 0, `${r.provider} has a limit`);
+      assert.ok(r.maxCost > 0 || /\/free\//.test(r.endpoint), `${r.provider} has a limit`);
       const got = r.pick(outputs[i]);
       assert.ok(right(got), `${r.provider} ${r.endpoint}: ${JSON.stringify(got)}`);
       assert.throws(() => r.pick({ something: "else" }), `${r.provider} ${r.endpoint} accepts an answer it cannot read`);

@@ -1,7 +1,7 @@
 // Offline: node --test. Every request goes to a fake fetch.
 import assert from "node:assert/strict";
 import { beforeEach, test } from "node:test";
-import { ask, Budget, CallError, FAST, forgetHealth, llm, lookup, run, runFirst, timing } from "./index.js";
+import { ask, Budget, CallError, FAST, forgetHealth, llm, lookup, run, runFirst, timing, WATCH, watch } from "./index.js";
 
 timing.second = 0;
 let calls, answers;
@@ -177,6 +177,24 @@ test("ask reads JSON out of prose, and asks once more when there is none", async
   assert.ok(Math.abs(r.usd - 0.2) < 1e-9);
   answers = [say("cut", "length")];
   await assert.rejects(ask({ prompt: "p" }), (e) => /tokens/.test(e.message) && e.usd > 0);
+});
+
+test("watch sends a video the way Gemini takes it, reads its answer and its price", async () => {
+  process.env.CLOUDFLARE_ACCOUNT_ID = "acc";
+  const says = (text, finishReason = "STOP") => [200, { candidates: [{ content: { parts: [{ text: "hm", thought: true }, { text }] }, finishReason }], usageMetadata: { promptTokenCount: 1e6, candidatesTokenCount: 5e5, thoughtsTokenCount: 5e5 } }];
+  answers = [[400, { errors: [{ message: "no" }] }], says('{"a":1}')];
+  const budget = new Budget(20);
+  const r = await watch({ prompt: "p", json: true, budget, media: [{ data: Buffer.from("v"), type: "video/mp4" }, { youtube: "https://youtu.be/x" }] });
+  assert.deepEqual(r.data, { a: 1 });
+  assert.equal(r.model, WATCH[1]);
+  assert.ok(Math.abs(r.usd - 10.5) < 1e-9 && budget.usd === r.usd);
+  assert.match(calls[0].url, /accounts\/acc\/ai\/run$/);
+  const { parts } = calls[0].body.input.contents[0];
+  assert.deepEqual(parts[0], { inlineData: { mimeType: "video/mp4", data: "dg==" } });
+  assert.equal(parts[1].fileData.fileUri, "https://youtu.be/x");
+  assert.equal(parts[2].text, "p");
+  answers = [says("cut", "MAX_TOKENS")];
+  await assert.rejects(watch({ prompt: "p", media: [] }), (e) => /tokens/.test(e.message) && e.usd > 0);
 });
 
 test("lookup gives a miss back as null", async () => {
