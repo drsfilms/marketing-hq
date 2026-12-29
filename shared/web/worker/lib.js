@@ -61,6 +61,17 @@ export function triggers(jobs) {
 export const isPublic = (path, patterns = []) => patterns.some((p) => new RegExp(p).test(path));
 
 /**
+ * Whether another website sends this change through the browser of a person who is signed in: the login cookie goes along
+ * with such a request. Browsers say where a request comes from, and a page cannot fake it. Terminals say nothing.
+ */
+export function fromElsewhere(request) {
+  if (request.method === "GET" || request.method === "HEAD") return false;
+  const site = request.headers.get("sec-fetch-site"), origin = request.headers.get("origin");
+  if (site) return site !== "same-origin" && site !== "none";
+  return Boolean(origin) && origin !== new URL(request.url).origin;
+}
+
+/**
  * The app's answer to a webhook if it comes within `ms`, else an empty answer with the status `late` while the request
  * goes on. For senders that wait only a few seconds, such as Slack, when the container has to start first.
  */

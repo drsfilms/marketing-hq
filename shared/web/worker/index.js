@@ -2,7 +2,7 @@
 // `shared/web/app.mjs` copies it next to an app's app.json. Edit it here, never in the copy.
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import app from "./app.json";
-import { APP_HOST, FILES_HOST, SANDBOX_HOST, due, fileRequest, inTime, isPublic, withKey } from "./lib.js";
+import { APP_HOST, FILES_HOST, SANDBOX_HOST, due, fileRequest, fromElsewhere, inTime, isPublic, withKey } from "./lib.js";
 import { Runner } from "./runner.js";
 import { SandboxRunner } from "./sandbox.js";
 
@@ -21,6 +21,7 @@ export default {
     }
     if (!isPublic(path, app.publicPaths)) {
       if (!ctx.access) return new Response("Turn on Cloudflare Access for this Worker to use the app.", { status: 403 });
+      if (fromElsewhere(request)) return new Response("Not from another site.", { status: 403 });
       const email = (await ctx.access.getIdentity())?.email;
       if (email) headers.set("x-forwarded-email", email);
     }

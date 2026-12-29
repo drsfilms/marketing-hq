@@ -2,7 +2,7 @@
 
 Every web app in this repository runs the same way on Cloudflare:
 
-- **One Worker** in front: login through Cloudflare Access, public paths, scheduled jobs, API keys.
+- **One Worker** in front: login through Cloudflare Access, no changes sent by other websites, public paths, scheduled jobs, API keys.
 - **One container** behind it, built from the app's own Dockerfile. It starts on the first visit and stops when idle.
 - **Postgres** outside, reached with `DATABASE_URL`. The apps keep their SQL. PlanetScale works; so does any other Postgres.
 - **Monid** for every outside tool, and **Cloudflare AI Gateway** for language models, through one client.

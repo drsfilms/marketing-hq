@@ -1,7 +1,7 @@
 // Offline: node --test. The container is a fake; `app.mjs dev` runs the real one.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { containerEnv, credential, due, inTime, isPublic, parseCron, problems, triggers, withKey } from "./lib.js";
+import { containerEnv, credential, due, fromElsewhere, inTime, isPublic, parseCron, problems, triggers, withKey } from "./lib.js";
 import { Runner } from "./runner.js";
 import { SandboxRunner } from "./sandbox.js";
 
@@ -29,6 +29,14 @@ test("triggers cover every job's minute, also in half-hour time zones", () => {
 test("only listed paths are public", () => {
   assert.ok(isPublic("/v1/x", ["^/v1(/.*)?$"]));
   assert.ok(!isPublic("/api/v1/x", ["^/v1(/.*)?$"]) && !isPublic("/", undefined));
+});
+
+test("a change that another website sends is refused, a person's own page and a terminal are not", () => {
+  const ask = (method, headers = {}) => fromElsewhere(new Request("https://app.test/api/x", { method, headers }));
+  for (const site of ["cross-site", "same-site"]) assert.ok(ask("POST", { "sec-fetch-site": site }) && ask("DELETE", { "sec-fetch-site": site }));
+  assert.ok(ask("POST", { origin: "https://evil.test" }) && ask("POST", { origin: "null" }));
+  for (const site of ["same-origin", "none"]) assert.ok(!ask("POST", { "sec-fetch-site": site }));
+  assert.ok(!ask("POST") && !ask("PUT", { origin: "https://app.test" }) && !ask("GET", { "sec-fetch-site": "cross-site" }));
 });
 
 test("a webhook gets an answer in time, and the request goes on when the app is slow", async () => {
