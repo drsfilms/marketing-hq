@@ -12,7 +12,7 @@
   "scripts": {
     "dev": "npm run -w @app/dashboard dev",
     "build": "npm run -w @app/dashboard build",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p packages/dashboard",
     "test": "env -u DATABASE_URL -u REPLICA_DATABASE_URL PGLITE_DIR=memory FILES_DIR=./.data/test-files tsx packages/core/src/ad-spy.test.ts",
     "db:migrate": "npm run -w @app/core db:migrate",
     "start": "npm run -w @app/dashboard start"

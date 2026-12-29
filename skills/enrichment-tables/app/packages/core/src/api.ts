@@ -3,7 +3,7 @@ import { pool, q, one, columnsOf, queueCells, setText, insertRows, nextPositionA
 import { cascade, queueNewRows } from "./worker";
 import { publicPresets, publicSources, byId, customRoute, sourceById, guessInputs } from "./presets";
 import { parseCsv, toCsv, leafPaths, renameTokens, deps } from "./template";
-import { cellLimit, estimate, compileFormula } from "./runner";
+import { AI_LIMIT, cellLimit, estimate, compileFormula } from "./runner";
 import { Budget, llm, MODELS, DEFAULT_MODEL, modelsFor } from "./tools";
 import { agentPrompt } from "./prompt";
 
@@ -203,7 +203,7 @@ async function runMode(colId: number, run: string) {
 route("GET", "/health", async () => ({ ok: true }));
 
 route("GET", "/api/meta", async (_, __, url) => ({
-  presets: publicPresets(), sources: publicSources(), models: MODELS, defaultModel: DEFAULT_MODEL,
+  presets: publicPresets(), sources: publicSources(), models: MODELS, defaultModel: DEFAULT_MODEL, aiLimit: AI_LIMIT,
   agentPrompt: agentPrompt(url.origin),
 }));
 

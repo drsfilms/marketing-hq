@@ -84,7 +84,7 @@ try {
   });
   await check("agent prompt", async () => {
     const p = await get("/api/agent-prompt");
-    if (!String(p.prompt).includes("cli.mjs sql")) throw new Error("prompt");
+    if (!String(p.prompt).includes("/api/sql")) throw new Error("prompt");
   });
 } catch (e) {
   fails++;

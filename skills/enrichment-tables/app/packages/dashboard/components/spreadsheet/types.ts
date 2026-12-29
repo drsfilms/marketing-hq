@@ -104,6 +104,8 @@ export type LeadSource = {
 export type ModelOption = { id: string; name: string };
 
 export type Meta = {
+  /** The most one AI cell may cost, in US dollars. */
+  aiLimit: { plain: number; web: number };
   presets: Preset[];
   sources: LeadSource[];
   models: ModelOption[];

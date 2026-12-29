@@ -257,7 +257,7 @@ async function runTyped(col: any, ctx: any, key: string, budget: Budget) {
 
 // ---------- money (US dollars per row) ----------
 const isBest = (cfg: any) => cfg.model === MODELS[1].id;
-const AI_LIMIT = { plain: 0.1, web: 0.25 };
+export const AI_LIMIT = { plain: 0.1, web: 0.25 };
 
 /** The usual price of one row, for the preview. A waterfall is counted as if every step had to run. */
 export function estimate(col: any): number {

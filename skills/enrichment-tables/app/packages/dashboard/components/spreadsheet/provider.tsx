@@ -2,7 +2,7 @@
 
 import { createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode, type MouseEvent } from "react";
 import { api } from "./api";
-import { blankDraft, columnSig, defaultSteps, estimateDraft, fieldLabel, fmtUsd, guessLocal, TYPE, visibleRows } from "./model";
+import { blankDraft, columnSig, defaultSteps, estimateDraft, draftLimit, fieldLabel, fmtUsd, guessLocal, TYPE, visibleRows } from "./model";
 import type {
   CellDetail, Changes, Column, ColumnConfig, DialogState, Draft, Drawer, Filter, MenuEntry, MenuState,
   Meta, PopState, Preset, Row, RowsPage, Sort, SourceRun, TableInfo, TableListItem, Toast,
@@ -448,7 +448,7 @@ function useActions(patch: (fn: (state: State) => State) => State, ref: { curren
         if ((run === "all" || run === "first10") && draft.type !== "text") {
           const per = estimateDraft(draft, meta.presets);
           const count = run === "first10" ? Math.min(10, ref.current.rows.length) : ref.current.rows.length;
-          if (!(await confirmCost(count, per * count, `"${draft.name || TYPE[draft.type]?.name || "column"}"`))) return;
+          if (!(await confirmCost(count, per * count, draftLimit(draft, meta) * count, `"${draft.name || TYPE[draft.type]?.name || "column"}"`))) return;
         }
         const outputs = draftOutputs(draft, meta.presets);
         const result = draft.id

@@ -1,4 +1,4 @@
-import type { Column, ColumnConfig, Draft, Filter, IconName, Json, Preset, Row, Sort } from "./types";
+import type { Column, ColumnConfig, Draft, Filter, IconName, Json, Meta, Preset, Row, Sort } from "./types";
 
 export const ROWH = 36;
 export const NUMW = 68;
@@ -97,6 +97,17 @@ export function estimateDraft(draft: Draft, presets: Preset[]): number {
     const best = String(cfg.model).includes("sonnet");
     return cfg.web ? (best ? 0.08 : 0.012) : best ? 0.01 : 0.0005;
   }
+  return 0;
+}
+
+/** The most one row of this column can cost, as the server's cellLimit counts it. */
+export function draftLimit(draft: Draft, meta: Pick<Meta, "presets" | "aiLimit">): number {
+  const cfg = draft.config;
+  const preset = (id: string | undefined) => meta.presets.find((item) => item.id === id);
+  if (cfg.maxUsd !== undefined && String(cfg.maxUsd) !== "" && Number(cfg.maxUsd) >= 0) return Number(cfg.maxUsd);
+  if (draft.type === "enrich") return preset(cfg.preset)?.limit || 0;
+  if (draft.type === "waterfall") return (cfg.steps || []).reduce((sum, step) => sum + (preset(step.preset)?.stepLimit || 0), 0);
+  if (draft.type === "ai") return cfg.web ? meta.aiLimit.web : meta.aiLimit.plain;
   return 0;
 }
 
