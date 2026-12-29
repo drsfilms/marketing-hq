@@ -29,6 +29,37 @@ await assert.rejects(() => enrichPeople(
 ), ToolTransientError);
 assert.equal(saved, false);
 
+// When the search for an email ends, and which address wins.
+const lookup = async (d, answers) => {
+  const asked = [];
+  globalThis.fetch = async (_, init) => {
+    const { endpoint, input } = JSON.parse(init.body);
+    asked.push(endpoint);
+    const output = endpoint === "/email-verifier" ? { data: { status: answers.check[input.queryParams.email] } } : answers[endpoint];
+    return Response.json({ runId: "r", status: "COMPLETED", output, cost: { value: 0.01 } });
+  };
+  let row;
+  await enrichPeople([{ urn: "ACoAA1", data: d }], "k", { usd: 0 }, async (_, r) => { row = r; });
+  return { ...row, finders: asked.filter((e) => e !== "/email-verifier").length };
+};
+const jane = { firstName: "Jane", lastName: "Doe", company: "Acme, Inc.", profileUrl: "https://www.linkedin.com/in/jane" };
+const amf = (email, company) => ({ email_status: "valid", valid_email: email, person_company_name: company });
+const apollo = (email, status) => ({ person: { email, email_status: status, linkedin_url: "http://www.linkedin.com/in/jane", organization: { name: "Acme", primary_domain: "acme.com" } } });
+
+// The employer's server accepts everything: an address the provider has confirmed is as good as it gets.
+let found = await lookup(jane, { "/find-email/person": amf("jane@acme.com", "Acme"), check: { "jane@acme.com": "accept_all" } });
+assert.deepEqual([found.email, found.verify, found.firmo.companyDomain, found.finders], ["jane@acme.com", "catch_all", "acme.com", 1]);
+// An address at her side business loses against one at her employer, and never names the employer's domain.
+found = await lookup({ ...jane, lastName: "D." }, {
+  "/find-email/person": amf("jane@pottery.com", "Jane's Pottery"), "/people/match": apollo("jdoe@acme.com", "verified"),
+  check: { "jane@pottery.com": "valid", "jdoe@acme.com": "accept_all" },
+});
+assert.deepEqual([found.email, found.source, found.firmo.companyDomain, found.finders], ["jdoe@acme.com", "apollo", "acme.com", 2]);
+found = await lookup({ ...jane, lastName: "D." }, {
+  "/find-email/person": amf("jane@pottery.com", "Jane's Pottery"), "/people/match": { person: null }, check: { "jane@pottery.com": "valid" },
+});
+assert.deepEqual([found.email, found.firmo.companyDomain], ["jane@pottery.com", ""]);
+
 const person = (urn, comment) => ({
   urn, name: urn, headline: "CEO", profileUrl: `https://www.linkedin.com/in/${urn}`,
   comment, commentUrl: `https://www.linkedin.com/feed/update/${urn}`, reactionType: "LIKE",

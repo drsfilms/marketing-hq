@@ -94,6 +94,8 @@ async function runOnce(request, idem, timeout) {
     await sleep(pause);
     r = await monid("GET", `/v1/runs/${runId}`);
   }
+  // A key that was used before is answered with the finished run, but without its output and cost.
+  if (r.output === undefined && !r.cost) r = await monid("GET", `/v1/runs/${runId}`);
   const usd = r.cost?.value || 0;
   const status = r.providerResponse?.httpStatus || 200;
   if (r.status === "COMPLETED" && status < 400) return { output: r.output, usd, runId };

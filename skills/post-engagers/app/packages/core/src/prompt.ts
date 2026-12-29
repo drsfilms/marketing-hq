@@ -5,7 +5,7 @@ export function agentPrompt(origin: string): string {
     "You are setting up my Post Engagers app. Do the work yourself. Do not send me into the app to paste a URL and click Scrape engagers or Start tracking.",
     "",
     "What this app is",
-    "It turns LinkedIn engagement into a verified lead list. A post URL pulls the people who reacted or commented (up to 100 of each), one row per person, opens the profile, and finds a work email with Anymail Finder, then Hunter, then Apollo. Hunter checks each email. A LinkedIn profile can be watched daily: each morning the app pulls that profile's new posts through the same pipeline. The list is searchable and exports to CSV. There is no LinkedIn login. Lookups are paid in US dollars from the Monid wallet.",
+    "It turns LinkedIn engagement into a verified lead list. A post URL pulls the people who reacted or commented (up to 100 of each), one row per person, opens the profile, and finds a work email with Anymail Finder, then Apollo, then Hunter. Hunter checks each email. A LinkedIn profile can be watched daily: each morning the app pulls that profile's new posts through the same pipeline. The list is searchable and exports to CSV. There is no LinkedIn login. Lookups are paid in US dollars from the Monid wallet.",
     "",
     `The app runs at ${origin}. Use the post-engagers skill.`,
     "",

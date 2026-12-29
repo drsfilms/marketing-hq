@@ -1,5 +1,6 @@
 // The whole pipeline against a fake Monid: post → people → profiles → emails, and a tracked profile. Offline.
-// The answers follow the output notes of Monid's inspect; no paid run has confirmed them yet.
+// The answers have the shape a paid run returned on 2026-12-29, with invented people. Not seen for real yet:
+// /linkedin.profile_posts_full and a profile that does not exist.
 import assert from "node:assert/strict";
 import { timing } from "@app/client";
 import { resetCoreEnvCache } from "./config.ts";
@@ -37,11 +38,11 @@ const answers: Record<string, (i: Input) => [unknown, number]> = {
     if (id === "ACoA4") return [404, 0];
     return [{ data: { ACoA1: profile("Ada", "Lovelace", "Analytical Engines"), ACoA2: profile("Bob", "Ross", "Happy Trees"), ACoA3: profile("Cy", "Young", "") }[id] }, 0.004];
   },
-  "/find-email/person": ({ body }) => (body?.first_name === "Ada" ? [{ email_status: "valid", valid_email: "ada@engines.com" }, 0.0195] : [{ email_status: "not_found", valid_email: null }, 0]),
-  "/email-finder": ({ queryParams }) => (queryParams?.first_name === "Bob" ? [{ data: { email: "bob@trees.com" } }, 0.0245] : [{ data: { email: null } }, 0]),
+  "/find-email/person": ({ body }) => (body?.first_name === "Ada" ? [{ email_status: "valid", valid_email: "ada@engines.com", person_company_name: "Analytical Engines, Ltd." }, 0.0195] : [{ email_status: "not_found", valid_email: null }, 0]),
+  "/email-finder": ({ queryParams }) => (queryParams?.domain === "trees.com" ? [{ data: { email: "bob@trees.com" } }, 0.0245] : [{ data: { email: null } }, 0]),
   "/people/match": ({ queryParams }) => (queryParams?.first_name === "Bob"
-    ? [{ person: { email: "b.ross@trees.com", linkedin_url: "http://www.linkedin.com/in/bob", organization: { estimated_num_employees: 12 } } }, 0.026] : [{ person: null }, 0]),
-  "/email-verifier": ({ queryParams }) => [{ data: { status: queryParams?.email === "bob@trees.com" ? "accept_all" : "valid" } }, 0.01225],
+    ? [{ person: { email: null, email_status: "unavailable", linkedin_url: "http://www.linkedin.com/in/bob", organization: { name: "Happy Trees", primary_domain: "trees.com", estimated_num_employees: 12 } } }, 0.026] : [{ person: null }, 0]),
+  "/email-verifier": () => [{ data: { status: "valid" } }, 0.01225],
   "/linkedin.profile_posts_full": ({ body }) => [{ data: {
     items: body?.cursor
       ? [{ id: "7300000000000000003", url: "https://www.linkedin.com/feed/update/urn:li:activity:7300000000000000003/", createdUtc: Date.now() / 1000 - 40 * 86400, author: { handle: "ada" } }]
@@ -104,7 +105,9 @@ const people = Object.fromEntries((await api("GET", `/api/jobs/${job.id}/people`
 assert.equal(people.ACoA1.email, "ada@engines.com");
 assert.equal(people.ACoA1.emailSource, "anymailfinder");
 assert.equal(people.ACoA1.companyDomain, "engines.com");
-assert.equal(people.ACoA2.email, "b.ross@trees.com"); // the catch-all from Hunter lost against Apollo's verified one
+assert.equal(people.ACoA2.email, "bob@trees.com"); // Apollo knew only the domain, Hunter got it from there
+assert.equal(people.ACoA2.companyDomain, "trees.com");
+assert.equal(count("/email-finder"), 1); // never without a domain
 assert.equal(people.ACoA2.companySize, "12");
 assert.equal(people.ACoA3.comment, "great");
 assert.equal(people.ACoA3.email, "");

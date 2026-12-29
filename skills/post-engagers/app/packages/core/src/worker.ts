@@ -160,10 +160,10 @@ async function findEmails(job: JobRow, key: string): Promise<void> {
       await enrichPeople(rows, `${key}-e`, spend, async (urn: string, r: { email: string; source: string | null; verify: string | null; tried: unknown; firmo: Record<string, unknown> }) => {
         await pool.query(
           `UPDATE people SET email = NULLIF($2,''), email_source = $3, email_verify = $4, enrich = $5::jsonb,
-             data = data || $6::jsonb || CASE WHEN $7::text IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('companyDomain', $7::text) END,
+             data = data || $6::jsonb,
              enriched_at = now(), updated_at = now()
            WHERE urn = $1`,
-          [urn, r.email, r.source, r.verify, JSON.stringify(r.tried), JSON.stringify(r.firmo), r.email ? r.email.split("@")[1] : null]);
+          [urn, r.email, r.source, r.verify, JSON.stringify(r.tried), JSON.stringify(r.firmo)]);
       });
     } finally {
       await addCredits(job.id, spend.usd); // also what was spent before a failure

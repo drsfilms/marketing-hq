@@ -104,7 +104,7 @@ export function flattenProfile(x) {
     title,
     company: cur.companyName || "",
     companyLinkedin: cur.companyLinkedinUrl || "",
-    companyDomain: "", // filled from the work email once one is found
+    companyDomain: "", // filled by the email search
     companySite: (x.websites || []).map(hostOf).find(Boolean) || "",
     industry: nameOf(x.industry),
     seniority: seniorityOf(title),

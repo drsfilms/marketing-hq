@@ -34,7 +34,8 @@ The `credits` column of `jobs` holds US dollars. The name is from the first migr
 ## Tests
 
 `npm test` is offline and free. `pipeline.test.ts` runs a post and a tracked profile from start to finish against a fake
-Monid. Its answers follow Monid's documentation; correct them after the first paid run shows the real ones.
+Monid. Its answers have the shape a paid run returned on 2026-12-29, except the tracked profile's posts, which
+follow Monid's documentation.
 
 ## UI
 

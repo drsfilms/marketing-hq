@@ -67,7 +67,8 @@ const answer = await llm({ model: "...", messages: [...] });
 ```
 
 - Every paid call names a limit in dollars. Monid refuses a dearer call without charging.
-- Every call carries an idempotency key. Pass your own `key` when a restart must not pay twice.
+- Every call carries an idempotency key. Pass your own `key` when a restart must not pay twice: the same key and input
+  returns the first run's answer for free.
 - An error is a `CallError` with `retry`, `code`, `providerStatus` and what the failed call cost.
 - Look up a new endpoint's schema and price with Monid's `/v1/discover` and `/v1/inspect` first. Both are free.
 

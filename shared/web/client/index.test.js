@@ -40,13 +40,19 @@ test("a network error, a 429 and a 5xx are retried with the same idempotency key
 });
 
 test("the same key replays, a new attempt after a failed run does not", async () => {
-  answers = [[200, { runId: "r1", status: "FAILED", reason: "boom" }], [200, done({ runId: "r2" })]];
+  answers = [[200, { runId: "r1", status: "FAILED", reason: "boom", cost: { value: 0 } }], [200, done({ runId: "r2" })]];
   assert.equal((await run("p", "/e", { maxCost: 0, key: "k", attempts: 2 })).runId, "r2");
   const [a, b] = calls.map((c) => c.headers["idempotency-key"]);
   assert.notEqual(a, b);
   answers = [[200, done()]];
   await run("p", "/e", { maxCost: 0, key: "k" });
   assert.equal(calls[2].headers["idempotency-key"], a);
+});
+
+test("a replayed run comes back without its output, so it is fetched", async () => {
+  answers = [[202, { runId: "r1", status: "COMPLETED", outcome: "SUCCEEDED" }], [200, done()]];
+  assert.deepEqual(await run("p", "/e", { maxCost: 0, key: "k" }), { output: { ok: 1 }, usd: 0.01, runId: "r1" });
+  assert.equal(calls[1].url, "https://api.monid.ai/v1/runs/r1");
 });
 
 test("a provider 404 is told apart from a Monid 404, whatever the HTTP status", async () => {
