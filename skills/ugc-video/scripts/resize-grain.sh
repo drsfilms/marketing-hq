@@ -22,7 +22,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-# near-9:16 sources (480x854, Seedance's 496x864) fill an exact 1080x1920, cropping a few pixels; anything else keeps its aspect ratio
+# near-9:16 sources (480x854, Seedance's 496x864, 720x1280) fill an exact 1080x1920, cropping a few pixels; anything else keeps its aspect ratio
 DIMS=$(ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=s=x:p=0 "$IN")
 W=${DIMS%x*}; H=${DIMS#*x}
 if (( $(python3 -c "print(int(abs($W/$H - 9/16) < 0.02))") )); then

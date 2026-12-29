@@ -104,7 +104,7 @@
       "name": "static-ads",
       "version": "0.2.0",
       "path": "skills/static-ads",
-      "summary": "Pull a brand's Ad Library ads and site style, then generate five static Meta ads with GPT Image 2.5",
+      "summary": "Pull a brand's Ad Library ads and site style, then generate five static Meta ads: Seedream 5.5 drafts, Nano Banana 3 finals",
       "thumbnails": {
         "light": "thumbnails/light.webp",
         "dark": "thumbnails/dark.webp"
@@ -114,7 +114,7 @@
       "name": "ugc-video",
       "version": "0.3.0",
       "path": "skills/ugc-video",
-      "summary": "Turn a script into a vertical UGC ad with a cloned voice, a Seedance talking head, and local word fixes",
+      "summary": "Turn a script into a vertical UGC ad with a cloned voice, a Muse Video 2 talking head, and local word fixes",
       "thumbnails": {
         "light": "thumbnails/light.webp",
         "dark": "thumbnails/dark.webp"
@@ -194,7 +194,7 @@
       "name": "ai-story-shorts",
       "version": "0.2.0",
       "path": "skills/ai-story-shorts",
-      "summary": "Turn a true story or a crazy-facts topic into a 30-60 s vertical animated short in a hand-inked cartoon style: fact-checked script, original cast with model sheets, one GPT Image 2.5 still per shot, Seedance 2.5 clips, narrator voice, word-timed captions, whip cuts, music and a few sound effects, all through Monid",
+      "summary": "Turn a true story or a crazy-facts topic into a 30-60 s vertical animated short in a hand-inked cartoon style: fact-checked script, original cast with model sheets, one Nano Banana 3 still per shot, Muse Video 2 clips, narrator voice, word-timed captions, whip cuts, music and a few sound effects, on Venice credits first and then Monid",
       "thumbnails": {
         "light": "thumbnails/light.webp",
         "dark": "thumbnails/dark.webp"

@@ -195,7 +195,8 @@ def spent(ledger):
     """Real dollars in a ledger. A resumed run can be in it twice; it counts once."""
     if not os.path.exists(ledger):
         return 0.0
-    return sum({d["runId"]: d["usd"] for d in map(json.loads, open(ledger))}.values())
+    with open(ledger) as f:
+        return sum({d["runId"]: d["usd"] for d in map(json.loads, f)}.values())
 
 
 def _save(state, d):

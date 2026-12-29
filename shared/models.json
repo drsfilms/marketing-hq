@@ -1,0 +1,58 @@
+{
+  "about": "Which model and which provider each step uses. Read by shared/media.py. To change it for one project, put a marketing-models.json in that project's folder with only the keys that differ; see README.md.",
+
+  "providers": ["venice", "monid", "topview"],
+
+  "steps": {
+    "story.draft": {"model": "seedream-5.5", "resolution": "1K"},
+    "story.sheet": {"model": "nano-banana-3", "resolution": "2K"},
+    "story.still": {"model": "nano-banana-3", "resolution": "1K"},
+    "story.clip":  {"model": "muse-video-2"},
+    "ad.draft":    {"model": "seedream-5.5", "resolution": "1K"},
+    "ad.final":    {"model": "nano-banana-3", "resolution": "2K"},
+    "ugc.clip":    {"model": "muse-video-2"}
+  },
+
+  "topview_usd_per_credit": 0.36,
+
+  "models": {
+    "seedream-5.5": {
+      "kind": "image", "resolution": "1K",
+      "venice": {"text": "seedream-v5-5", "refs": "seedream-v5-5-edit"},
+      "topview": {"name": "Seedream 5.5", "credits": {"1K": 0.2, "2K": 0.3}},
+      "monid": {"provider": "bytedance", "text": "/v1/image/seedream-5.5", "refs": "/v1/image/seedream-5.5"}
+    },
+    "nano-banana-3": {
+      "kind": "image", "resolution": "1K", "fallback": "nano-banana-2.1",
+      "venice": {"text": "nano-banana-3", "refs": "nano-banana-3-edit"},
+      "topview": {"name": "Nano Banana 3", "credits": {"1K": 0.25, "2K": 0.35, "4K": 0.7}}
+    },
+    "nano-banana-2.1": {
+      "kind": "image", "resolution": "1K",
+      "venice": {"text": "nano-banana-2-1", "refs": "nano-banana-2-1-edit"},
+      "topview": {"name": "Nano Banana 2.1", "credits": {"1K": 0.25, "2K": 0.35, "4K": 0.7}},
+      "monid": {"provider": "gemini", "text": "/v1/image/nano-banana-2.1", "refs": "/v1/image/nano-banana-2.1-edit"}
+    },
+    "krea-3": {
+      "kind": "image", "resolution": "1K", "fallback": "seedream-5.5",
+      "venice": {"text": "krea-3", "refs": "krea-3-edit"}
+    },
+    "muse-video-2": {
+      "kind": "video", "resolution": "720p", "fallback": "seedance-2.5",
+      "venice": {"first_frame": "muse-video-2-image-to-video", "refs": "muse-video-2-reference-to-video"},
+      "topview": {"name": "Muse Video 2", "credits_per_second": {"720p": 0.2}}
+    },
+    "seedance-2.5": {
+      "kind": "video", "resolution": "480p", "can_mute": true,
+      "venice": {"first_frame": "seedance-2-5-image-to-video-basic", "refs": "seedance-2-5-reference-to-video-basic"},
+      "topview": {"name": "Seedance 2.5", "credits_per_second": {"480p": 0.7, "720p": 1.5}},
+      "monid": {"provider": "bytedance", "first_frame": "/v1/video/seedance-2.5", "refs": "/v1/video/seedance-2.5"}
+    },
+    "seedance-2.5-flash": {
+      "kind": "video", "resolution": "480p", "can_mute": true,
+      "venice": {"first_frame": "seedance-2-5-flash-image-to-video-basic", "refs": "seedance-2-5-flash-reference-to-video-basic"},
+      "topview": {"name": "Seedance 2.5 Flash", "credits_per_second": {"480p": 0.5, "720p": 1.0}},
+      "monid": {"provider": "bytedance", "first_frame": "/v1/video/seedance-2.5-flash", "refs": "/v1/video/seedance-2.5-flash"}
+    }
+  }
+}

@@ -1,18 +1,28 @@
 ---
 name: ai-story-shorts
-description: "When the user wants a short animated story video, or asks to turn a true story, a legend or a 'crazy facts about…' topic into a 30–60 second vertical cartoon: faceless story shorts, animated history, this hand-inked cel style. Fact-checks the story, writes a fast narrated script, designs an original cast, makes one GPT Image 2.5 still per shot, animates each with Seedance 2.5, and edits it with a narrator voice, word-timed captions, whip transitions, music and a few sound effects. Every outside call goes through Monid. For talking-head ads, see ugc-video. Also /ai-story-shorts."
+description: "When the user wants a short animated story video, or asks to turn a true story, a legend or a 'crazy facts about…' topic into a 30–60 second vertical cartoon: faceless story shorts, animated history, this hand-inked cel style. Fact-checks the story, writes a fast narrated script, designs an original cast, makes one still per shot (Nano Banana 3), animates each (Muse Video 2), and edits it with a narrator voice, word-timed captions, whip transitions, music and a few sound effects. Uses Venice membership credits first, then Monid. For talking-head ads, see ugc-video. Also /ai-story-shorts."
 argument-hint: "<story, person or topic> [length] [reference video]"
 ---
 
 # ai-story-shorts
 
-Story → script + fact check → `story.json` → character sheets → one still per shot (GPT Image 2.5) → one clip per still (Seedance 2.5, 480p) → voice, word times, music → edit → `out/<slug>.mp4`.
+Story → script + fact check → `story.json` → character sheets → one still per shot → one clip per still → voice, word times, music → edit → `out/<slug>.mp4`.
 
-A 35-second short is about 15 shots. At Monid's live prices on 2026-12-29 the bundled example (35 s, 15 shots) comes to about **$9.20** with the defaults, or about **$6.50** with `--model seedance-2.5-flash`. About 85% is Seedance. `make.py estimate` gives today's price for the story at hand.
+## Models
+
+| Step | Model | When Venice has no credits: Monid |
+|---|---|---|
+| `story.draft` | Seedream 5.5 | the same model |
+| `story.sheet`, `story.still` | Nano Banana 3 | Nano Banana 2.1 (Monid has no Nano Banana 3) |
+| `story.clip` | Muse Video 2, 720p | Seedance 2.5, 480p (Monid has no Muse) |
+
+The switch is automatic, shot by shot. To change a model or the order of the providers for one project, put a `marketing-models.json` in the short's folder or above it, for example `{"steps": {"story.still": {"model": "krea-3"}}}`. `shared/models.json` lists the names, and `python3 <repo>/shared/media.py check <folder>` shows what each step would use now and its price, for free.
+
+A 35-second short is about 15 shots. At live prices on 2026-12-29 the bundled example (35 s, 15 shots) comes to about **$5.90** on Venice credits, or about **$9.00** when everything runs on Monid. `make.py estimate` gives today's price for the story at hand.
 
 ## Money
 
-Paid calls are billed in US dollars to the Monid wallet. **Never spend without a yes:** run `estimate`, tell the user the dollars, wait, then pass the amount they agreed to as `--max-cost`. It is the total for the short, with what it has cost already. The script stops before a paid step that would go over it, and also when the wallet cannot cover the rest.
+Images and clips spend Venice credits first (100 credits are one dollar), then the Monid wallet. Voice, word times and music are always on Monid. All prices are in US dollars. **Never spend without a yes:** run `estimate`, tell the user the dollars, wait, then pass the amount they agreed to as `--max-cost`. It is the total for the short, with what it has cost already. The script stops before a paid step that would go over it, and also when the Monid wallet cannot cover its part.
 
 ## 1. Pick the story and check the facts
 
@@ -63,11 +73,13 @@ Rules:
 ## 4. Estimate, then make the character sheets
 
 ```bash
-python3 <skill>/scripts/make.py estimate shorts/<slug>                 # free: live prices, step by step, and the wallet balance
+python3 <skill>/scripts/make.py estimate shorts/<slug>                 # free: live prices, step by step, and who would make it
 python3 <skill>/scripts/make.py sheets shorts/<slug> --max-cost <dollars>
 ```
 
-Tell the user the estimate and wait for a yes before any paid step. If the wallet is close to the estimate, say so: a redone shot costs about $0.60. `sheets` makes one model sheet per character (GPT Image 2.5, about $0.12 each) in `sheets/`. Show them to the user. If a design is wrong, change its description in `story.json`, delete that sheet, and run `sheets` again.
+Tell the user the estimate and wait for a yes before any paid step. If the Monid wallet is close to its part of the estimate, say so. `sheets` makes one model sheet per character (about $0.16 each) in `sheets/`. Show them to the user. If a design is wrong, change its description in `story.json`, delete that sheet, and run `sheets` again.
+
+Optional: `make.py drafts shorts/<slug> --max-cost <dollars>` makes one cheap still per shot in `drafts/` (about $0.04 to $0.07 each), to check the framing before the finals. Fix `img` in `story.json` where a draft is wrong. The drafts are not used in the video.
 
 ## 5. Run
 
@@ -77,8 +89,8 @@ python3 <skill>/scripts/make.py run shorts/<slug> --max-cost <dollars>
 
 This runs in order: voice (MiniMax speech-02-hd) → word times (ElevenLabs Scribe) → shot times → stills → clips (4 shots at a time) → music (ElevenLabs) → edit. It takes 15–30 minutes. Run it in the background and tell the user it is working.
 
-- Finished steps are cached. If anything fails, run the same command again: it only redoes what is missing. A run that was still going at Monid is picked up again, not paid twice.
-- `--res 720p` for sharper clips and `--model seedance-2.5-flash` for cheaper ones. Run `estimate` with the same flags to see the price. `--quality medium` makes cheaper stills.
+- Finished steps are cached. If anything fails, run the same command again: it only redoes what is missing. A clip that was still rendering is picked up again, not paid twice.
+- The log says which model and which provider made each picture and clip. If the credits ran out in the middle, some shots are Seedance clips at 480p and the rest are Muse at 720p. Tell the user which ones.
 - `--parallel N` to change how many shots run at once.
 
 ## 6. Check it before you hand it over
@@ -92,20 +104,21 @@ Open `out/contact-sheet.jpg` (a frame every 2 seconds) and look at every frame:
 python3 <skill>/scripts/make.py redo shorts/<slug> s04 s09 --max-cost <new total>
 ```
 
-`redo` deletes those shots' stills and clips, makes them again, and re-edits. Each redone shot costs about $0.60 at 480p, so ask first. `--max-cost` counts what the short has cost so far.
+`redo` deletes those shots' stills and clips, makes them again, and re-edits. Each redone shot costs about $0.35 on Venice and about $0.60 on Monid, so ask first. `--max-cost` counts what the short has cost so far.
 
 Tell the user what came out weaker than planned and give them the MP4 path: `shorts/<slug>/out/<slug>.mp4`.
 
 ## Using a reference video
 
-If the user gives a video in the style they want, look at frames from it, but **do not send its frames to GPT Image as style references when people are in them**: the model copies those people into new shots. The bundled `style/` frames have no main characters on purpose. You can describe the look you see in `img` instead.
+If the user gives a video in the style they want, look at frames from it, but **do not send its frames to the image model as style references when people are in them**: the model copies those people into new shots. The bundled `style/` frames have no main characters on purpose. You can describe the look you see in `img` instead.
 
 ## Known limits
 
-- GPT Image rate-limits at about 30 calls at once ("call frequency is too high"). The script retries with a back-off. Do not run more than about 20 shots across all shorts at the same time.
-- Seedance on BytePlus sometimes answers "Internal Server Error" for a still with many people in it. The script tries that shot again (up to 5 times, with a back-off). `costs.jsonl` shows what each try really cost. If a shot still fails, simplify the still (fewer people) and `redo` it.
-- First-frame Seedance needs the `adaptive` ratio; a fixed 9:16 is refused. The stills are already 9:16.
-- Stills and audio go to the vendors as signed links from Monid's file system (`shared/monid.py upload`). The links last a day; a later run signs new ones.
+- No paid call to Venice has been made with this code yet. The requests follow its documentation; check the first picture and the first clip before you run the rest.
+- Muse Video 2 always makes sound. The edit ignores the sound of every clip.
+- A provider that refuses the content of a shot stops that shot. It is not sent to another provider. Change its `img` or `mov` and run again.
+- Seedance on BytePlus sometimes answers "Internal Server Error" for a still with many people in it. The script tries again with a back-off. If a shot still fails, simplify the still (fewer people) and `redo` it.
+- Stills and audio go to the vendors as signed links from Monid's free file system (`shared/monid.py upload`), so the Monid key is needed even when Venice makes everything. The links last a day; a later run signs new ones.
 - A shot shorter than 4 seconds still renders 4 seconds of video (the minimum), so many very short shots raise the cost.
 - Captions use Arial Rounded Bold on a Mac and DejaVu Sans Bold on Linux.
 
@@ -114,6 +127,7 @@ If the user gives a video in the style they want, look at frames from it, but **
 | Need | Install |
 |---|---|
 | Monid API key and wallet balance | a network secret for `api.monid.ai`, or `MONID_API_KEY` in the environment. Never write the key in a file |
-| `shared/monid.py` | in this repository. If only this skill folder is installed, set `MARKETING_SKILLS_SHARED` to the folder that holds `monid.py` |
+| Venice API key (optional) | a network secret for `api.venice.ai`, or `VENICE_API_KEY`. Without it everything runs on Monid |
+| `shared/` | in this repository. If only this skill folder is installed, set `MARKETING_SKILLS_SHARED` to the folder that holds `media.py`, `monid.py` and `models.json` |
 | Python 3 with numpy and pillow | `pip3 install numpy pillow` (the script checks before any paid call) |
 | ffmpeg + ffprobe | `brew install ffmpeg` |

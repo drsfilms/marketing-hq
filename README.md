@@ -6,7 +6,8 @@ This is a fork of [graphed-inc/marketing-skills](https://github.com/graphed-inc/
 
 | Skills | Outside calls go through |
 |---|---|
-| `ai-story-shorts`, `ugc-video`, `static-ads`, `enrich-linkedin-engagers` | Monid, with one shared client: [`shared/monid.py`](shared/monid.py) |
+| `ai-story-shorts`, `ugc-video`, `static-ads` | images and video: Venice membership credits first, then Monid, through [`shared/media.py`](shared/media.py). Everything else: Monid |
+| `enrich-linkedin-engagers` | Monid, with one shared client: [`shared/monid.py`](shared/monid.py) |
 | `post-to-video`, `tesseract-motion` | nothing, they run on your machine |
 | the other 17 | still the `graphed` CLI and a Graphed account. Not moved yet |
 
@@ -168,7 +169,7 @@ Each skill's description names the related skill to use instead, so your agent p
 
 ## Installation
 
-Clone the repository and link the skills into your agent, so they keep finding `shared/monid.py`:
+Clone the repository and link the skills into your agent, so they keep finding `shared/`:
 
 ```bash
 git clone https://github.com/drsfilms/marketing-hq.git
@@ -176,12 +177,13 @@ cd your-project && mkdir -p .claude/skills
 ln -s /path/to/marketing-hq/skills/* .claude/skills/       # other agents: .agents/skills/
 ```
 
-If you copy a skill folder instead of linking it, set `MARKETING_SKILLS_SHARED` to the folder that holds `monid.py`.
+If you copy a skill folder instead of linking it, set `MARKETING_SKILLS_SHARED` to the folder that holds `monid.py`, `media.py` and `models.json`.
 
 ## What You Need
 
 - A coding agent (Claude Code, Codex, Cursor, or another agent that reads skills).
 - For the skills on Monid: a Monid API key with wallet balance, and Python 3. Give the key as a network secret for `api.monid.ai` or as the `MONID_API_KEY` environment variable. Never commit it.
+- Optional, for images and video on membership credits: a Venice API key, as a network secret for `api.venice.ai` or as `VENICE_API_KEY`. Without it everything runs on Monid.
 - For the 17 skills that are not moved yet: the `graphed` CLI and a Graphed account.
 
 ### What it costs
@@ -194,6 +196,35 @@ python3 shared/monid.py inspect hunterio /email-verifier
 python3 shared/monid.py estimate hunterio /email-verifier --query '{"email":"a@example.com"}'
 python3 shared/monid.py balance
 ```
+
+### Models and providers
+
+[`shared/models.json`](shared/models.json) says which model each step uses and in which order the providers are tried. The defaults:
+
+| Step | Model | On Monid, when Venice cannot make it |
+|---|---|---|
+| Drafts (`story.draft`, `ad.draft`) | Seedream 5.5 | Seedream 5.5 |
+| Finals (`story.sheet`, `story.still`, `ad.final`) | Nano Banana 3 | Nano Banana 2.1 |
+| Video (`story.clip`, `ugc.clip`) | Muse Video 2 | Seedance 2.5 |
+
+Krea 3 is set up as an alternative for images (Venice only; Seedream 5.5 when it cannot be used). To mix models for one project, put a `marketing-models.json` in its folder with only the parts that differ:
+
+```json
+{
+  "steps": {
+    "story.still": {"model": "krea-3"},
+    "ugc.clip": {"model": "seedance-2.5", "providers": ["monid"]}
+  }
+}
+```
+
+A provider is skipped when it has no key, no credits, not that model, or an outage. A content refusal stops the step and is not sent on. `--max-cost` covers all providers together. See what a project would use now, and the prices, for free:
+
+```bash
+python3 shared/media.py check path/to/project
+```
+
+TopView is also built in and comes last, because its Ultra and Team plan credits [do not count for the API](https://docs.topview.ai/docs/billing-rules). With another plan or a bought credit pack, set `TOPVIEW_API_KEY` and `TOPVIEW_UID` and put `"providers": ["venice", "topview", "monid"]` in the project's file.
 
 ## Usage
 
@@ -264,7 +295,7 @@ You can also call a skill directly, for example `/static-ads` or `/ugc-video`.
 
 Have a way to make a skill better, or a new skill? PRs and issues are welcome.
 
-Read [AUTHORING.md](AUTHORING.md) for the layout and the rules for skill and kit files. Call outside tools through `shared/monid.py`; do not add a second client.
+Read [AUTHORING.md](AUTHORING.md) for the layout and the rules for skill and kit files. Make images and video through `shared/media.py` and call every other outside tool through `shared/monid.py`; do not add a second client.
 
 ## License
 
