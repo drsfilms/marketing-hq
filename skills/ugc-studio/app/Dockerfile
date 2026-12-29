@@ -1,12 +1,13 @@
 # syntax=docker/dockerfile:1
 
-# Builds the Next.js dashboard. graphed.yaml runs the standalone server.
-# The release command migrates before the server starts. ffmpeg and python3
-# stay in the runtime image for the clip pipeline.
+# One image: the Next server with the render worker inside, plus cli.mjs. The server
+# migrates the database when it starts. ffmpeg and python3 are for the clip pipeline.
+# packages/client comes from shared/web (app.mjs prepare).
 
 FROM node:24-slim AS deps
 WORKDIR /app
 COPY package.json package-lock.json* ./
+COPY packages/client/package.json packages/client/package.json
 COPY packages/core/package.json packages/core/package.json
 COPY packages/dashboard/package.json packages/dashboard/package.json
 RUN if [ -f package-lock.json ]; then npm ci; else npm install; fi

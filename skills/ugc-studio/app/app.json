@@ -1,0 +1,12 @@
+{
+  "slug": "ugc-studio",
+  "name": "UGC Studio",
+  "port": 3000,
+  "health": "/health",
+  "busy": "/api/busy",
+  "size": "standard-2",
+  "files": true,
+  "env": ["DATABASE_URL", "VIDEO_LANES", "HEAVY_LANES"],
+  "required": ["DATABASE_URL"],
+  "publicPaths": []
+}

@@ -7,5 +7,5 @@ export async function GET(req: Request, { params }: { params: Promise<{ key: str
   const { key: segments } = await params;
   const key = (segments || []).map(decodeURIComponent).join("/");
   const dl = new URL(req.url).searchParams.get("dl");
-  return fileResponse(key, dl);
+  return fileResponse(key, dl, req.headers.get("range"));
 }

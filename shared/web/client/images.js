@@ -10,9 +10,9 @@ import { CallError, runFirst } from "./index.js";
 import { download, linkIn } from "./files.js";
 import config from "./models.json" with { type: "json" };
 import { first, unreadable } from "./steps.js";
+import { VENICE, venice } from "./venice.js";
 
 export const CUTOUT_USD = 0.048;
-const VENICE = "https://api.venice.ai/api/v1";
 const REFUSED = /polic|moderat|sensitive|nsfw|safety|prohibited|violat/i;
 
 const titled = (id) => id.split("-").map((w) => w[0].toUpperCase() + w.slice(1)).join(" ");
@@ -65,33 +65,12 @@ const veniceUsd = (spec, resolution, inputs) => {
   return usd === undefined ? undefined : usd + Math.max(0, inputs - (more?.included || 0)) * (more?.additional?.usd || 0);
 };
 
-// One paid request to Venice. It has no idempotency key, so a lost answer counts as spent and is not asked for again.
-async function venice(path, body, usd, timeout) {
-  const key = process.env.VENICE_API_KEY?.trim(); // on Cloudflare the Worker adds it
-  let r, data;
-  try {
-    r = await fetch(VENICE + path, {
-      method: "POST", body: JSON.stringify(body), signal: AbortSignal.timeout(timeout * 1000),
-      headers: { "content-type": "application/json", ...(key && { authorization: `Bearer ${key}` }) },
-    });
-    data = Buffer.from(await r.arrayBuffer());
-  } catch (e) {
-    const never = ["ENOTFOUND", "ECONNREFUSED", "EAI_AGAIN"].includes(e.cause?.code);
-    throw new CallError(`Venice did not answer: ${e.cause?.code || e.message}`, { retry: true, code: never ? "OFFLINE" : "UNREACHABLE" });
-  }
-  const type = r.headers.get("content-type") || "";
-  if (r.ok) {
-    if (r.headers.get("x-venice-is-content-violation") === "true") throw new CallError("Venice refused the content", { usd, code: "REFUSED", fatal: true });
-    if (!type.startsWith("image/")) throw new CallError(`Venice answered ${type} instead of an image`, { usd });
-    return { output: { data }, usd };
-  }
-  let d;
-  try { d = JSON.parse(data); } catch { d = {}; }
-  const why = `${d.code || ""} ${typeof d.error === "string" ? d.error : JSON.stringify(d.error || "")}`.trim().slice(0, 300);
-  if (r.status === 402 || (r.status === 401 && d.code !== "PRO_ONLY_MODEL")) {
-    throw new CallError(`Venice is passed over: ${r.status === 402 && !("x402Version" in d) ? "out of credits" : "no valid key"}`, { code: "PROVIDER_OUT" });
-  }
-  throw new CallError(`Venice ${r.status}: ${why}`, r.status === 422 ? { code: "REFUSED", fatal: true } : { retry: r.status === 429 || r.status >= 500 });
+// One image from Venice. A lost answer counts as spent and is not asked for again.
+async function made(path, body, usd, timeout) {
+  const { type, headers, data } = await venice(path, body, { timeout });
+  if (headers.get("x-venice-is-content-violation") === "true") throw new CallError("Venice refused the content", { usd, code: "REFUSED", fatal: true });
+  if (!type.startsWith("image/")) throw new CallError(`Venice answered ${type} instead of an image`, { usd });
+  return { output: { data }, usd };
 }
 
 const MONID = {
@@ -137,7 +116,7 @@ export async function image({ step = "ad.draft", model, prompt, images = [], wid
           : { model: name, prompt, aspect_ratio: shape, resolution, format: "png", return_binary: true, hide_watermark: true };
         routes.push({
           provider: "venice", endpoint: name, maxCost: usd, timeout: 300, refused: REFUSED,
-          send: ({ timeout }) => venice(n ? "/image/multi-edit" : "/image/generate", body, usd, timeout),
+          send: ({ timeout }) => made(n ? "/image/multi-edit" : "/image/generate", body, usd, timeout),
         });
       } else if (p === "monid" && MONID[name]) {
         const { body, usd } = MONID[name]({ prompt, images, width, height, resolution });

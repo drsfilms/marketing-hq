@@ -1,9 +1,9 @@
-"""Check a Seedance render against the script and fix it, without a re-render.
+"""Check a render against the script and fix it, without a re-render.
 
-ugc-studio cloud copy of .claude/skills/ugc-video/scripts/fix_words.py. The only changes:
-- whisper runs through the app (UGC_TX_URL + UGC_TX_TOKEN), which calls graphed:transcription, not local
-  whisper.cpp. Each fal call takes ~30 s, so independent clips are transcribed in parallel.
-- jump cuts encode with -preset veryfast (the container has half a CPU).
+ugc-studio's copy of skills/ugc-video/scripts/fix_words.py. The only changes:
+- speech to text runs through the app (UGC_TX_URL + UGC_TX_TOKEN), which asks the transcription services, not local
+  whisper.cpp. A call takes a while, so independent clips are transcribed in parallel.
+- jump cuts encode with -preset veryfast (the container has one CPU).
 
 
 usage: fix_words.py <render.mp4> <voice.mp3> <script-spoken.txt> <out.mp4> [--check-only] [--report report.json]
@@ -49,9 +49,9 @@ def dur(path):
     return float(run("ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path).strip())
 
 
-# ---------- whisper (fal, via the worker) ----------
+# ---------- speech to text (via the app) ----------
 
-def fal(wav):
+def listen(wav):
     """{"text", "chunks": [{"timestamp": [s, e], "text": " word"}]} for a 16 kHz mono wav."""
     body = json.dumps({"path": str(wav)}).encode()
     req = urllib.request.Request(TX_URL, body, {"Content-Type": "application/json", "X-Tx-Token": TX_TOKEN})
@@ -92,7 +92,7 @@ def parse_words(d, start=0.0):
 
 def words(audio, tag, start=0.0, length=None):
     """Words with times on the file's timeline. start/length transcribe a short clip (accurate times)."""
-    return parse_words(fal(to_wav(audio, f"{TMP}/{tag}.wav", start, length)), start)
+    return parse_words(listen(to_wav(audio, f"{TMP}/{tag}.wav", start, length)), start)
 
 
 def words_many(jobs):
@@ -103,7 +103,7 @@ def words_many(jobs):
 def plain(path, tag, start=None, end=None):
     """Whole transcript as a word list. Used to judge a result."""
     wav = to_wav(path, f"{TMP}/{tag}.wav", start or 0.0, (end - max(0, start)) if start is not None else None)
-    return (fal(wav).get("text") or "").split()
+    return (listen(wav).get("text") or "").split()
 
 
 def canon(raw_words):
@@ -226,7 +226,7 @@ def find(render, voice, script_words, R, V, unfixed):
         if got == canon(script_words[a1:a2]):
             continue  # a number written as digits
         if a2 > a1 and got == canon(sum((mp3_raw.get(i, []) for i in range(a1, a2)), [])):
-            continue  # heard the same way as our MP3: whisper's spelling, not a Seedance mistake
+            continue  # heard the same way as our MP3: the transcript's spelling, not a mistake
         at = R[b1]["s"] if b2 > b1 else (R[mr[a1 - 1]]["e"] if (a1 - 1) in mr else 0.0)
 
         if op == "insert":
@@ -302,8 +302,8 @@ def search_cut(render, lo_t, hi_t, want, expect):
                 f"[0:a]atrim=0:{cs - w0:.3f},asetpts=PTS-STARTPTS[x];[0:a]atrim={ce - w0:.3f},asetpts=PTS-STARTPTS[y];"
                 "[x][y]concat=n=2:v=0:a=1,aresample=16000,pan=mono|c0=c0", wav)
             tries.append((cs, ce, wav))
-    tries = tries[:24]  # each try is a paid fal call; 24 covers every case seen in tests
-    heards = list(POOL.map(lambda t: (fal(t[2]).get("text") or "").split(), tries))
+    tries = tries[:24]  # each try is a paid transcription; 24 covers every case seen in tests
+    heards = list(POOL.map(lambda t: (listen(t[2]).get("text") or "").split(), tries))
     tried = []
     for (cs, ce, _), heard in zip(tries, heards):
         got = canon(heard[1:-1]) if len(heard) > 2 else canon(heard)  # clip edges cut the first/last word

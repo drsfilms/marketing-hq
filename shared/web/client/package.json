@@ -31,6 +31,10 @@
     "./images": {
       "types": "./images.d.ts",
       "default": "./images.js"
+    },
+    "./video": {
+      "types": "./video.d.ts",
+      "default": "./video.js"
     }
   }
 }

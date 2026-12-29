@@ -24,7 +24,7 @@ STYLE "story" (85 to 105 words). The pattern that works:
    "This DM on Instagram was a sale, and I answered it three days late."
 2. Who I am, in one line, then the pain in the buyer's own words (use the research language).
 3. "Then I found {{brand}}." Then 2 or 3 concrete things it does, each tied to the pain. No feature tour.
-4. The outcome they wanted, with a number or a before and after.
+4. The outcome they wanted. A number only if it is in the proof above.
 5. CTA: "If <the pain, as a condition>, click the link."
    "If your front desk cannot keep up with the phones, click the link."
 
@@ -42,8 +42,9 @@ RULES FOR EVERY SCRIPT
 - Punctuation: periods, commas, question marks and apostrophes ONLY. No quotation marks, dashes, colons,
   semicolons, parentheses, slashes, ampersands, hashtags, emojis or bullet points.
 - Numbers as digits are fine (200, 18 percent, 2am). Write "percent", not %.
-- Persona details (job, team size, their own before and after) may be invented, but keep them plausible
-  and specific. Product claims must come from the site proof above. List every number you used in "claims".
+- The speaker is an actor. Their job, team size and daily scene may be invented, plausible and specific. What the
+  product does and the results it brings must come from the site proof above: never invent a saving, a time or a
+  before and after, and never call the speaker a real customer. List every number you used in "claims".
 - The speaker must be believable as the buyer. If the speaker does not fit a role, pick a role they do fit.
 - No hype words: game changer, revolutionary, unlock, supercharge, seamless, leverage.
 - {{extra}}

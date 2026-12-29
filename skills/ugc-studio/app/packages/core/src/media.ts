@@ -4,7 +4,7 @@ import { spawn } from "node:child_process";
 import { join } from "node:path";
 import { projectRoot } from "./config";
 
-// engine/, prompts/ and seed/ live at the app root (the directory with graphed.yaml).
+// engine/, prompts/ and seed/ live at the app root (the directory with app.json).
 export const APP = projectRoot();
 export const ENGINE = join(APP, "engine");
 
@@ -36,16 +36,13 @@ export async function spoken(text) {
   return JSON.parse(await run("python3", [join(ENGINE, "spoken_cli.py")], { input: text }));
 }
 
-// ---- numbers from ugc-video's make_ugc.py ----
+// ---- lengths ----
 export const TARGET = 29.0, MAX_TEMPO = 1.10, WORDS_PER_SEC = 3.6;
-export const CREDITS = { seedance: 11.95, kling: 4.0 }; // per second; 1 credit = 1 cent
-export const TTS_PER_1K_CHARS = 11.5;
 
-export function estimate(words, chars, engine) {
+/** How long a script of so many spoken words gets, and whether it can be fitted into 29 s. */
+export function measure(words) {
   const read = words / WORDS_PER_SEC;
-  const secs = Math.min(30, Math.max(4, Math.ceil(Math.min(read, TARGET))));
-  const credits = (engine === "kling" ? read : secs) * CREDITS[engine] + chars * TTS_PER_1K_CHARS / 1000;
   const tooLong = read > TARGET * MAX_TEMPO;
-  return { words, read: +read.toFixed(1), secs, credits: Math.round(credits), tooLong,
+  return { words, read: +read.toFixed(1), secs: Math.min(30, Math.max(4, Math.ceil(Math.min(read, TARGET)))), tooLong,
     cut: tooLong ? Math.ceil(words - TARGET * MAX_TEMPO * WORDS_PER_SEC) : 0 };
 }

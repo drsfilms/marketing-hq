@@ -1,26 +1,26 @@
-// UI test: Next dev server seeded by packages/core/src/uitest-setup.ts, real Chrome via puppeteer-core. No worker, nothing spent.
-// Run from app/:  npm i --no-save puppeteer-core@23 && node uitest.mjs   (needs Google Chrome installed)
+// UI test: Next dev server seeded by packages/core/src/uitest-setup.ts, Chromium via Playwright. No worker, nothing spent.
+// Run from app/:  npm i --no-save playwright && npx playwright install chromium && node uitest.mjs [screenshot dir]
 import { spawn, execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { mkdtempSync } from "node:fs"; import { dirname, join } from "node:path"; import { tmpdir } from "node:os";
-import puppeteer from "puppeteer-core";
+const { chromium } = createRequire(import.meta.url)("playwright");
 const APP = process.cwd(), SHOT = process.argv[2] || join(tmpdir(), "ugc-ui-shots");
 (await import("node:fs")).mkdirSync(SHOT, { recursive: true });
 const T = mkdtempSync(join(tmpdir(), "ugc-ui-")), port = 39970;
-const env = { ...process.env, APP, PORT: String(port), NO_WORKER: "1", PGLITE_DIR: join(T, "pg"), LOCAL_STORAGE_DIR: join(T, "st"), WORK_DIR: join(T, "w") };
-for (const k of ["DATABASE_URL", "GRAPHED_STORAGE_ENDPOINT", "GRAPHED_STORAGE_ACCESS_KEY_ID"]) delete env[k];
+const env = { ...process.env, APP, PORT: String(port), NO_WORKER: "1", PGLITE_DIR: join(T, "pg"), FILES_DIR: join(T, "st"), WORK_DIR: join(T, "w") };
+for (const k of ["DATABASE_URL", "FILES_URL", "MONID_API_KEY", "VENICE_API_KEY", "CLOUDFLARE_API_TOKEN"]) delete env[k];
 execFileSync(process.execPath, ["--import", "tsx", "packages/core/src/uitest-setup.ts"], { cwd: APP, env, stdio: "ignore" });
 const nextBin = join(dirname(createRequire(join(APP, "packages/dashboard/package.json")).resolve("next/package.json")), "dist/bin/next");
 const srv = spawn(process.execPath, [nextBin, "dev", "-p", String(port), "-H", "127.0.0.1"], { cwd: join(APP, "packages/dashboard"), env, stdio: ["ignore", "pipe", "inherit"] });
 const u = (p) => `http://127.0.0.1:${port}${p}`;
 for (let i = 0; i < 180; i++) { try { if ((await fetch(u("/health"))).ok) break; } catch {} await new Promise((r) => setTimeout(r, 500)); }
 let fails = 0; const ok = (c, m) => { console.log(`${c ? "ok  " : "FAIL"} ${m}`); if (!c) fails++; };
-const b = await puppeteer.launch({ executablePath: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", headless: true, args: [`--user-data-dir=${join(T, "c")}`] });
-const p = await b.newPage(); await p.setViewport({ width: 1440, height: 900 });
+const b = await chromium.launch();
+const p = await b.newPage({ viewport: { width: 1440, height: 900 } });
 const errs = []; p.on("pageerror", (e) => errs.push(e.message)); p.on("console", (m) => m.type() === "error" && errs.push(m.text()));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const count = (sel) => p.$$eval(sel, (x) => x.length);
-await p.goto(u("/"), { waitUntil: "networkidle0" }); await sleep(500);
+await p.goto(u("/"), { waitUntil: "networkidle" }); await sleep(500);
 ok(p.url().endsWith("#/campaign/1"), "opens the first campaign");
 ok(await count("#bdh .hc") < 12, `header virtualized (${await count("#bdh .hc")} of 12 columns in DOM)`);
 // select one empty cell
@@ -55,6 +55,7 @@ await p.evaluate(() => { wrap.scrollLeft = 0; }); await sleep(300);
 // generate 2 cells: confirm dialog, then cells turn into queued clips
 await p.click('[data-act="row"][data-sid="5"]'); await sleep(900);
 await p.click("#gen"); await sleep(400);
+await p.screenshot({ path: join(SHOT, "ui-confirm.png") });
 ok(/Generate 12 clips\?/.test(await p.$eval("#dialog h3", (e) => e.textContent)), "confirm dialog");
 await p.click("#yes"); await sleep(1500);
 ok(await p.evaluate(() => S.b.cells.filter((v) => v.status === "queued").length) === 12, "12 clips queued on the grid");
@@ -79,21 +80,26 @@ const dl = await p.$$eval("#dialog button", (x) => x.map((e) => e.textContent.tr
 ok(dl.some((t) => t.includes("Download")) && dl.includes("New take"), `player buttons (${dl.join(", ")})`);
 await p.keyboard.press("Escape"); await sleep(300);
 // outputs: filters + virtualization
-await p.goto(u("/#/outputs"), { waitUntil: "networkidle0" }); await sleep(600);
+await p.goto(u("/#/outputs"), { waitUntil: "networkidle" }); await sleep(600);
 const vn = await count("#vg .vi");
 ok(vn > 0 && vn <= 36, `outputs virtualized (${vn} cards in DOM of ${await p.evaluate(() => S.vids.length)})`);
 await p.click('[data-st="failed"]'); await sleep(300);
 ok(await p.$eval("#vcount", (e) => e.textContent) === "2", "failed filter = 2");
 await p.click('[data-st=""]'); await sleep(200);
-await p.select("#vfb", "1"); await sleep(200);
+await p.selectOption("#vfb", "1"); await sleep(200);
 // avatars page + scripts
-await p.goto(u("/#/avatars"), { waitUntil: "networkidle0" }); await sleep(600);
+await p.goto(u("/#/avatars"), { waitUntil: "networkidle" }); await sleep(600);
 const an = await count("#ag2 .vi");
 ok(an < 66, `avatars virtualized (${an} of 66 in DOM)`);
 await p.evaluate(() => { wrap.scrollTop = 99999; }); await sleep(400);
 ok(await count('[data-act="addavatar"]') === 1, "add tile at the end after scrolling");
-await p.goto(u("/#/scripts"), { waitUntil: "networkidle0" }); await sleep(600);
+await p.goto(u("/#/scripts"), { waitUntil: "networkidle" }); await sleep(600);
 ok(await count("#sl .srow") === 8, "scripts page lists 8");
+// phone
+await p.setViewportSize({ width: 390, height: 844 }); await p.goto(u("/#/outputs"), { waitUntil: "networkidle" }); await sleep(500);
+ok(await p.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "no sideways scroll on a phone");
+await p.screenshot({ path: join(SHOT, "ui-phone.png") });
+await p.setViewportSize({ width: 1440, height: 900 });
 // new campaign
 await p.evaluate(() => newBoard()); await sleep(1200);
 ok(/#\/campaign\/2$/.test(p.url()) && (await p.$eval(".empty h3", (e) => e.textContent)) === "Set up this campaign", "new campaign empty state");

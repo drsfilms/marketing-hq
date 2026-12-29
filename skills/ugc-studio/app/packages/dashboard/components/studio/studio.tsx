@@ -48,8 +48,7 @@ async function api<T>(path: string, body?: unknown, method?: string): Promise<T>
 const personOf = (name?: string) => String(name || "").split(" · ")[0];
 const busy = (v: any) => v && (v.status === "queued" || v.status === "running");
 const mins = (s: number) => (s < 60 ? "<1 min" : `~${Math.round(s / 60)} min`);
-const cr = (n: number) => Math.round(n).toLocaleString();
-const usd = (credits: number) => "$" + (credits / 100).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const usd = (n: number) => "$" + (n || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const when = (t?: string) => {
   const d = new Date(t || 0);
   return d.toLocaleDateString(undefined, { month: "short", day: "numeric" }) + " " + d.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
@@ -104,10 +103,10 @@ function gridGeom(opts: { count: number; minW?: number; rowH?: number; gap: numb
 interface BoardSummary { id: number; name: string; scripts: number; avatars: number }
 interface AvatarRow { id: number; name: string; thumb?: string; persona?: string }
 interface ScriptRow { id: number; text: string; words?: number; fits?: boolean; angle?: string; brand?: string; used?: number; created_at?: string }
-interface Clip { id: number; status: string; script_id?: number; avatar_id?: number; board_id?: number; url?: string; poster?: string; file?: string; error?: string; secs?: number; est_credits?: number; avatar?: string; avatar_thumb?: string; script?: string; created_at?: string; report?: { wrong_pct?: number; unfixed?: { at: string }[] }; progress?: { label?: string; left?: number; pct?: number } }
+interface Clip { id: number; status: string; script_id?: number; avatar_id?: number; board_id?: number; url?: string; poster?: string; file?: string; error?: string; secs?: number; est_usd?: number; usd?: number; avatar?: string; avatar_thumb?: string; script?: string; created_at?: string; report?: { wrong_pct?: number; unfixed?: { at: string }[] }; progress?: { label?: string; left?: number; pct?: number } }
 interface BoardView { id: number; name: string; scripts: ScriptRow[]; avatars: AvatarRow[]; cells: Clip[]; research: { id: number; status: string }[] }
 interface StudioState { avatars: AvatarRow[]; counts?: Record<string, number> }
-interface Estimate { total: number; seconds?: number; pairs?: { script_id: number; avatar_id: number }[]; rows?: { tooLong?: boolean }[] }
+interface Estimate { usd: number; max_usd: number; seconds?: number; pairs?: { script_id: number; avatar_id: number }[]; rows?: { tooLong?: boolean }[] }
 interface ResearchJob { id: number; status: string; url?: string; stage?: string; brand?: string }
 interface StudioStore {
   route: string;
@@ -219,7 +218,7 @@ export function Studio() {
     const snap = pairs();
     const sig = pairSig(snap);
     try {
-      const e = await api<Estimate>("/api/estimate", { pairs: snap, engine: "seedance" });
+      const e = await api<Estimate>("/api/estimate", { pairs: snap });
       if (pairSig(pairs()) !== sig) return;
       store.est = { ...e, pairs: snap };
       draw();
@@ -336,7 +335,7 @@ export function Studio() {
     const e = store.est;
     if (!e || !e.pairs) return;
     const n = (e.rows || []).filter((r) => !r.tooLong).length;
-    setDialog({ kind: "generate", n, total: e.total, seconds: e.seconds, snap: e.pairs });
+    setDialog({ kind: "generate", n, usd: e.usd, max_usd: e.max_usd, seconds: e.seconds, snap: e.pairs });
   }
   async function refreshCurrent() {
     await loadState();
@@ -436,7 +435,7 @@ export function Studio() {
   const campaign = r.startsWith("/campaign/");
   const nSel = store.sel.size;
   const genDisabled = !nSel || nSel > 100 || !store.est;
-  const genText = !nSel ? "Generate" : nSel > 100 ? "100 clips max per batch" : store.est ? `Generate ${nSel} · ${usd(store.est.total)}` : `Generate ${nSel} …`;
+  const genText = !nSel ? "Generate" : nSel > 100 ? "100 clips max per batch" : store.est ? `Generate ${nSel} · ${usd(store.est.usd)}` : `Generate ${nSel} …`;
   const done = b ? b.cells.filter((v: any) => v.status === "done").length : 0;
   const running = b ? b.cells.filter(busy).length : 0;
   const bad = b ? b.cells.filter((v: any) => v.status === "error" || v.status === "bad_take").length : 0;
@@ -528,7 +527,7 @@ export function Studio() {
           </div>
           <div className="sb-foot">
             <button className="btn btn-outline btn-sm btn-block" onClick={() => void newBoard()}><Plus />New campaign</button>
-            <div className="fine">Seedance 2.5 · about $3.60 per 30 s</div>
+            <div className="fine">About $0.05 per second of video</div>
           </div>
         </aside>
         <main>
@@ -661,7 +660,7 @@ export function Studio() {
             </div>
           </div>
           <div className="gfoot" id="foot">
-            {campaign && b ? <><span id="fcount">{b.scripts.length} scripts × {b.avatars.length} avatars · {done} done{running ? ` · ${running} rendering` : ""}{bad ? ` · ${bad} failed` : ""}</span><span className="grow" /><span id="fsel">{nSel ? `${nSel} selected${store.est ? ` · ~${cr(store.est.total)} credits ($${(store.est.total / 100).toFixed(2)}) · ready in ${mins(store.est.seconds || 0)}` : ""}` : ""}</span></> : null}
+            {campaign && b ? <><span id="fcount">{b.scripts.length} scripts × {b.avatars.length} avatars · {done} done{running ? ` · ${running} rendering` : ""}{bad ? ` · ${bad} failed` : ""}</span><span className="grow" /><span id="fsel">{nSel ? `${nSel} selected${store.est ? ` · about ${usd(store.est.usd)} · ready in ${mins(store.est.seconds || 0)}` : ""}` : ""}</span></> : null}
             {r === "/outputs" ? <><span>{outList.length} of {store.vids.length} clips</span><span className="grow" /><span>Click a clip to play or download it</span></> : null}
             {r === "/avatars" ? <span>{avatarList.length} avatars</span> : null}
             {r === "/scripts" ? <><span>{scriptList.length} scripts</span><span className="grow" /><span>Add a script to a campaign to render it with many avatars</span></> : null}
@@ -806,12 +805,12 @@ function Dialogs(props: any) {
       {dialog.kind === "generate" ? (
         <>
           <h3>Generate {dialog.n} clip{dialog.n === 1 ? "" : "s"}?</h3>
-          <p className="desc lg">This spends about <b>{cr(dialog.total)} Graphed credits</b> (${(dialog.total / 100).toFixed(2)}). Clips render in parallel; all done in about {mins(dialog.seconds || 0).replace("~", "")}.</p>
+          <p className="desc lg">This costs about <b>{usd(dialog.usd)}</b>, and at most {usd(dialog.max_usd)} if a backup service has to step in. Clips render in parallel; all done in about {mins(dialog.seconds || 0).replace("~", "")}.</p>
           <div className="ft"><button className="btn btn-outline" onClick={onClose}>Cancel</button><button className="btn btn-primary" id="yes" onClick={async (e) => {
             const button = e.currentTarget;
             button.disabled = true;
             try {
-              await api("/api/videos", { pairs: dialog.snap, engine: "seedance", board_id: props.boardId, confirm: true });
+              await api("/api/videos", { pairs: dialog.snap, board_id: props.boardId, confirm: true });
               if (window.S) { window.S.sel.clear(); window.S.est = null; }
               onClose();
               toast(`${dialog.n} clips rendering`);
@@ -832,7 +831,7 @@ function Dialogs(props: any) {
       {dialog.kind === "new-take" ? (
         <>
           <h3>Render a new take?</h3>
-          <p className="desc lg">Same script and voice, a new Seedance take. About <b>{cr(dialog.credits)} credits</b> (${(dialog.credits / 100).toFixed(2)}).</p>
+          <p className="desc lg">Same script and voice, filmed again. About <b>{usd(dialog.usd)}</b>, at most {usd(dialog.usd * 2 + 0.25)}.</p>
           <div className="ft"><button className="btn btn-outline" onClick={onClose}>Cancel</button><button className="btn btn-primary" id="ntYes" onClick={async (e) => { const button = e.currentTarget; button.disabled = true; try { await api(`/api/videos/${dialog.id}/rerender`, { confirm: true }); onClose(); toast("New take started"); void onRefresh(); } catch (err: unknown) { toast(err instanceof Error ? err.message : String(err)); button.disabled = false; } }}>New take</button></div>
         </>
       ) : null}
@@ -870,7 +869,7 @@ function Research({ boardId, onClose, onStarted, toast }: { boardId: number | nu
   return (
     <>
       <h3>Write scripts from a website</h3>
-      <p className="desc">It reads the site, finds what buyers complain about on Reddit, and writes 10 scripts around their pains and the outcomes they want. {boardId ? "The scripts land as new rows in this campaign." : "The scripts land in Scripts."} About 25-40 credits, 3-6 minutes.</p>
+      <p className="desc">It reads the site, finds what buyers complain about on Reddit, and writes 10 scripts around their pains and the outcomes they want. {boardId ? "The scripts land as new rows in this campaign." : "The scripts land in Scripts."} About $0.25 (at most $0.75), 3-6 minutes.</p>
       <label className="label">Website</label>
       <input type="text" id="rUrl" placeholder="https://yourcompany.com" value={url} onChange={(e) => setUrl(e.target.value)} autoFocus />
       <div className="ft"><button className="btn btn-outline" onClick={onClose}>Cancel</button><button className="btn btn-primary" id="rGo" onClick={async () => { if (!url.trim()) return; try { await api("/api/projects", { url: url.trim(), n: 10, board_id: boardId || null }); onStarted(); } catch (e: any) { toast(e.message); } }}>Write 10 scripts</button></div>
@@ -885,14 +884,14 @@ function Player({ v, onClose, download, setDialog, onRefresh }: any) {
     <>
       <video src={v.url} poster={v.poster || ""} controls autoPlay playsInline />
       <p className="desc lg"><span className="badge badge-destructive">Take failed: words are wrong</span> {Math.round((v.report?.wrong_pct || 0) * 100)}% of the script came out wrong, more than the fixer can repair. A new take usually reads right.</p>
-      <div className="ft">{actions}<button className="btn btn-primary" onClick={() => setDialog({ kind: "new-take", id: v.id, credits: Math.round(v.est_credits || 0) })}>New take</button></div>
+      <div className="ft">{actions}<button className="btn btn-primary" onClick={() => setDialog({ kind: "new-take", id: v.id, usd: v.est_usd || 0 })}>New take</button></div>
     </>
   );
   if (v.status === "done") return (
     <>
       <video src={v.url} poster={v.poster || ""} controls autoPlay playsInline />
-      <p className="desc"><b className="ink">{v.avatar}</b> · {v.secs ? Math.round(v.secs) + " s" : ""}{unfixed.length ? <> · <span className="badge badge-brand">Listen at {unfixed.map((u: any) => u.at + "s").join(", ")}</span> a word may be off there</> : null}</p>
-      <div className="ft">{actions}<button className="btn btn-outline" onClick={() => setDialog({ kind: "new-take", id: v.id, credits: Math.round(v.est_credits || 0) })}>New take</button><button className="btn btn-primary" onClick={(e) => void download(e.currentTarget, v.id)}><DownloadI />Download</button></div>
+      <p className="desc"><b className="ink">{v.avatar}</b> · {v.secs ? Math.round(v.secs) + " s" : ""}{v.usd ? ` · ${usd(v.usd)}` : ""}{unfixed.length ? <> · <span className="badge badge-brand">Listen at {unfixed.map((u: any) => u.at + "s").join(", ")}</span> a word may be off there</> : null}</p>
+      <div className="ft">{actions}<button className="btn btn-outline" onClick={() => setDialog({ kind: "new-take", id: v.id, usd: v.est_usd || 0 })}>New take</button><button className="btn btn-primary" onClick={(e) => void download(e.currentTarget, v.id)}><DownloadI />Download</button></div>
     </>
   );
   const pr = v.progress || {};
@@ -903,7 +902,7 @@ function Player({ v, onClose, download, setDialog, onRefresh }: any) {
       {busy(v) ? <div className="meter"><i ref={(n) => { if (n) n.style.width = `${Math.round((pr.pct || 0) * 100)}%`; }} /></div> : null}
       <div className="ft">
         {v.status === "error" || v.status === "canceled"
-          ? <>{actions}<button className="btn btn-primary" onClick={async () => { await api(`/api/videos/${v.id}/retry`, {}); onClose(); void onRefresh(); }}>Try again</button></>
+          ? <>{actions}<button className="btn btn-outline" onClick={() => setDialog({ kind: "new-take", id: v.id, usd: v.est_usd || 0 })}>New take</button><button className="btn btn-primary" onClick={async () => { await api(`/api/videos/${v.id}/retry`, {}); onClose(); void onRefresh(); }}>Try again</button></>
           : <><button className="btn btn-outline" onClick={async () => { await api(`/api/videos/${v.id}/cancel`, {}); onClose(); void onRefresh(); }}>Cancel clip</button><button className="btn btn-primary" onClick={onClose}>OK</button></>}
       </div>
     </>
@@ -916,7 +915,7 @@ function AvatarForm({ onClose, toast, onSaved }: any) {
   const file = useRef<HTMLInputElement>(null);
   return (
     <>
-      <h3>Add avatar</h3><p className="desc">A 9:16 selfie photo, face near the top, looking at the camera.</p>
+      <h3>Add avatar</h3><p className="desc">A 9:16 selfie photo, face near the top, looking at the camera. Use a real person only with their permission.</p>
       <label className="label">Name</label><input type="text" id="aName" placeholder="Jess" ref={name} />
       <label className="label">Who they are <span className="muted weight">(helps the script writer)</span></label><input type="text" id="aPersona" placeholder="Dental office manager in her 30s" ref={persona} />
       <label className="label">Photo</label><input type="file" id="aImg" accept="image/png,image/jpeg" ref={file} />

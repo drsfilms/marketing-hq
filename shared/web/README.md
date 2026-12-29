@@ -17,6 +17,7 @@ Every web app in this repository runs the same way on Cloudflare:
 | `client/files.js` | files an app keeps: R2 on Cloudflare, a folder elsewhere; `share()` makes a link for outside tools |
 | `client/sandbox.js` | short-lived second containers for coding agents and video renders, and `relay()` for the agents' own model calls |
 | `client/images.js` | make, edit and cut out images: Venice credits first, then Monid, each model with a backup |
+| `client/video.js` | make video clips the same way, and let a photo speak a recording |
 | `../models.json` | which image model each step uses, and the order of the providers. Shared with the Python skills |
 | `worker/` | the Worker and the container's life. Copied into `<app>/.cloudflare` when it is needed |
 | `template/` | the smallest app that works. Copy it to start a new one |
@@ -64,7 +65,7 @@ themselves. `packages/client` and `.cloudflare` are generated: they are in `.git
 `api.monid.ai` and to this account's AI Gateway pass through the Worker, which adds the key. An app that asks for one of
 them in `env` is refused.
 
-`VENICE_API_KEY` is optional and works the same way, for apps that make images. Its Venice membership credits are used
+`VENICE_API_KEY` is optional and works the same way, for apps that make images or video. Its Venice membership credits are used
 first. Without it, or when the credits are used up, the same step goes on with Monid.
 
 `AI_GATEWAY_TOKEN` is a Cloudflare API token with the AI Gateway permissions only. Set `AI_GATEWAY_ID` in `vars` to use a
@@ -100,6 +101,10 @@ const { output: email } = await runFirst([
   in `shared/models.json`. It is tried on every provider in order, then its backup model is. A content refusal stops the
   step. To use other models in one project, put a `marketing-models.json` with only the keys that differ in its folder and
   run `app.mjs` from there: `{"steps": {"ad.final": {"model": "krea-3"}}, "providers": ["monid"]}`.
+- `@app/client/video`: `makeVideo({ step: "ugc.clip", prompt, images, audio, seconds })` makes one clip with the step's
+  model, and `film(talkingPhoto({ image, audio, seconds }))` lets a photo speak a recording, word for word. The files go
+  in as https links (`share()`). A clip takes minutes: give a `key`, so that a restarted job waits for the clip that is
+  already being made. No clip was made with it in a paid run yet.
 - Look in `steps.js` before mapping an endpoint yourself. Every route of a step answers in the same shape.
 - `@app/client/seo` and `@app/client/steps` give the routes of a lookup; pass them to `runFirst()` or `lookup()`. A market is
   `{ country: "us", language: "en" }` everywhere. `askAssistant("chatgpt", question, market)` asks the assistant with web

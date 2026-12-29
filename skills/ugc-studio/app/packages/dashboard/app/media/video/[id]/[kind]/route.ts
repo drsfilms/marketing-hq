@@ -4,10 +4,10 @@ export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
 
 export async function GET(
-  _req: Request,
+  req: Request,
   { params }: { params: Promise<{ id: string; kind: string }> },
 ): Promise<Response> {
   const { id, kind } = await params;
-  const out = await mediaResponse(`/media/video/${id}/${kind}`);
+  const out = await mediaResponse(`/media/video/${id}/${kind}`, req.headers.get("range"));
   return out || Response.json({ error: "not found" }, { status: 404 });
 }
