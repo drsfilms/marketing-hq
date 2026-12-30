@@ -1,0 +1,13 @@
+{
+  "slug": "ai-ad-studio",
+  "name": "AI Ad Studio",
+  "port": 3000,
+  "health": "/health",
+  "busy": "/api/busy",
+  "size": "basic",
+  "files": true,
+  "env": ["DATABASE_URL", "MAX_JOBS"],
+  "required": ["DATABASE_URL"],
+  "publicPaths": [],
+  "jobs": []
+}

@@ -60,8 +60,6 @@
   .codebox .btn { position: absolute; top: 8px; right: 8px; background: #2a2a2f; color: #fff; border-color: #3f3f46; }
   .codebox .btn:hover { background: #3f3f46; }
   .codebox pre { max-height: 260px; overflow: auto; padding-right: 150px; white-space: pre-wrap; }
-  .or { display: flex; align-items: center; gap: 10px; margin: 20px 0 12px; font-size: 12px; color: var(--muted-foreground); }
-  .or::before, .or::after { content: ""; flex: 1; height: 1px; background: var(--border); }
   pre { background: var(--ink); color: #e4e4e7; font: 12px/1.6 var(--mono); padding: 12px 14px; border-radius: 8px; overflow-x: auto; white-space: pre; margin: 0; }
 
   #shade { position: fixed; inset: 0; background: rgba(0,0,0,.35); z-index: 44; display: none; } #shade.on { display: block; }
@@ -82,7 +80,7 @@
   <button class="btn btn-primary" id="add"><svg class="i sm"><use href="#i-plus"/></svg>New project</button>
 </header>
 <main>
-  <div class="note"><svg class="i sm"><use href="#i-lock"/></svg>Projects are private to your Graphed team. Turn on a share link to let someone outside Graphed comment and cut one video.</div>
+  <div class="note"><svg class="i sm"><use href="#i-lock"/></svg>Projects are private to the people who can sign in to this app. Turn on a share link to let someone else comment and cut one video.<span id="spend" style="margin-left:auto;white-space:nowrap"></span></div>
   <div class="tablewrap">
     <table>
       <thead><tr><th>Video</th><th>Sources</th><th>Length</th><th>Transcript</th><th>Comments</th><th>Cuts</th><th>Last activity</th><th>Share link</th><th></th></tr></thead>
@@ -144,7 +142,7 @@ async function load() {
     <td><div class="acts">
       <button class="btn btn-outline btn-xs" data-share="${esc(p.slug)}"><svg class="i sm"><use href="#i-link"/></svg>Share</button>
       <button class="btn btn-ghost btn-icon btn-xs" data-agent="${esc(p.slug)}" title="Copy prompt for a coding agent"><svg class="i sm"><use href="#i-bot"/></svg></button>
-      <button class="btn btn-ghost btn-icon btn-xs" data-rename="${esc(p.slug)}" title="Rename"><svg class="i sm"><use href="#i-pen"/></svg></button>
+      <button class="btn btn-ghost btn-icon btn-xs" data-rename="${esc(p.slug)}" title="Name and language"><svg class="i sm"><use href="#i-pen"/></svg></button>
       <button class="btn btn-ghost btn-icon btn-xs" data-del="${esc(p.slug)}" title="Delete"><svg class="i sm"><use href="#i-trash"/></svg></button>
     </div></td></tr>`).join("");
   document.querySelectorAll("[data-copy]").forEach((b) => b.onclick = () => copy(location.origin + get(b.dataset.copy).share));
@@ -161,8 +159,8 @@ function shareDialog(slug) {
   const p = get(slug), link = p.share ? location.origin + p.share : "";
   const call = async (b) => { const r = await api(`/api/projects/${encodeURIComponent(slug)}/share`, { method: "POST", body: JSON.stringify(b) }); await load(); shareDialog(slug); if (r.share) copy(location.origin + r.share); };
   dialog(p.share ? `Share link is on · ${p.title}` : `Share ${p.title}`,
-    p.share ? "Anyone with this link can watch, comment and cut the script for this one video. No Graphed login. New link stops the old one."
-            : "This video is private. A share link lets someone outside Graphed watch, comment and cut the script for this video only.",
+    p.share ? "Anyone with this link can watch, comment and cut the script for this one video. No login needed. New link stops the old one."
+            : "This video is private. A share link lets someone without a login watch, comment and cut the script for this video only.",
     p.share ? `<div style="display:flex;gap:6px"><input readonly value="${esc(link)}" onclick="this.select()"><button class="btn btn-outline" id="shc">Copy</button></div>` : "",
     p.share ? [["Turn off", "btn-outline", () => call({ on: false })], ["New link", "btn-outline", () => call({ rotate: true })], ["Done", "btn-primary", closeDialog]]
             : [["Cancel", "btn-outline", closeDialog], ["Turn on link", "btn-primary", () => call({ on: true })]]);
@@ -170,9 +168,9 @@ function shareDialog(slug) {
 }
 function renameDialog(slug) {
   const p = get(slug);
-  dialog("Rename video", "The slug in the URL stays the same.", `<input id="nm" value="${esc(p.title)}">`, [
+  dialog("Edit project", "The slug in the URL stays the same. A new language counts for the next transcripts.", `<input id="nm" value="${esc(p.title)}">${langSelect(p.language)}`, [
     ["Cancel", "btn-outline", closeDialog],
-    ["Save", "btn-primary", async () => { const t = $("#nm").value.trim(); if (!t) return; await api(`/api/projects/${encodeURIComponent(slug)}`, { method: "PATCH", body: JSON.stringify({ title: t }) }); closeDialog(); load(); }]]);
+    ["Save", "btn-primary", async () => { const t = $("#nm").value.trim(); if (!t) return; await api(`/api/projects/${encodeURIComponent(slug)}`, { method: "PATCH", body: JSON.stringify({ title: t, language: $("#lang").value }) }); closeDialog(); load(); }]]);
   $("#nm").onkeydown = (e) => { if (e.key === "Enter") $("#dft .btn-primary").click(); };
 }
 function deleteDialog(slug) {
@@ -189,21 +187,22 @@ async function agentDialog(url, title, text) {
   const prompt = await (await fetch(url)).text();
   dialog(title, text, codeBox(prompt), [["Done", "btn-primary", closeDialog]]); wireCopy();
 }
-$("#add").onclick = async () => {
-  const prompt = await (await fetch("/api/agent-prompt")).text().catch(() => "");
+const LANGS = [["", "Language: detect it"], ["en", "English"], ["zh", "Chinese"], ["es", "Spanish"], ["fr", "French"], ["de", "German"], ["pt", "Portuguese"], ["it", "Italian"], ["ja", "Japanese"], ["ko", "Korean"], ["ar", "Arabic"], ["hi", "Hindi"], ["ru", "Russian"]];
+const langSelect = (v = "") => `<select id="lang" aria-label="Language of the recordings" style="margin-top:10px;width:100%;height:36px;border:1px solid var(--border);border-radius:8px;padding:0 10px;background:#fff;font:inherit">${LANGS.map(([k, n]) => `<option value="${k}" ${k === (v || "") ? "selected" : ""}>${n}</option>`).join("")}</select>`;
+$("#add").onclick = () => {
   dialog("New project", "Name it, then upload the source files on the next page: camera angles, screen recordings, audio. Add as many as you need.",
-    `<input id="ptitle" placeholder="e.g. Podcast with Alex, ep 12">
-     <div class="or">or have a coding agent add a finished video</div>${codeBox(prompt)}`,
+    `<input id="ptitle" placeholder="e.g. Podcast with Alex, ep 12">${langSelect()}
+     <div class="muted" style="font-size:12px;margin-top:12px">Each file is transcribed after its upload: about $0.06 to $0.10 for an hour of sound, up to $0.22 when a backup service has to do it. Already have a finished video? Create the project, then use <b>Copy for agent</b> on its page: a coding agent can add it.</div>`,
     [["Cancel", "btn-outline", closeDialog], ["Create and upload sources", "btn-primary", createProject]]);
-  wireCopy();
   $("#ptitle").onkeydown = (e) => { if (e.key === "Enter") createProject(); };
 };
 async function createProject() {
   const title = $("#ptitle").value.trim(); if (!title) return $("#ptitle").focus();
-  const { slug } = await api("/api/projects", { method: "POST", body: JSON.stringify({ title }) });
+  const { slug } = await api("/api/projects", { method: "POST", body: JSON.stringify({ title, language: $("#lang").value }) });
   location.href = `/p/${slug}/`;
 }
 
+api("/api/spending").then((s) => { $("#spend").textContent = s.usd ? `$${s.usd.toFixed(2)} spent in 30 days` : ""; $("#spend").title = s.rows.map((r) => `${r.project}: ${r.n} ${r.kind}${r.n > 1 ? "s" : ""}, $${r.usd.toFixed(3)}`).join("\n"); }).catch(() => {});
 load().catch((e) => { $("#rows").innerHTML = `<tr><td colspan="9" class="empty">Load failed: ${esc(e.message)}</td></tr>`; });
 </script>
 </body>

@@ -1,5 +1,5 @@
-// Cloud render (phase 1): an edit document (edit.json) -> 30 s chunks rendered by ffmpeg in parallel Modal
-// sandboxes (Graphed Tools modal:sandbox) -> one HLS playlist -> a new review version.
+// Cloud render: an edit document (edit.json) -> 30 s chunks rendered by ffmpeg in several sandboxes at once
+// (@app/client/sandbox, image in sandbox/Dockerfile) -> one HLS playlist -> a new review version.
 //
 //   edit.json (master timeline = the reference source's clock; source_time = master_time + offset_ms)
 //   {
@@ -12,31 +12,18 @@
 //   }
 //
 // A chunk is keyed by a hash of exactly what it draws and plays, so a new version only renders the
-// chunks that changed; the rest come from chunk_cache. Each chunk is one short, synchronous sandbox call
-// (the Graphed gateway cuts a call at 60 s), and the sandbox uploads its HLS files with presigned PUTs.
+// chunks that changed; the rest come from chunk_cache. The sandboxes read the sources and write the HLS files
+// at http://files.internal/<key>, the app's own storage: no key and no signed link is ever inside one.
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
-import { Graphed } from "@graphed-inc/sdk";
-import { PutObjectCommand } from "@aws-sdk/client-s3";
-import { db, s3, Bucket, signGet, signPut, delObject, SITE, RUNNER, IS_LEAD, retireCuts, withVerified } from "./lib.mjs";
+import * as sandbox from "@app/client/sandbox";
+import { db, SITE, RUNNER, IS_LEAD, retireCuts, spent, withVerified } from "./lib.mjs";
 import { mergeSources } from "./words.mjs";
 
-// Must match the image that is already built and cached on Modal byte for byte, or the first call builds again
-// (and a build takes longer than the gateway's 60 s).
-const TS_V = "0.3.1", TS_ZIP = `tesseract-${TS_V}-linux-x86_64.zip`, TS_URL = `https://github.com/mirage-hq/tesseract/releases/download/v${TS_V}/`;
-export const SANDBOX_IMAGE = {
-  image: "debian:bookworm-slim",
-  apt: ["ffmpeg", "ca-certificates", "curl", "unzip", "python3", "bc", "libasound2", "libvulkan1", "mesa-vulkan-drivers", "zlib1g", "libstdc++6"],
-  run: [`cd /tmp && curl -fsSLO ${TS_URL}${TS_ZIP} && curl -fsSLO ${TS_URL}${TS_ZIP}.sha256 && sha256sum -c ${TS_ZIP}.sha256 && unzip -q ${TS_ZIP} -d tsrct && bash $(dirname $(find /tmp/tsrct -name install.sh | head -1))/install.sh && /root/.local/share/Tesseract/bin/tsrct --version`],
-};
 export const CHUNK_S = 30, SEG_S = 6, RENDER_REV = 3;          // bump RENDER_REV to throw away every cached chunk
 const FPS_OK = [24, 25, 30, 60];
 
-let G; const graphed = () => (G ||= new Graphed());
-export async function sandboxRun(body) {
-  // tools.run = start (blocks while the command runs) + wait + download the stored result
-  return graphed().tools.run("modal:sandbox", { ...SANDBOX_IMAGE, ...body }, { timeoutMs: 75_000, timeoutSeconds: 180 });
-}
+const FILES = process.env.SANDBOX_FILES_URL || "http://files.internal";       // the app's storage, seen from a sandbox
 
 // ---------- sources ----------
 const sh = (cmd, args, { input } = {}) => new Promise((ok, bad) => {
@@ -138,24 +125,23 @@ export function planChunks(edit, sources) {
 // ---------- one chunk = one bash job for the sandbox ----------
 // Each piece (a stretch of one camera) renders in its own ffmpeg process, 4 at a time, to a near-lossless
 // MKV with PCM sound and an exact frame / sample count. One final encode joins them, so there is no audio
-// gap at a cut, and writes the chunk's HLS files, which the sandbox uploads with presigned PUTs.
-// The job runs in the background inside the sandbox: a call to the sandbox tool is cut at about 58 s.
+// gap at a cut, and writes the chunk's HLS files, which the sandbox puts in storage. $W is its work folder.
 const q = (s) => `'${String(s).replaceAll("'", `'\\''`)}'`;
 const sec = (ms) => (ms / 1000).toFixed(3);
-export async function chunkScript(chunk, edit, slug) {
+export function chunkScript(chunk, edit, slug) {
   const { width: W, height: H, fps } = edit.format, g = fps * 2;
   const pieceCmds = [];
   for (const p of chunk.pieces) {
     const durMs = p.frames * 1000 / fps, samples = p.frames * 48000 / fps, inputs = [], f = [];
     const opened = new Map();
-    const input = async (key, startMs) => {         // [input index, delay ms when the source starts after this moment]
+    const input = (key, startMs) => {         // [input index, delay ms when the source starts after this moment]
       const ss = Math.max(0, startMs), delay = Math.max(0, -startMs), k = `${key}@${ss}`;
       // sources are whole local files in the sandbox (prepScript): a streamed read from storage can end early
       // without an error and give a short piece. A camera file that is also a mic is opened once.
       if (!opened.has(k)) { inputs.push(`-ss ${sec(ss)} -t ${sec(durMs - delay + 600)} -i ${localPath(key)}`); opened.set(k, inputs.length - 1); }
       return [opened.get(k), delay];
     };
-    const [vi, vd] = await input(p.video_key, p.video_ms);
+    const [vi, vd] = input(p.video_key, p.video_ms);
     const z = p.crop?.zoom || 1, cx = p.crop?.x ?? 0.5, cy = p.crop?.y ?? 0.5;
     const frame = p.fit === "contain"      // whole picture inside the frame, black bars (a 9:16 ad in a 16:9 show)
       ? `scale=w=${W}:h=${H}:force_original_aspect_ratio=decrease,pad=${W}:${H}:(ow-iw)/2:(oh-ih)/2:black`
@@ -172,7 +158,7 @@ export async function chunkScript(chunk, edit, slug) {
         const start = p.master_ms + a.offset_ms;
         // this source has not started yet for the whole piece (someone who joined late): silence, no read
         if (-start >= durMs) f.push(`aevalsrc=0|0:s=48000:d=${sec(durMs)},aformat=sample_fmts=fltp:channel_layouts=stereo,atrim=end_sample=${samples}[a${ai}]`);
-        else { const [ii, d] = await input(a.key, start); f.push(`${chain(`[${ii}:a]`, a.gain_db, d)}[a${ai}]`); }
+        else { const [ii, d] = input(a.key, start); f.push(`${chain(`[${ii}:a]`, a.gain_db, d)}[a${ai}]`); }
         parts.push(`[a${ai}]`);
       }
       f.push(parts.length > 1 ? `${parts.join("")}amix=inputs=${parts.length}:normalize=0:duration=first[a]` : `${parts[0]}anull[a]`);
@@ -180,9 +166,7 @@ export async function chunkScript(chunk, edit, slug) {
     pieceCmds.push({ frames: p.frames, cmd: `ffmpeg -hide_banner -loglevel error -nostdin -y ${inputs.join(" ")} -filter_complex ${q(f.join(";"))} -map '[v]' -map '[a]' ` +
       `-c:v libx264 -preset ultrafast -crf 10 -pix_fmt yuv420p -c:a pcm_s16le -ar 48000 -f matroska` });
   }
-  const nSeg = Math.ceil(chunk.frames / fps / SEG_S) + 2, prefix = `videos/${slug}/renders/chunks/${chunk.key}/`;
-  const puts = [["init.mp4", await signPut(prefix + "init.mp4")], ["index.m3u8", await signPut(prefix + "index.m3u8")]];
-  for (let i = 0; i < nSeg; i++) puts.push([`seg_${String(i).padStart(3, "0")}.m4s`, await signPut(prefix + `seg_${String(i).padStart(3, "0")}.m4s`)]);
+  const prefix = `videos/${slug}/renders/chunks/${chunk.key}/`;
   const n3 = (i) => String(i).padStart(3, "0");
   // every piece must have its exact frame count, or the chunk fails (and is tried again)
   const piece = (c, i) => `cat > piece${n3(i)}.sh <<'PEOF'
@@ -191,7 +175,7 @@ n=$(ffprobe -v error -select_streams v:0 -count_packets -show_entries stream=nb_
 [ "$n" = "${c.frames}" ] || { echo "piece ${i}: $n of ${c.frames} frames" >> piece${n3(i)}.err; echo fail >> failed.txt; }
 PEOF`;
   return `set -e
-cd "$(mktemp -d)" && T0=$(date +%s%N)
+D=$(mktemp -d "$W/chunk.XXXXXX") && cd "$D" && trap 'rm -rf "$D"' EXIT && T0=$(date +%s%N)
 ${pieceCmds.map(piece).join("\n")}
 ls piece*.sh | xargs -P 4 -n 1 bash
 if [ -f failed.txt ]; then cat piece*.err | tail -c 1500; exit 3; fi
@@ -203,7 +187,9 @@ ffmpeg -hide_banner -loglevel error -nostdin -y -f concat -safe 0 -i list.txt -a
   -hls_fmp4_init_filename init.mp4 -hls_segment_filename 'seg_%03d.m4s' index.m3u8 2> enc.log || { tail -c 1500 enc.log; exit 4; }
 find . -name 'p*.mkv' -delete
 T2=$(date +%s%N)
-${puts.map(([f, u]) => `if [ -f ${f} ]; then (curl -sf --retry 4 --retry-all-errors --retry-delay 2 -X PUT -T ${f} ${q(u)} || echo ${f} >> putfail.txt) & fi`).join("\n")}
+for f in init.mp4 index.m3u8 seg_*.m4s; do
+  (curl -sf --retry 4 --retry-all-errors --retry-delay 2 --max-time 300 -H 'Expect:' -H 'Content-Type: video/mp4' -T "$f" "${FILES}/${prefix}$f" -o /dev/null || echo "$f" >> putfail.txt) &
+done
 wait
 if [ -f putfail.txt ]; then echo "upload failed: $(cat putfail.txt | tr '\\n' ' ')"; exit 5; fi
 T3=$(date +%s%N)
@@ -212,131 +198,120 @@ echo '---PLAYLIST---'; cat index.m3u8
 `;
 }
 
-// Where a source file lives inside a sandbox.
-const localPath = (key) => `/tmp/src/${createHash("sha1").update(key).digest("hex").slice(0, 16)}${(key.match(/\.\w{2,5}$/) || [""])[0]}`;
-// Download whole source files into the sandbox: 8 MiB ranges, 48 connections at a time (storage gives about
-// 0.8 MB/s per connection, so this is about 25-35 MB/s), every range retried, the final size checked.
-export async function prepScript(files) {       // files: [{ key, size }]
-  const lines = [];
-  for (const f of files) lines.push(`fetch ${q(await signGet(f.key))} ${Number(f.size)} ${localPath(f.key)}`);
+// Where a source file lives inside a sandbox: "$W" is filled in by the shell there.
+const localPath = (key) => `"$W"/src/${createHash("sha1").update(key).digest("hex").slice(0, 16)}${(key.match(/\.\w{2,5}$/) || [""])[0]}`;
+// Download whole source files into the sandbox: 64 MiB ranges, 8 at a time, each one tried again when it fails or
+// comes short, and written into its place in the file.
+export function prepScript(files) {       // files: [{ key, size }]
   return `set -e
-mkdir -p /tmp/src && cd /tmp/src && T0=$(date +%s%N)
+mkdir -p "$W/src" && cd "$W/src" && T0=$(date +%s%N)
 cat > getpart.sh <<'GP'
-a=$(( $4 * $2 )); b=$(( a + $2 - 1 ))
-curl -sf --retry 6 --retry-all-errors --retry-delay 1 -r $a-$b -o "$3/$(printf %05d $4)" "$1"
+a=$(( $4 * $2 )); b=$(( a + $2 - 1 )); [ $b -lt $5 ] || b=$(( $5 - 1 )); t="$3.part$4"
+for i in 1 2 3 4 5 6; do
+  curl -sf --max-time 600 -r $a-$b -o "$t" "$1" && [ "$(stat -c %s "$t")" = $(( b - a + 1 )) ] && dd if="$t" of="$3" bs=1M seek=$a oflag=seek_bytes conv=notrunc status=none && rm -f "$t" && exit 0
+  sleep $i
+done
+echo "download failed: bytes $a-$b of $1"; exit 1
 GP
 fetch() {
-  local U="$1" SIZE="$2" OUT="$3" PART=$(( 8 * 1024 * 1024 ))
-  if [ -f "$OUT" ] && [ "$(stat -c %s "$OUT")" = "$SIZE" ]; then return 0; fi
-  local N=$(( (SIZE + PART - 1) / PART )) D="$OUT.parts"
-  mkdir -p "$D"
-  seq 0 $(( N - 1 )) | xargs -P 48 -n 1 bash getpart.sh "$U" "$PART" "$D"
-  cat "$D"/* > "$OUT"
-  find "$D" -type f -delete && rmdir "$D"
-  [ "$(stat -c %s "$OUT")" = "$SIZE" ] || { echo "size mismatch: $OUT is $(stat -c %s "$OUT"), want $SIZE"; exit 7; }
+  local PART=$(( 64 * 1024 * 1024 ))
+  [ -f "$3.ok" ] && return 0
+  truncate -s "$2" "$3"
+  seq 0 $(( ($2 + PART - 1) / PART - 1 )) | xargs -P 8 -I N bash getpart.sh "$1" "$PART" "$3" N "$2"
+  touch "$3.ok"
 }
-${lines.join("\n")}
+${files.map((f) => `fetch ${q(`${FILES}/${f.key}`)} ${Number(f.size)} ${localPath(f.key)}`).join("\n")}
 T1=$(date +%s%N)
-printf '{"ok":true,"ms":%d,"bytes":%d}\\n' $(( (T1-T0)/1000000 )) $(cat /tmp/src/* 2>/dev/null | wc -c)
+printf '{"ok":true,"ms":%d,"bytes":%d}\\n' $(( (T1-T0)/1000000 )) ${files.reduce((n, f) => n + Number(f.size), 0)}
 `;
 }
 
-// Raw sandbox call: create (image + resources) or act on sandboxId. Retries the gateway's 5xx.
-async function sandboxCall(body, tries = 3) {
-  let last;
-  for (let i = 1; i <= tries; i++) {
-    try { return await graphed().tools.run("modal:sandbox", body, { timeoutMs: 75_000, timeoutSeconds: 180 }); }
-    catch (e) { last = e; if (!/50[234]|ECONNRESET|fetch failed|timed? ?out/i.test(String(e.message))) throw e; await new Promise((r) => setTimeout(r, 1500 * i)); }
-  }
-  throw last;
-}
 // ---------- the sandbox pool ----------
-// Graphed allows 5 sandboxes per account that are not stopped, and one call to the sandbox tool takes
-// 15-50 s (Nov 2026). So a render makes few calls: it opens at most RENDER_SANDBOXES big sandboxes (default 4,
-// one left for other work), and each gets ONE job bundle (a bash file the app puts in storage): download the
-// sources to local disk, then run that sandbox's chunks, RENDER_SLOTS at a time (default 8), each tried up to
-// 3 times. The app then only polls. Chunks still missing after a round go into a second, smaller round.
-const POOL_SANDBOXES = Number(process.env.RENDER_SANDBOXES || 4), SLOTS = Number(process.env.RENDER_SLOTS || 8), ROUNDS = 3;
-const POOL_RES = { cpu: 64, memoryGb: 64 }, ROUND_MAX_MS = 1_200_000;
-const LIMIT_RE = /already has \d+ sandboxes/i;
+// A render opens up to RENDER_SANDBOXES sandboxes (default 8). Each gets ONE job bundle, a bash file: download the
+// sources its chunks need, then run the chunks, RENDER_SLOTS at a time (default 2), each tried up to 3 times. The app
+// then only looks at the results. Chunks still missing after a round go to the sandboxes that are left, or new ones.
+const POOL = Number(process.env.RENDER_SANDBOXES || 8), SLOTS = Number(process.env.RENDER_SLOTS || 2), ROUNDS = 3;
+const POLL_MS = Number(process.env.RENDER_POLL_MS || 3000), WORK = "/tmp/render";
+const SANDBOX_USD = 0.000112;      // a second of a standard-4 sandbox, list price of 2026-12
+const DISK = 16e9;                 // what the sources may take of its 20 GB
+const roundMinutes = (chunks) => 10 + Math.ceil(chunks * 2.5);
 let stopping = false;                                   // SIGTERM: stop sandboxes and leave the render to the next process
 export const stopRenders = () => { stopping = true; };
 export const playlistSeconds = (pl) => [...String(pl).matchAll(/#EXTINF:([\d.]+)/g)].reduce((t, m) => t + Number(m[1]), 0);
 
 async function stopSandbox(id) {
-  try { await sandboxCall({ sandboxId: id, stop: true }, 2); }
-  catch (e) { if (!/not found|stopped|expired|unknown/i.test(e.message)) { console.warn(`sandbox ${id} stop: ${e.message}`); return; } }
+  try { await sandbox.close(id); }
+  catch (e) { if (e.code !== "GONE") { console.warn(`sandbox ${id} stop: ${e.message}`); return; } }
   await db.query(`update sandboxes set stopped_at = now() where id = $1`, [id]).catch(() => {});
 }
 // on boot: stop pool sandboxes a killed process left running
 export async function stopLeftoverSandboxes() {
+  if (!sandbox.available()) return;
   const { rows } = await db.query(`select id from sandboxes where stopped_at is null`);
   await Promise.all(rows.map(({ id }) => stopSandbox(id)));
   if (rows.length) console.log(`stopped ${rows.length} leftover sandbox(es)`);
 }
 
-// One bash file for one sandbox and one round. Results land in /tmp/jobs/<name>/{job.log, exit.code}.
-async function bundleScript(round, chunks, need, edit, slug) {
-  const parts = [`mkdir -p /tmp/jobs/prep_r${round} /tmp/bundle_r${round} && cd /tmp/bundle_r${round}`,
-    `cat > prep.sh <<'PREP_EOF'\n${await prepScript(need)}\nPREP_EOF`,
-    `bash prep.sh > /tmp/jobs/prep_r${round}/job.log 2>&1; code=$?; echo $code > /tmp/jobs/prep_r${round}/exit.code`,
+const chunkFiles = (chunks, files) => {
+  const used = new Set(chunks.flatMap((c) => [...c.pieces.map((p) => p.video_key), ...c.audio.map((a) => a.key)]));
+  return files.filter((f) => used.has(f.key));
+};
+// One bash file for one sandbox and one round. Results land in $W/jobs/<name>/{job.log, exit.code}.
+export function bundleScript(round, chunks, files, edit, slug) {
+  const name = (c) => `c${String(c.idx).padStart(4, "0")}_r${round}`;
+  return [`: "\${W:=${WORK}}"; export W; mkdir -p "$W/jobs/prep_r${round}" "$W/bundle_r${round}" && cd "$W/bundle_r${round}"`,
+    `cat > prep.sh <<'PREP_EOF'\n${prepScript(chunkFiles(chunks, files))}\nPREP_EOF`,
+    `bash prep.sh > "$W/jobs/prep_r${round}/job.log" 2>&1; code=$?; echo $code > "$W/jobs/prep_r${round}/exit.code"`,
     `[ "$code" = 0 ] || exit 0`,
     `cat > run1.sh <<'RUN_EOF'
-n=$(basename "$1" .sh); d=/tmp/jobs/$n; mkdir -p "$d"
-for t in 1 2 3; do timeout 420 bash "$1" > "$d/job.log" 2>&1; c=$?; [ $c = 0 ] && break; sleep 2; done
+n=$(basename "$1" .sh); d="$W/jobs/$n"; mkdir -p "$d"
+for t in 1 2 3; do timeout 900 bash "$1" > "$d/job.log" 2>&1; c=$?; [ $c = 0 ] && break; sleep 2; done
 echo $c > "$d/exit.code"
-RUN_EOF`];
-  for (const c of chunks) parts.push(`cat > c${String(c.idx).padStart(4, "0")}_r${round}.sh <<'CHUNK_EOF_${c.idx}'\n${await chunkScript(c, edit, slug)}\nCHUNK_EOF_${c.idx}`);
-  parts.push(`ls c*_r${round}.sh | xargs -P ${SLOTS} -n 1 bash run1.sh`);
-  return parts.join("\n") + "\n";
+RUN_EOF`,
+    ...chunks.map((c) => `cat > ${name(c)}.sh <<'CHUNK_EOF_${c.idx}'\n${chunkScript(c, edit, slug)}\nCHUNK_EOF_${c.idx}`),
+    `ls c*_r${round}.sh | xargs -P ${SLOTS} -n 1 bash run1.sh`].join("\n") + "\n";
 }
 // Finished jobs the app has not acknowledged yet; `acked` = names it already has.
-const pollCommand = (acked) => `cd /tmp/jobs 2>/dev/null || exit 0
+const pollCommand = (acked) => `cd "\${W:-${WORK}}/jobs" 2>/dev/null || exit 0
 ${acked.length ? `for n in ${acked.join(" ")}; do touch "$n/acked" 2>/dev/null; done` : ":"}
-for i in $(seq 30); do for f in */exit.code; do [ -f "$f" ] && [ ! -f "\${f%/exit.code}/acked" ] && break 2; done; sleep 0.5; done
-for f in */exit.code; do [ -f "$f" ] || continue; d=\${f%/exit.code}; [ -f "$d/acked" ] && continue; echo "@@JOB $d $(cat $f)"; tail -c 6000 "$d/job.log"; echo "@@END"; done`;
+for f in */exit.code; do [ -s "$f" ] || continue; d=\${f%/exit.code}; [ -f "$d/acked" ] && continue; echo "@@JOB $d $(cat $f)"; tail -c 6000 "$d/job.log"; echo "@@END"; done`;
 
 // Render every chunk; onDone(chunk, {playlist, stats}) as each one lands. Throws if chunks are still missing after ROUNDS.
-async function renderAll(chunks, edit, slug, files, onDone) {
-  const tag = `${RUNNER}-${Date.now()}`, boxes = [], usd = new Map(), done = new Set(), why = new Map(), prepMs = [], bundles = [];
+async function renderAll(id, chunks, edit, slug, files, onDone) {
+  if (!sandbox.available()) throw new Error("Cloud renders need the app on Cloudflare, or `node shared/web/app.mjs dev` on this machine: there are no sandboxes here.");
+  const size = chunkFiles(chunks, files).reduce((n, f) => n + f.size, 0);
+  const boxes = [], done = new Set(), why = new Map(), prepMs = [];
   let todo = [...chunks];
-  const used = new Set(chunks.flatMap((c) => [...c.pieces.map((p) => p.video_key), ...c.audio.map((a) => a.key)]));
-  const need = files.filter((f) => used.has(f.key));
-  // put a bundle in storage and start it: the first round's call also creates the sandbox
-  const launch = async (box, round, mine) => {
-    const key = `videos/${slug}/renders/bundles/${tag}-b${box.n}-r${round}.sh`;
-    await s3.send(new PutObjectCommand({ Bucket, Key: key, Body: await bundleScript(round, mine, need, edit, slug), ContentType: "text/x-shellscript" }));
-    bundles.push(key);
-    const command = `mkdir -p /tmp/jobs && cd /tmp && curl -sf --retry 6 --retry-all-errors -o bundle_r${round}.sh ${q(await signGet(key))} && ` +
-      `(setsid bash bundle_r${round}.sh > bundle_r${round}.log 2>&1 < /dev/null &) ; echo started`;
-    for (let i = 1; ; i++) {
-      try {
-        const r = await sandboxCall(box.id ? { sandboxId: box.id, timeoutSeconds: 40, command }
-          : { ...SANDBOX_IMAGE, resources: POOL_RES, ttlSeconds: 2700, timeoutSeconds: 40, stop: false, command });
-        if (!r.sandboxId && !box.id) throw new Error(`no sandboxId: ${JSON.stringify(r).slice(0, 300)}`);
-        if (!box.id) { box.id = r.sandboxId; await db.query(`insert into sandboxes (id) values ($1) on conflict do nothing`, [box.id]).catch(() => {}); }
-        if (!/started/.test(r.command?.stdout || "")) throw new Error(`bundle did not start: ${(r.command?.stderr || "").slice(-300)}`);
-        return;
-      } catch (e) { if (!LIMIT_RE.test(e.message) || i >= 8) throw e; await new Promise((ok) => setTimeout(ok, 15_000)); }   // earlier sandboxes are still stopping
+  const start = async (box, round, mine) => {
+    const need = chunkFiles(mine, files).reduce((n, f) => n + f.size, 0);
+    if (need > DISK) throw new Error(`the sources of these chunks are ${(need / 1e9).toFixed(0)} GB, a sandbox holds ${DISK / 1e9} GB. Upload smaller copies of the cameras (1080p, H.264) and edit with those.`);
+    if (!box.t0) {
+      box.t0 = Date.now();
+      await db.query(`insert into sandboxes (id) values ($1) on conflict do nothing`, [box.id]);
+      await sandbox.open(box.id, { files: true, minutes: Math.min(170, 10 + roundMinutes(mine.length) * 2) });
     }
+    await sandbox.exec(box.id, `mkdir -p "\${W:-${WORK}}"`);
+    await sandbox.write(box.id, `${WORK}/bundle_r${round}.sh`, Buffer.from(bundleScript(round, mine, files, edit, slug)));
+    const r = await sandbox.exec(box.id, `cd "\${W:-${WORK}}" && (setsid bash bundle_r${round}.sh > bundle_r${round}.log 2>&1 < /dev/null &) ; echo started`);
+    if (!/started/.test(r.stdout || "")) throw new Error(`the bundle did not start: ${(r.stderr || "").slice(-300)}`);
   };
-  // poll one sandbox until every job of this round has reported
+  // look at one sandbox until every job of this round has reported
   const watch = async (box, round, mine) => {
-    const t0 = Date.now(), names = new Map(mine.map((c) => [`c${String(c.idx).padStart(4, "0")}_r${round}`, c])), acked = [];
-    let errors = 0, prepOk = false;
+    const t0 = Date.now(), names = new Map(mine.map((c) => [`c${String(c.idx).padStart(4, "0")}_r${round}`, c]));
+    let errors = 0, acked = [];
+    const lost = (reason) => { box.dead = true; for (const c of names.values()) why.set(c.key, reason); };
     while (names.size) {
       if (stopping) throw new Error("stopping");
-      if (Date.now() - t0 > ROUND_MAX_MS) { for (const c of names.values()) why.set(c.key, "sandbox ran out of time"); return; }
+      if (Date.now() - t0 > roundMinutes(mine.length) * 60_000) return lost("the sandbox ran out of time");
+      await new Promise((ok) => setTimeout(ok, POLL_MS));
       let r;
-      try { r = await sandboxCall({ sandboxId: box.id, timeoutSeconds: 40, command: pollCommand(acked.splice(0)) }); errors = 0; }
-      catch (e) { if (++errors < 4) continue; box.dead = true; for (const c of names.values()) why.set(c.key, `sandbox lost: ${e.message.slice(0, 200)}`); return; }
-      usd.set(box.id, Math.max(usd.get(box.id) || 0, r.usageUsd || 0));    // each call reports the sandbox's running total
-      for (const m of (r.command?.stdout || "").matchAll(/@@JOB (\S+) (\d+)\n([\s\S]*?)@@END/g)) {
-        const [, name, code, out] = m;
+      try { r = await sandbox.exec(box.id, pollCommand(acked), { timeout: 40 }); errors = 0; acked = []; }
+      catch (e) { if (e.code !== "GONE" && ++errors < 4) continue; return lost(`sandbox lost: ${e.message.slice(0, 200)}`); }
+      for (const [, name, code, out] of (r.stdout || "").matchAll(/@@JOB (\S+) (\d+)\n([\s\S]*?)@@END/g)) {
         acked.push(name);
         if (name === `prep_r${round}`) {
-          if (code !== "0") { box.dead = true; for (const c of names.values()) why.set(c.key, `source download failed: ${out.slice(-300)}`); return; }
-          if (!prepOk) { prepOk = true; try { prepMs.push(JSON.parse(out.trim().split("\n").pop()).ms); } catch { /* no timing */ } }
+          if (code !== "0") return lost(`source download failed: ${out.slice(-300)}`);
+          try { prepMs.push(JSON.parse(out.trim().split("\n").pop()).ms); } catch { /* no timing */ }
           continue;
         }
         const c = names.get(name);
@@ -354,32 +329,36 @@ async function renderAll(chunks, edit, slug, files, onDone) {
       }
     }
   };
+  // a sandbox that has nothing more to do is stopped at once: it costs money while it is up
+  const stop = async (box) => { if (box.t0 && !box.t1) { box.t1 = Date.now(); await stopSandbox(box.id); } };
   try {
     for (let round = 1; round <= ROUNDS && todo.length; round++) {
-      if (round === 1) for (let n = 0; n < Math.min(POOL_SANDBOXES, Math.ceil(todo.length / SLOTS)); n++) boxes.push({ n, id: null });
-      const alive = boxes.filter((b) => !b.dead && (round === 1 || b.id));
-      if (!alive.length) break;
-      const share = alive.map(() => []);
-      todo.forEach((c, i) => share[i % alive.length].push(c));
+      const n = Math.max(1, Math.min(POOL, Math.ceil(todo.length / SLOTS)));
+      const alive = boxes.filter((b) => !b.dead && !b.t1).slice(0, n);
+      while (alive.length < n) { const b = { id: `r${id}-${RUNNER.slice(0, 6)}-${boxes.length + 1}` }; boxes.push(b); alive.push(b); }
+      // neighbours stay together: they mostly use the same sources
+      const per = Math.ceil(todo.length / n), share = alive.map((_, i) => todo.slice(i * per, (i + 1) * per));
       await Promise.all(alive.map(async (box, i) => {
         if (!share[i].length) return;
-        try { await launch(box, round, share[i]); await watch(box, round, share[i]); }
+        try { await start(box, round, share[i]); await watch(box, round, share[i]); }
         catch (e) {
           if (e.message === "stopping") throw e;
-          box.dead = true; console.warn(`sandbox ${box.id || `#${box.n}`} round ${round}: ${e.message.slice(0, 300)}`);
+          box.dead = true; console.warn(`sandbox ${box.id} round ${round}: ${e.message.slice(0, 300)}`);
           for (const c of share[i]) if (!done.has(c.key)) why.set(c.key, e.message.slice(0, 300));
         }
+        if (box.dead || share[i].every((c) => done.has(c.key))) await stop(box);
       }));
       todo = todo.filter((c) => !done.has(c.key));
       if (todo.length) console.warn(`render round ${round}: ${todo.length} chunk(s) to try again, e.g. chunk ${todo[0].idx}: ${String(why.get(todo[0].key)).slice(0, 300)}`);
     }
   } finally {
-    // stop in the background: a stop call takes up to a minute, and the next render waits for the limit if it must
-    for (const b of boxes) if (b.id) stopSandbox(b.id);
-    for (const k of bundles) delObject(k).catch(() => {});
+    await Promise.all(boxes.map(stop));
+    const usd = boxes.reduce((n, b) => n + (b.t0 ? (b.t1 - b.t0) / 1000 * SANDBOX_USD : 0), 0);
+    await spent(slug, "render", `render ${id}`, usd);
+    boxes.usd = usd;
   }
   if (todo.length) throw new Error(`${todo.length} chunk(s) did not render. chunk ${todo[0].idx}: ${why.get(todo[0].key) || "no report"}`);
-  return { sandboxes: boxes.filter((b) => b.id).length, usd: [...usd.values()].reduce((a, b) => a + b, 0), prep_ms: Math.max(0, ...prepMs) };
+  return { sandboxes: boxes.length, usd: boxes.usd, prep_ms: Math.max(0, ...prepMs), source_bytes: size };
 }
 
 // ---------- the edit's script, from the source transcripts ----------
@@ -433,7 +412,7 @@ export async function runRender(id) {
     [id, chunks.length, chunks.length - todo.length]);
   const times = [];
   const files = sources.map((s) => ({ key: s.key, size: Number(s.size) }));
-  const pool = todo.length ? await renderAll(todo, edit, slug, files, async (c, out) => {
+  const pool = todo.length ? await renderAll(id, todo, edit, slug, files, async (c, out) => {
     await db.query(`insert into chunk_cache (key, project, playlist, duration_ms, bytes) values ($1,$2,$3,$4,$5) on conflict (key) do update set playlist = excluded.playlist`,
       [c.key, slug, out.playlist, Math.round(c.frames * 1000 / edit.format.fps), out.stats.bytes || 0]);
     cache.set(c.key, out.playlist); times.push(out.stats);

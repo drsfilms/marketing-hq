@@ -1,10 +1,10 @@
-// Research features on DataForSEO + Serper (Graphed Tools): Site Explorer, Keywords Explorer,
-// SERP + link barrier, Keyword gap → top-20 shortlist, Backlinks.
-import { call, dfsResult, chatJson, lanes } from "./tools.mjs";
+// Research features: Site Explorer, Keywords Explorer, SERP + link barrier, Keyword gap → top-20 shortlist, Backlinks.
+import * as seo from "@app/client/seo";
+import { find, lanes, maybe, write } from "./tools.mjs";
 
-// DataForSEO location codes, the Serper country (gl) and the language used when none is chosen.
+// DataForSEO location codes (the app's own ids of a market), the country and the language used when none is chosen.
 export const LOCATIONS = [
-  { code: 2840, name: "United States", gl: "us", lang: "en" }, { code: 2826, name: "United Kingdom", gl: "uk", lang: "en" },
+  { code: 2840, name: "United States", gl: "us", lang: "en" }, { code: 2826, name: "United Kingdom", gl: "gb", lang: "en" },
   { code: 2124, name: "Canada", gl: "ca", lang: "en" }, { code: 2036, name: "Australia", gl: "au", lang: "en" },
   { code: 2276, name: "Germany", gl: "de", lang: "de" }, { code: 2250, name: "France", gl: "fr", lang: "fr" },
   { code: 2724, name: "Spain", gl: "es", lang: "es" }, { code: 2528, name: "Netherlands", gl: "nl", lang: "nl" },
@@ -17,7 +17,6 @@ export const LANGUAGES = [
   { code: "nl", name: "Dutch" }, { code: "it", name: "Italian" }, { code: "pt", name: "Portuguese" },
 ];
 const locRow = (loc) => LOCATIONS.find((l) => l.code === Number(loc)) || LOCATIONS[0];
-export const glOf = (loc) => locRow(loc).gl;
 export const locOf = (loc) => locRow(loc).code;
 // A known language code, else the location's own language.
 export const langOf = (lang, loc) => (LANGUAGES.some((l) => l.code === lang) ? lang : locRow(loc).lang);
@@ -32,7 +31,8 @@ const median = (a) => { const s = a.filter((x) => x != null).sort((x, y) => x - 
 export const BIG = /(^|\.)(youtube|wikipedia|reddit|amazon|linkedin|facebook|google|medium|quora|github|x|twitter|instagram|tiktok|apple|microsoft|forbes|pinterest|yahoo|bing|nytimes|indeed|glassdoor|g2|capterra|trustpilot|yelp|stackoverflow|stackexchange|geeksforgeeks|w3schools|coursera|udemy|hubspot|wix|shopify|wordpress)\.[a-z.]+$/;
 const UGC = /(^|\.)(reddit\.com|quora\.com|stackexchange\.com|stackoverflow\.com|medium\.com|linkedin\.com|facebook\.com|youtube\.com|tiktok\.com)$|forum|community|discuss/;
 
-const loclang = (o) => ({ locationCode: locOf(o.loc), languageCode: langOf(o.lang, o.loc) });
+/** The market of a run, as the shared client takes it. */
+export const marketOf = (o) => ({ country: locRow(o.loc).gl, language: langOf(o.lang, o.loc) });
 
 // One keyword row from a DataForSEO Labs keyword_data object.
 export function kwRow(kd) {
@@ -58,15 +58,12 @@ export function kwRow(kd) {
 export async function rankedKeywords(domain, o, ctx, progress = () => {}) {
   const limit = Math.min(Number(o.limit) || 1000, 10000);
   const rows = [];
-  let total = 0, metrics = null;
+  let total = 0, partial;
   for (let offset = 0; offset < limit; offset += 1000) {
-    const r = dfsResult(await call("dataforseo:labs.ranked_keywords.live", {
-      target: domain, ...loclang(o), limit: Math.min(1000, limit - offset), offset,
-      order_by: ["keyword_data.keyword_info.search_volume,desc"],
-    }, { ctx, ttlDays: 7 }));
+    const r = await find(ctx, "ranked keywords", seo.rankedKeywords({ domain, ...marketOf(o), limit: Math.min(1000, limit - offset), offset }));
     if (!r) break;
+    partial = partial || r.partial;
     total = r.total_count || 0;
-    metrics = metrics || r.metrics;
     for (const it of r.items || []) {
       const k = kwRow(it.keyword_data);
       const si = (it.ranked_serp_element && it.ranked_serp_element.serp_item) || {};
@@ -79,28 +76,28 @@ export async function rankedKeywords(domain, o, ctx, progress = () => {}) {
     progress(`keywords ${rows.length.toLocaleString()} of ${Math.min(total, limit).toLocaleString()}`);
     if (!r.items || r.items.length < 1000) break;
   }
-  return { rows, total, metrics };
+  return { rows, total, partial };
 }
 
 export async function domainReport(input, ctx, progress) {
   const domain = cleanDomain(input.domain);
   if (!domain.includes(".")) throw new Error("enter a domain, like example.com");
   progress("overview");
-  const [ov, bl, tech] = await Promise.all([
-    call("dataforseo:labs.domain_rank_overview.live", { target: domain, ...loclang(input) }, { ctx }),
-    call("dataforseo:backlinks.summary.live", { target: domain }, { ctx }).catch(() => null),
-    call("dataforseo:technologies.domain_technologies.live", { target: domain }, { ctx, ttlDays: 30 }).catch(() => null),
+  const market = marketOf(input);
+  const [ovr, bl, tech] = await Promise.all([
+    find(ctx, "domain overview", seo.domainOverview({ domain, ...market })),
+    maybe(ctx, "backlink summary", seo.backlinkSummary(domain)),
+    maybe(ctx, "technologies", seo.technologies(domain), { ttlDays: 30 }),
   ]);
-  const ovr = dfsResult(ov), item = ovr && ovr.items && ovr.items[0];
+  const item = ovr && ovr.items && ovr.items[0];
   const organic = (item && item.metrics && item.metrics.organic) || {};
   const paid = (item && item.metrics && item.metrics.paid) || {};
   const kw = await rankedKeywords(domain, input, ctx, progress);
   progress("competitors + top pages");
-  const [compRaw, pagesRaw] = await Promise.all([
-    call("dataforseo:labs.competitors_domain.live", { target: domain, ...loclang(input), limit: 30 }, { ctx }),
-    call("dataforseo:labs.relevant_pages.live", { target: domain, ...loclang(input), limit: 300, order_by: ["metrics.organic.etv,desc"] }, { ctx }).catch(() => null),
+  const [comp, topRows] = await Promise.all([
+    maybe(ctx, "search competitors", seo.searchCompetitors({ domain, ...market, limit: 30 })),
+    maybe(ctx, "top pages", seo.topPages({ domain, ...market, limit: 300 })),
   ]);
-  const comp = dfsResult(compRaw);
   const competitors = ((comp && comp.items) || []).filter((c) => cleanDomain(c.domain) !== domain && !BIG.test(cleanDomain(c.domain))).map((c) => ({
     domain: c.domain, common: c.intersections, avgPos: c.avg_position != null ? Math.round(c.avg_position * 10) / 10 : null,
     keywords: c.full_domain_metrics && c.full_domain_metrics.organic ? c.full_domain_metrics.organic.count : null,
@@ -114,7 +111,7 @@ export async function domainReport(input, ctx, progress) {
     if ((r.volume || 0) > p.topVolume) { p.top = r.keyword; p.topVolume = r.volume || 0; }
     pages.set(r.url, p);
   }
-  const t = dfsResult(tech) || {};
+  const t = tech || {};
   return {
     domain,
     overview: {
@@ -124,12 +121,13 @@ export async function domainReport(input, ctx, progress) {
       isNew: organic.is_new || 0, isUp: organic.is_up || 0, isDown: organic.is_down || 0, isLost: organic.is_lost || 0,
       paidKeywords: paid.count || 0, paidEtv: Math.round(paid.etv || 0),
     },
-    backlinks: backlinkSummary(dfsResult(bl)),
+    partial: [ovr, kw, comp, topRows, bl].map((r) => r?.partial).find(Boolean),
+    backlinks: backlinkSummary(bl),
     tech: { title: t.title || "", description: t.description || "", technologies: t.technologies || {} },
     keywords: kw.rows,
     keywordsTotal: kw.total,
-    pages: topPages(dfsResult(pagesRaw), pages),
-    pagesTotal: (dfsResult(pagesRaw) || {}).total_count ?? pages.size,
+    pages: topPages(topRows, pages),
+    pagesTotal: (topRows || {}).total_count ?? pages.size,
     competitors,
   };
 }
@@ -168,24 +166,23 @@ export async function keywordsReport(input, ctx, progress) {
   const seed = String(input.seed || "").trim().toLowerCase();
   if (!seed) throw new Error("enter a seed keyword");
   const limit = Math.min(Number(input.limit) || 300, 1000);
-  const ll = loclang(input);
+  const market = marketOf(input);
   progress("ideas + suggestions");
   const [ideas, sugg, rel, ...auto] = await Promise.all([
-    call("dataforseo:labs.keyword_ideas.live", { keywords: [seed], ...ll, limit }, { ctx }),
-    call("dataforseo:labs.keyword_suggestions.live", { keyword: seed, ...ll, limit, order_by: ["keyword_info.search_volume,desc"] }, { ctx }),
-    call("dataforseo:labs.related_keywords.live", { keyword: seed, ...ll, depth: 2, limit: Math.min(limit, 300) }, { ctx }),
-    ...["", "how ", "best ", "what ", "why "].map((p) =>
-      call("serper:autocomplete", { q: p + seed, gl: glOf(input.loc), hl: ll.languageCode }, { ctx }).catch(() => null)),
+    find(ctx, "keyword ideas", seo.keywordIdeas({ keyword: seed, ...market, limit })),
+    maybe(ctx, "keyword suggestions", seo.keywordSuggestions({ keyword: seed, ...market, limit })),
+    maybe(ctx, "related keywords", seo.relatedKeywords({ keyword: seed, ...market, limit: Math.min(limit, 300) })),
+    ...["", "how ", "best ", "what ", "why "].map((p) => maybe(ctx, "autocomplete", seo.autocomplete({ q: p + seed, ...market }))),
   ]);
   const rows = new Map();
   const add = (k, source) => { if (!k || !k.keyword) return; const cur = rows.get(k.keyword); if (cur) { if (!cur.source.includes(source)) cur.source.push(source); } else rows.set(k.keyword, { ...k, source: [source] }); };
-  for (const it of (dfsResult(ideas) || {}).items || []) add(kwRow(it), "ideas");
-  for (const it of (dfsResult(sugg) || {}).items || []) add(kwRow(it), "suggestions");
-  for (const it of (dfsResult(rel) || {}).items || []) add(kwRow(it.keyword_data), "related");
+  for (const it of (ideas || {}).items || []) add(kwRow(it), "ideas");
+  for (const it of (sugg || {}).items || []) add(kwRow(it), "suggestions");
+  for (const it of (rel || {}).items || []) add(kwRow(it.keyword_data), "related");
   // Autocomplete has no metrics: look them up in one overview call with the seed.
-  const ac = [...new Set(auto.flatMap((a) => ((a && a.suggestions) || []).map((s) => String(s.value).toLowerCase())))].filter((k) => !rows.has(k));
+  const ac = [...new Set(auto.flatMap((a) => (a || []).map((s) => s.toLowerCase())))].filter((k) => !rows.has(k));
   progress("seed + autocomplete metrics");
-  const ov = dfsResult(await call("dataforseo:labs.keyword_overview.live", { keywords: [seed, ...ac].slice(0, 700), ...ll }, { ctx }));
+  const ov = await maybe(ctx, "keyword metrics", seo.keywordMetrics({ keywords: [seed, ...ac], ...market }));
   let seedRow = null;
   for (const it of (ov && ov.items) || []) {
     const k = kwRow(it);
@@ -207,35 +204,30 @@ export async function keywordsReport(input, ctx, progress) {
   }
   const list = [...rows.values()].map((r) => ({ ...r, question: QUESTION.test(r.keyword), source: r.source.join(", ") }))
     .sort((a, b) => (b.volume || 0) - (a.volume || 0));
-  return { seed, seedRow, keywords: list };
+  return { seed, seedRow, keywords: list, partial: [ideas, sugg, ov].map((r) => r?.partial).find(Boolean) };
 }
 
 // ---------- SERP + link barrier ----------
 export async function serpReport(input, ctx, progress = () => {}) {
   const keyword = String(input.keyword || "").trim();
   if (!keyword) throw new Error("enter a keyword");
-  const ll = loclang(input);
+  const market = marketOf(input);
   const pages = Math.max(1, Math.min(10, Math.ceil((Number(input.depth) || 10) / 10)));
   progress("search results");
-  const [ov, dfs, ...sp] = await Promise.all([
-    call("dataforseo:labs.keyword_overview.live", { keywords: [keyword], ...ll }, { ctx }).catch(() => null),
-    call("dataforseo:serp.google.organic.live.advanced", { query: keyword, ...ll, depth: 10 }, { ctx, ttlDays: 3 }).catch(() => null),
-    ...Array.from({ length: pages }, (_, i) => call("serper:search", { q: keyword, gl: glOf(input.loc), hl: ll.languageCode, page: i + 1 }, { ctx, ttlDays: 1 })),
+  const [ov, ...sp] = await Promise.all([
+    maybe(ctx, "keyword metrics", seo.keywordMetrics({ keywords: [keyword], ...market })),
+    ...Array.from({ length: pages }, (_, i) => find(ctx, "google results", seo.searchPage({ q: keyword, page: i + 1, ...market }), { ttlDays: 1 })),
   ]);
-  const organic = [];
-  sp.forEach((p, i) => ((p && p.organic) || []).forEach((o) => organic.push({
-    pos: i * 10 + (o.position || 0), title: o.title, url: o.link, domain: hostOf(o.link), snippet: o.snippet || "", date: o.date || null,
-  })));
-  const d = dfsResult(dfs) || {};
-  const items = d.items || [];
-  const aioItem = items.find((i) => i.type === "ai_overview");
-  const features = [...new Set(items.map((i) => i.type))];
-  const paa = items.filter((i) => i.type === "people_also_ask").flatMap((i) => (i.items || []).map((x) => x.title)).filter(Boolean);
-  const metrics = kwRow(((dfsResult(ov) || {}).items || [])[0]);
+  const organic = sp.flatMap((p) => p?.organic || []).map((o) => ({ pos: o.position, title: o.title, url: o.url, domain: hostOf(o.url), snippet: o.snippet || "", date: o.date || null }));
+  // Google often loads the AI Overview after the results, so ask for it by itself when the page came without one.
+  const aio = sp[0]?.aio || (await maybe(ctx, "ai overview", seo.aiOverview({ q: keyword, ...market }), { ttlDays: 3 }));
+  const refs = aio?.citations || [];
+  const features = [...new Set([...(sp[0]?.features || []), ...(aio?.text ? ["ai_overview"] : [])])];
+  const metrics = kwRow(((ov || {}).items || [])[0]);
   const domain = input.domain ? cleanDomain(input.domain) : null;
   const out = {
-    keyword, metrics, organic, features, paa,
-    aio: aioItem ? { present: true, refs: (aioItem.references || []).map((r) => ({ domain: (r.domain || "").replace(/^www\./, ""), url: r.url, title: r.title, source: r.source })) } : { present: false, refs: [] },
+    keyword, metrics, organic, features, paa: sp[0]?.questions || [],
+    aio: { present: !!(aio?.text || refs.length), refs: refs.map((r) => ({ domain: hostOf(r.url), url: r.url, title: r.title })) },
     yourPos: domain ? (organic.find((o) => sameSite(o.url, domain)) || {}).pos || null : null,
     ugcTop5: organic.filter((o) => o.pos <= 5 && UGC.test(o.domain)).length,
     barrier: null,
@@ -246,9 +238,9 @@ export async function serpReport(input, ctx, progress = () => {}) {
 
 export async function linkBarrier(top, ctx, progress = () => {}) {
   progress(`link barrier: ${top.length} page-1 URLs`);
-  // One bulk call for every URL (2.77 credits), not one summary call per URL (27.6). Counts match the summary endpoint.
+  // One bulk call for every URL, not one summary call per URL.
   const urls = [...new Set(top.map((o) => o.url).filter(Boolean))];
-  const bulk = urls.length ? dfsResult(await call("dataforseo:backlinks.bulk_referring_domains.live", { targets: urls }, { ctx, ttlDays: 30 }).catch(() => null)) : null;
+  const bulk = urls.length ? await maybe(ctx, "referring domain counts", seo.referringCounts(urls), { ttlDays: 30 }) : null;
   const by = new Map(((bulk && bulk.items) || []).map((x) => [x.target, x]));
   for (const o of top) {
     const b = by.get(o.url);
@@ -282,9 +274,12 @@ export async function gapReport(input, ctx, progress) {
   const minVolume = Number(input.minVolume ?? 50);
   const barrierTop = Math.min(Number(input.barrierTop ?? 10), 40);
   const data = {};
+  let partial;
   for (const d of [you, ...comps]) {
     progress(`ranked keywords: ${d}`);
-    data[d] = (await rankedKeywords(d, { ...input, limit: d === you ? Math.max(per, 2000) : per }, ctx)).rows;
+    const r = await rankedKeywords(d, { ...input, limit: d === you ? Math.max(per, 2000) : per }, ctx);
+    data[d] = r.rows;
+    partial = partial || r.partial;
   }
   const yours = new Map(data[you].map((r) => [r.keyword, r]));
   const brand = new Set([...comps, you].map((d) => rootOf(d).split(".")[0]).concat((input.brandTerms || []).map((s) => String(s).toLowerCase())).filter((s) => s.length > 2));
@@ -316,7 +311,7 @@ export async function gapReport(input, ctx, progress) {
       progress(`fit check ${Math.min(i + 120, checkN)} of ${checkN}`);
       const batch = rows.slice(i, i + 120);
       try {
-        const j = await chatJson([{ role: "user", content:
+        const j = await write(ctx, "keyword fit check",
 `You judge SEO keyword fit for one business.
 Business: ${you}
 About: ${about || "(not given — infer from the domain and competitors: " + comps.join(", ") + ")"}
@@ -325,7 +320,7 @@ For each keyword, score 0-3: how likely a searcher could become a customer, or t
 3 = core buyer keyword, 2 = related topic the site should cover, 1 = loose, 0 = unrelated or another brand.
 Return JSON only: {"s":[score for keyword 0, score for keyword 1, ...]} in order, ${batch.length} numbers.
 
-${batch.map((r, k) => `${k}. ${r.keyword}`).join("\n")}` }], { ctx });
+${batch.map((r, k) => `${k}. ${r.keyword}`).join("\n")}`, { json: true });
         (j.s || []).forEach((s, k) => { if (batch[k]) batch[k].fit = Math.max(0, Math.min(3, Number(s) || 0)); });
       } catch { /* fit stays unknown */ }
     }
@@ -353,20 +348,20 @@ ${batch.map((r, k) => `${k}. ${r.keyword}`).join("\n")}` }], { ctx });
   const max = rows.length ? rows[0].score || 1 : 1;
   rows.forEach((r, i) => { r.score = Math.round((r.score / max) * 100); r.rank = i + 1; r.shortlist = i < 20; });
   return {
-    you, competitors: comps,
+    you, competitors: comps, partial,
     counts: Object.fromEntries([you, ...comps].map((d) => [d, data[d].length])),
     candidates: rows.length, missing: rows.filter((r) => r.gap === "missing").length, weak: rows.filter((r) => r.gap === "weak").length,
     rows,
   };
 }
 
-// ---------- Backlinks (summary level: Graphed has no full backlink list yet) ----------
+// ---------- Backlink totals next to competitors ----------
 export async function backlinksReport(input, ctx, progress) {
   const domains = [...new Set([input.domain, ...(input.competitors || [])].map(cleanDomain).filter(Boolean))].slice(0, 6);
   progress(`backlink summaries for ${domains.length} domains`);
   const out = [];
   await lanes(domains, 3, async (d) => {
-    out.push(backlinkSummary(dfsResult(await call("dataforseo:backlinks.summary.live", { target: d }, { ctx }).catch(() => null))) || { target: d });
+    out.push(backlinkSummary(await maybe(ctx, "backlink summary", seo.backlinkSummary(d))) || { target: d });
   });
   out.sort((a, b) => domains.indexOf(cleanDomain(a.target)) - domains.indexOf(cleanDomain(b.target)));
   return { domains: out };

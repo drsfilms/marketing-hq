@@ -1,5 +1,5 @@
-// TAM Map: UI + JSON API + job worker. Cloud: the Graphed project's web service. The UI and /api sit
-// behind the Graphed login; two paths are public and bring their own auth:
+// TAM Map: UI + JSON API + job worker. On Cloudflare the UI and /api sit behind the Access login; two paths are
+// public (app.json) and bring their own auth:
 //   /v1/*                read-only team API, `Authorization: Bearer tam_…` (keys made in Settings)
 //   /api/inbound/<token> write-only webhook for inbound signals (visitor ID, forms, demo requests)
 // Local: `node server.mjs` → http://localhost:4360 (embedded PGlite).
@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 import * as db from "./lib/db.mjs";
 import * as runner from "./lib/runner.mjs";
 import * as views from "./lib/views.mjs";
-import { publicSources, estimate } from "./lib/sources.mjs";
+import { publicSources, estimate, runBudget } from "./lib/sources.mjs";
 import { inbound, rescoreAll, rescoreAccount } from "./lib/signals.mjs";
 import { SIGNAL_TYPES } from "./lib/score.mjs";
 import * as outbound from "./lib/outbound.mjs";
@@ -31,15 +31,14 @@ const job = async (ws, kind, payload = {}) => ({ job: await runner.enqueue({ ws_
 const pick = (b, keys) => Object.fromEntries(keys.filter((k) => b[k] !== undefined).map((k) => [k, b[k]]));
 const wsOut = (w) => ({ ...w, inbound_token: undefined, inbound_path: `/api/inbound/${w.inbound_token}` });
 
-// ---------- UI API (behind Graphed login) ----------
+// ---------- UI API (behind the login) ----------
 on("GET", "/api/meta", async () => ({ sources: publicSources(), signalTypes: SIGNAL_TYPES, collectors: runner.COLLECTORS, testSize: runner.TEST_SIZE, defaultBudget: runner.DEFAULT_BUDGET, timezone: TIMEZONE, daily: DAILY_LABEL }));
 on("GET", "/api/workspaces", () => db.all(`SELECT id, slug, name, website, created_at, (SELECT COUNT(*)::int FROM accounts a WHERE a.ws_id = w.id) AS accounts FROM workspaces w ORDER BY id`));
 on("POST", "/api/workspaces", async (b) => {
   if (!b.website && !b.notes) throw fail(400, "Give a website or describe the business.");
   let slug = slugify(b.name || b.website || b.notes);
   while (await db.workspace(slug)) slug = `${slug}-2`;
-  const id = await db.insert("workspaces", { slug, name: b.name || b.website || slug, website: b.website || "", icp: { notes: b.notes || "" },
-    settings: { daily: false, dailyBudget: 200, refreshTiers: ["A", "B"], refreshDays: 7, halfLifeDays: 30, investors: [], champions: [], weights: {} }, inbound_token: crypto.randomBytes(18).toString("base64url") });
+  const id = await db.createWorkspace({ slug, name: b.name, website: b.website, notes: b.notes });
   await runner.enqueue({ ws_id: id, kind: "setup", payload: { notes: b.notes || "" } });
   return { slug };
 });
@@ -47,7 +46,7 @@ on("GET", "/api/w/:slug", async (_, q, m) => {
   const w = await need(m.slug);
   const jobs = await db.all(`SELECT * FROM jobs WHERE ws_id = ? ORDER BY id DESC LIMIT 20`, w.id);
   const segments = await db.all(`SELECT * FROM segments WHERE ws_id = ? ORDER BY id`, w.id);
-  return { workspace: wsOut(w), jobs, segments: segments.map((s) => ({ ...s, est: estimate(s.source, s.inputs) })), credits: await db.spent(`ws_id = ?`, w.id) };
+  return { workspace: wsOut(w), jobs, segments: segments.map((s) => { const est = estimate(s.source, s.inputs); return { ...s, est: est && { ...est, budget: runBudget(est) } }; }), usd: await db.spent(`ws_id = ?`, w.id) };
 });
 on("PUT", "/api/w/:slug", async (b, q, m) => {
   const w = await need(m.slug);
@@ -78,8 +77,8 @@ on("DELETE", "/api/w/:slug/accounts/:id", async (b, q, m) => { const w = await n
 on("GET", "/api/w/:slug/signals", async (_, q, m) => views.listSignals(await need(m.slug), Object.fromEntries(q)));
 on("GET", "/api/w/:slug/spend", async (_, q, m) => {
   const w = await need(m.slug);
-  return { byWhat: await db.all(`SELECT what, ROUND(SUM(credits)::numeric, 2)::float8 AS credits, COUNT(*)::int AS calls FROM ledger WHERE ws_id = ? GROUP BY 1 ORDER BY 2 DESC`, w.id),
-    byDay: await db.all(`SELECT to_char(at, 'YYYY-MM-DD') AS day, ROUND(SUM(credits)::numeric, 2)::float8 AS credits FROM ledger WHERE ws_id = ? AND at > now() - interval '60 days' GROUP BY 1 ORDER BY 1`, w.id) };
+  return { byWhat: await db.all(`SELECT what, ROUND(SUM(usd)::numeric, 4)::float8 AS usd, COUNT(*)::int AS calls FROM ledger WHERE ws_id = ? GROUP BY 1 ORDER BY 2 DESC`, w.id),
+    byDay: await db.all(`SELECT to_char(at, 'YYYY-MM-DD') AS day, ROUND(SUM(usd)::numeric, 4)::float8 AS usd FROM ledger WHERE ws_id = ? AND at > now() - interval '60 days' GROUP BY 1 ORDER BY 1`, w.id) };
 });
 on("POST", "/api/w/:slug/segments", async (b, q, m) => {
   const w = await need(m.slug);
@@ -101,7 +100,7 @@ on("POST", "/api/w/:slug/run/:kind", async (b, q, m) => {
 });
 // ---------- outbound: today's list, touches, offers, warm intros ----------
 on("GET", "/api/w/:slug/today", async (_, q, m) => outbound.todayView(await need(m.slug)));
-on("POST", "/api/w/:slug/today", async (b, q, m) => job(await need(m.slug), "today", { limit: Number(b.limit) || undefined, budget: Number(b.budget) || 40, day: outbound.todayLocal() }));
+on("POST", "/api/w/:slug/today", async (b, q, m) => job(await need(m.slug), "today", { limit: Number(b.limit) || undefined, budget: Number(b.budget) || undefined, day: outbound.todayLocal() }));
 on("GET", "/api/w/:slug/today.csv", async (_, q, m) => { const w = await need(m.slug); return { __raw: await outbound.draftsCsv(w, { status: q.get("status") || "approved" }), type: "text/csv", file: `${w.slug}-drafts-${outbound.todayLocal()}.csv` }; });
 on("PUT", "/api/w/:slug/outbound", async (b, q, m) => {
   const w = await need(m.slug);
@@ -148,6 +147,8 @@ on("DELETE", "/api/w/:slug/connections", async (b, q, m) => {
   return { deleted: r.changes };
 });
 
+// The shared Worker keeps the container up while this is true.
+on("GET", "/api/busy", async () => ({ busy: Boolean(await db.one(`SELECT 1 FROM jobs WHERE status IN ('queued','running') LIMIT 1`)) }));
 on("GET", "/api/jobs/:id", async (_, q, m) => db.one(`SELECT * FROM jobs WHERE id = ?`, Number(m.id)));
 on("GET", "/api/keys", () => db.all(`SELECT id, name, hint, created_at, last_used, revoked_at FROM api_keys ORDER BY id DESC`));
 on("POST", "/api/keys", async (b) => ({ key: await db.createKey(b.name) }));
@@ -177,7 +178,7 @@ v1("/v1", () => ({
     "/v1/workspaces/:slug/accounts": "ranked accounts. Query: tier=A,B heat=Hot,Warm status segment state city industry q quadrant signal=hiring,funding sort=priority|heat|fit|name|movers|recent limit≤5000 offset",
     "/v1/workspaces/:slug/accounts/:id": "one account: firmographics, fit + heat reasons, signals, buyers, custom fields with citations",
     "/v1/workspaces/:slug/accounts.csv": "same filters as accounts, CSV",
-    "/v1/workspaces/:slug/buyers.csv": "decision makers, best accounts first. Query: tier=A,B ok=1 (Million Verifier ok emails only)",
+    "/v1/workspaces/:slug/buyers.csv": "decision makers, best accounts first. Query: tier=A,B ok=1 (only emails that were checked and work)",
     "/v1/workspaces/:slug/signals": "signal feed. Query: type days tier limit≤2000",
     "/v1/workspaces/:slug/segments": "TAM segments",
     "/v1/workspaces/:slug/today": "today's outbound list: market cap stats + drafts (why today, sources, contact, subject, body, offer, motion)",

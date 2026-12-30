@@ -1,0 +1,15 @@
+{
+  "slug": "ai-search",
+  "name": "AI Search",
+  "port": 3000,
+  "health": "/health",
+  "busy": "/api/busy",
+  "size": "basic",
+  "env": ["DATABASE_URL", "GOOGLE_CREDENTIALS", "INSTANTLY_API_KEY", "GITHUB_TOKEN", "AIV_WEBHOOK_SECRET", "CURSOR_API_KEY"],
+  "required": ["DATABASE_URL"],
+  "publicPaths": ["^/mcp$", "^/ingest/ing_[0-9a-f]{48}$", "^/ingest/conv/trk_[0-9a-f]{48}$", "^/t\\.js$"],
+  "sandbox": "standard-2",
+  "jobs": [
+    { "name": "daily", "command": "node cron.mjs daily", "cron": "0 6 * * *", "timezone": "America/New_York", "timeoutSeconds": 300, "retries": 1 }
+  ]
+}

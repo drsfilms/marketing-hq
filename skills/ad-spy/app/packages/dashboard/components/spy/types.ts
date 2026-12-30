@@ -45,10 +45,11 @@ export type AppState = {
     ads: number;
     new7: number;
     queued: number;
-    credits: number;
+    usd: number;
     pages: number;
     last_pull: string | null;
   };
+  spending: { usd: number; limit: number; over: boolean };
   brands: Brand[];
   styles: string[];
   market: Market | null;
@@ -117,7 +118,7 @@ export type AdDetail = AdCard & {
   duration: number | null;
   analyzedAt: string | null;
   analysisError: string | null;
-  credits: number;
+  usd: number;
   extra: { speaker?: string } | null;
   poster: string | null;
   landingPageId: number | null;
@@ -323,7 +324,7 @@ export type LandingDetail = {
   shotHeight: number | null;
   analysis: LandingAnalysis | null;
   markdown: string | null;
-  credits: number;
+  usd: number;
   analyzedAt: string | null;
   adCount: number;
 };

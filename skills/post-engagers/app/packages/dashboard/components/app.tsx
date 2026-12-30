@@ -15,7 +15,8 @@ type Job = {
   totalReactions: number | null;
   totalComments: number | null;
   maxProfiles: number;
-  credits: number;
+  usd: number;
+  maxUsd: number | null;
   createdAt: string;
   source: string;
   newPeople: number;
@@ -64,11 +65,12 @@ type Stats = {
   verified: number;
   new1: number;
   new7: number;
-  credits: number;
-  rates: { engagement: number; profile: number; verify: number };
+  usd: number;
+  rates: { post: number; profile: number; email: number };
+  defaultMaxUsd: number;
   waterfall: string[];
   defaultMaxProfiles: number;
-  slug?: string;
+  engagementCap: number;
   agentPrompt?: string;
 };
 
@@ -108,6 +110,7 @@ async function api<T>(path: string, opts: RequestInit = {}): Promise<T> {
 }
 
 const num = (n: number | null | undefined) => (n == null ? "—" : Number(n).toLocaleString());
+const usd = (n: number) => `$${n.toFixed(2)}`;
 const shortUrl = (u: string) => String(u || "").replace(/^https?:\/\/(www\.)?linkedin\.com/, "").replace(/\?.*$/, "").replace(/\/$/, "");
 const ago = (d: string | null) => {
   if (!d) return "";
@@ -384,7 +387,7 @@ function PeopleTable({ rows, toast }: { rows: Person[]; toast: (msg: string) => 
                     <td>
                       {r.email ? (
                         <>
-                          <button className={`email ${v}`} data-copy={r.email} title={`MillionVerifier: ${r.emailVerify || "not checked"} · click to copy`} type="button"><span className="vd" />{r.email}</button>
+                          <button className={`email ${v}`} data-copy={r.email} title={`Check: ${r.emailVerify || "none"} · found by ${r.emailSource || "?"} · click to copy`} type="button"><span className="vd" />{r.email}</button>
                           <span className="src">{vlabel}{r.emailSource ? ` · ${r.emailSource}` : ""}</span>
                         </>
                       ) : (
@@ -451,7 +454,7 @@ function Sidebar({ hash, tick }: { hash: string; tick: number }) {
         )) : <div className="desc" style={{ padding: "4px 8px" }}>No posts yet.</div>}
         <a className={`nav ${section === "posts" ? "on" : ""}`} href="#/posts"><Icon n="file" /><span className="nm">All posts</span>{jobs.length > 12 ? <span className="ct">+{num(jobs.length - 12)}</span> : null}</a>
       </div>
-      <div className="sb-foot">Runs on your Graphed credits. Free to start.<br />{stats ? `≈ ${num(Math.round(stats.credits))} credits used` : ""}</div>
+      <div className="sb-foot">Lookups are paid from your Monid wallet.<br />{stats ? `${usd(stats.usd)} spent on scrapes` : ""}</div>
     </aside>
   );
 }
@@ -461,13 +464,12 @@ function Home() {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   if (!stats) return <><Topbar crumb="Post Engagers" title="New scrape" /><div id="view"><div className="page"><p className="lead">{loadError || "Loading…"}</p></div></div></>;
-  const per = stats.rates.engagement + stats.rates.profile + stats.rates.verify;
   return (
     <>
       <Topbar crumb="Post Engagers" title="New scrape" />
       <div id="view"><div className="page">
         <h1>Everyone who engaged with a post, with a verified email.</h1>
-        <p className="lead">Paste a public LinkedIn post. We pull every person who reacted or commented, open their profile, find a work email ({stats.waterfall.join(" → ")}) and verify it with MillionVerifier. No LinkedIn login. Ask your agent, in the top right, can queue the first post or tracked profile for you.</p>
+        <p className="lead">Paste a public LinkedIn post. We pull the people who reacted or commented (up to {stats.engagementCap} of each), open their profile, find a work email ({stats.waterfall.join(" → ")}) and check it. No LinkedIn login. Ask your agent, in the top right, can queue the first post or tracked profile for you.</p>
         <div className="card card-pad">
           <form onSubmit={async (ev) => {
             ev.preventDefault();
@@ -475,7 +477,7 @@ function Home() {
             setError("");
             const data = new FormData(ev.currentTarget);
             try {
-              const j = await api<Job>("/api/jobs", { method: "POST", body: JSON.stringify({ url: data.get("url"), maxProfiles: Number(data.get("cap")) }) });
+              const j = await api<Job>("/api/jobs", { method: "POST", body: JSON.stringify({ url: data.get("url"), maxProfiles: Number(data.get("cap")), maxUsd: data.get("limit") }) });
               location.hash = `#/job/${j.id}`;
             } catch (e) {
               setError(e instanceof Error ? e.message : String(e));
@@ -487,9 +489,10 @@ function Home() {
               <button className="btn btn-primary" type="submit" disabled={busy}><Icon n="sparkle" />Scrape engagers</button>
             </div>
             <div className="opts">
-              <label>Profile cap <input type="number" name="cap" min={0} max={10000} defaultValue={stats.defaultMaxProfiles} /></label>
-              <span className="badge badge-secondary"><Icon n="coins" className="sm" />≈ {per.toFixed(1)}¢ per person + email lookups</span>
-              <span>Free to start. Billed to this project&apos;s Graphed credits.</span>
+              <label>Profile cap <input type="number" name="cap" min={0} max={200} defaultValue={stats.defaultMaxProfiles} /></label>
+              <label>Spend at most $ <input type="number" name="limit" min={0.01} step={0.01} placeholder={stats.defaultMaxUsd.toFixed(2)} title="Left empty: enough for the default cap. The scrape stops when it is reached." /></label>
+              <span className="badge badge-secondary"><Icon n="coins" className="sm" />${stats.rates.profile} per profile, about ${stats.rates.email} per email found</span>
+              <span>Paid from your Monid wallet.</span>
             </div>
           </form>
           {error ? <div className="err"><Icon n="alert" className="sm" />{error}</div> : null}
@@ -504,7 +507,7 @@ function Home() {
         <h2>How it works</h2>
         <div className="how">
           <div className="card"><div className="n"><Icon n="link" /></div><b>Paste the post URL</b><p>Any post you can open logged out. Or track a profile and every new post is picked up each morning.</p></div>
-          <div className="card"><div className="n"><Icon n="users" /></div><b>Collect, profile, enrich</b><p>Reactions, comments and replies, one row per person. Full profile, then emails through the waterfall, each one verified.</p></div>
+          <div className="card"><div className="n"><Icon n="users" /></div><b>Collect, profile, enrich</b><p>Reactions and comments, one row per person. Full profile, then emails through the waterfall, each one verified.</p></div>
           <div className="card"><div className="n"><Icon n="download" /></div><b>Search or export</b><p>Filter by title, company, seniority or country. Copy an email, or export a clean CSV for your CRM or sequencer.</p></div>
         </div>
       </div></div>
@@ -530,14 +533,14 @@ function JobView({ id, toast, bump }: { id: string; toast: (msg: string) => void
     <>
       <Topbar crumb={job.source === "tracker" ? "Tracking" : "Posts"} title={postLabel(job)}>
         <StatusBadge status={job.status} stage={job.stage} />
-        <span className="badge" title="1 credit = 1¢"><Icon n="coins" className="sm" />≈ {job.credits.toFixed(0)} credits</span>
+        <span className="badge" title="Paid to Monid for this post"><Icon n="coins" className="sm" />{usd(job.usd)}</span>
         {again ? <button className="btn btn-outline btn-sm" type="button" onClick={async () => { await api(`/api/jobs/${job.id}/retry`, { method: "POST" }); toast(again === "Retry" ? "Retrying" : "Refreshing contacts"); setTick((n) => n + 1); bump(); }}><Icon n="refresh" />{again}</button> : null}
         <a className="btn btn-outline btn-sm" href={job.postUrl} target="_blank" rel="noopener"><Icon n="ext" />Open post</a>
         <a className="btn btn-primary btn-sm" href={`/api/jobs/${job.id}/export.csv`}><Icon n="download" />Export CSV</a>
       </Topbar>
       <div id="view"><div className="page">
         <h1>{live ? "Scraping engagers…" : job.status === "failed" ? "Scrape stopped" : "Lead list ready"}</h1>
-        <div className="desc"><code>{shortUrl(job.postUrl)}</code> · {totals ? `${totals} on LinkedIn · ` : ""}profile cap {num(job.maxProfiles)}{live ? " · small posts take a minute or two, 1,000 engagers about 10–15 minutes" : ""}</div>
+        <div className="desc"><code>{shortUrl(job.postUrl)}</code> · {totals ? `${totals} on LinkedIn · ` : ""}profile cap {num(job.maxProfiles)}{live ? " · about 10 minutes for 50 people" : ""}</div>
         <div className="steps">
           {order.map((s, i) => {
             const ok = i < at || job.stage === "done";
@@ -613,7 +616,7 @@ function Tracking({ toast, bump }: { toast: (msg: string) => void; bump: () => v
             </div>
             <div className="opts">
               <label>Backfill days <input type="number" name="backfill" min={0} max={90} defaultValue={7} /></label>
-              <label>Profile cap per post <input type="number" name="cap" min={0} max={10000} defaultValue={1000} /></label>
+              <label>Profile cap per post <input type="number" name="cap" min={0} max={200} defaultValue={50} /></label>
               <span>The first check queues posts from the last backfill days.</span>
             </div>
           </form>

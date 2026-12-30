@@ -1,0 +1,10 @@
+{
+  "slug": "enrichment-tables",
+  "name": "Tables",
+  "port": 3000,
+  "health": "/api/health",
+  "busy": "/api/busy",
+  "size": "basic",
+  "env": ["DATABASE_URL", "WORKER_LANES"],
+  "required": ["DATABASE_URL"]
+}

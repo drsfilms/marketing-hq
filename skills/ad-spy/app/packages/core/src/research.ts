@@ -3,19 +3,18 @@
 //
 //   site       read the business URL → what it sells, to whom, competitors, search queries
 //   collect    voice of the customer: Reddit threads + comments, YouTube comments, LinkedIn and
-//              Threads posts, Exa web pages (reviews, forums, blogs). All Graphed Tools.
+//              Threads posts, web pages (reviews, forums, blogs)
 //   matrix     personas (rows) × pains + desired outcomes (columns), written from the corpus
-//   tag_voices every comment → the persona × theme cells it speaks to (Gemini 3.5 Flash)
-//   tag_ads    every competitor ad → the cells it targets (Gemini 3.5 Flash)
+//   tag_voices every comment → the persona × theme cells it speaks to
+//   tag_ads    every competitor ad → the cells it targets
 //
 // Each stage is resumable: the market row keeps its stage, and finished work is skipped.
 import { createHash } from "node:crypto";
 import { q, one, pool, withTx } from "./db/sql";
-import { tool, llm, lanes, usageCredits, TOOL_RATE, writerModel, visionModel } from "./tools";
-import { parseJson } from "./analyze";
+import { ask, BEST, FAST, runFirst } from "@app/client";
+import * as steps from "@app/client/steps";
+import { lanes, marketBudget } from "./tools";
 
-const SC = "scrapecreators:v1";
-const EXA_RATE = 0.805;
 const md5 = (s) => createHash("md5").update(s).digest("hex");
 const clean = (s) => String(s || "").replace(/\s+/g, " ").trim();
 const STAGES = ["site", "collect", "matrix", "tag_voices", "tag_ads", "done"];
@@ -23,7 +22,7 @@ const STAGES = ["site", "collect", "matrix", "tag_voices", "tag_ads", "done"];
 const SKIP_AUTHORS = new Set(["AutoModerator", "[deleted]", "[removed]"]);
 const spammy = (t) => /https?:\/\/\S+/.test(t) && t.length < 200 || /^(\[deleted\]|\[removed\])$/.test(t);
 
-async function addCredits(id, c) { if (c) await pool.query("UPDATE markets SET credits = credits + $2 WHERE id = $1", [id, c]); }
+async function addUsd(id, usd) { if (usd) await pool.query("UPDATE markets SET usd = usd + $2 WHERE id = $1", [id, usd]); }
 async function setStage(id, stage, progress) {
   await pool.query("UPDATE markets SET stage = $2, progress = coalesce($3, progress), heartbeat_at = now() WHERE id = $1",
     [id, stage, progress ? JSON.stringify(progress) : null]);
@@ -35,18 +34,21 @@ async function progress(id, patch) {
   return p;
 }
 
-async function chat(model, prompt, { json = true, maxTokens = 8000, temperature = 0.3 } = {}) {
-  const res = await llm().chat.completions.create({
-    model, messages: [{ role: "user", content: prompt }], temperature, max_tokens: maxTokens,
-    ...(json ? { response_format: { type: "json_object" } } : {}),
-  });
-  const text = res.choices?.[0]?.message?.content || "";
-  return { out: json ? parseJson(text) : text, credits: usageCredits(res.usage) };
+// One limit for each run of a market (a retry after a failure gets a new one).
+const budgets = new Map();
+const budgetOf = (id) => { if (!budgets.has(Number(id))) budgets.set(Number(id), marketBudget()); return budgets.get(Number(id)); };
+
+async function chat(marketId, model, prompt, { maxTokens = 8000 } = {}) {
+  try {
+    const { data, usd } = await ask({ model, prompt, json: true, maxTokens, budget: budgetOf(marketId) });
+    await addUsd(marketId, usd);
+    return data;
+  } catch (e) { await addUsd(marketId, e.usd); throw e; }
 }
 
 // ───────────────────────── 1. site ─────────────────────────
 
-async function readSite(url) {
+async function readSite(url, { budget, key }) {
   let text = "";
   try {
     const r = await fetch(url, { headers: { "user-agent": "Mozilla/5.0" }, signal: AbortSignal.timeout(20_000) });
@@ -57,21 +59,22 @@ async function readSite(url) {
       .replace(/<[^>]+>/g, " ").replace(/&nbsp;/g, " ").replace(/&amp;/g, "&");
     text = clean(`${title}\n${desc}\n${body}`);
   } catch { /* fall back to the scraper */ }
-  let credits = 0;
+  let usd = 0;
   if (text.length < 600) {
     try {
-      const r = await tool("serper:scrape", { url });
-      credits += 0.115;
-      text = clean(r.text || r.markdown || JSON.stringify(r));
-    } catch { /* keep what we have */ }
+      const r = await runFirst(steps.page(url), { budget, key });
+      usd += r.usd;
+      text = clean(`${r.output.title || ""}\n${r.output.description || ""}\n${r.output.text}`);
+    } catch (e) { usd += e.usd || 0; /* keep what we have */ }
   }
-  return { text: text.slice(0, 12000), credits };
+  return { text: text.slice(0, 12000), usd };
 }
 
 async function stageSite(m) {
-  const site = await readSite(m.url);
+  const site = await readSite(m.url, { budget: budgetOf(m.id), key: `market-${m.id}` });
+  await addUsd(m.id, site.usd);
   if (site.text.length < 80) throw new Error(`could not read ${m.url}`);
-  const { out, credits } = await chat(writerModel(), `You are a positioning strategist. Read this company's website text and plan
+  const out = await chat(m.id, BEST, `You are a positioning strategist. Read this company's website text and plan
 voice-of-customer research for its CATEGORY (the problem space, not the brand).
 
 Website (${m.url}):
@@ -89,9 +92,8 @@ Return JSON:
   "youtube_queries": ["3 searches for videos whose COMMENTS will hold buyer opinions (reviews, how-tos, rants)"],
   "social_queries": ["4 short searches for LinkedIn / Threads posts where buyers talk about this problem"],
   "web_queries": ["4 searches for reviews, forums and comparison pages where buyers describe the problem (no reddit)"]
-}`, { maxTokens: 3000 });
+}`, { maxTokens: 8000 });
   await pool.query("UPDATE markets SET name = $2, profile = $3 WHERE id = $1", [m.id, out.name || null, JSON.stringify({ ...out, site_excerpt: site.text.slice(0, 1500) })]);
-  await addCredits(m.id, site.credits + credits);
 }
 
 // ───────────────────────── 2. collect ─────────────────────────
@@ -111,90 +113,80 @@ async function saveVoices(marketId, rows) {
   return n;
 }
 
-// One collector step = one tool call, keyed so a resumed run skips finished calls.
-async function step(m, key, fn) {
+// One collector step, named so a resumed run skips finished ones. A source that is down does not stop the others: the
+// step is left open, and the count at the end decides whether enough was found.
+async function step(m, name, fn) {
   const p = (await one("SELECT progress FROM markets WHERE id = $1", [m.id])).progress || {};
-  if ((p.done || []).includes(key)) return;
-  const credits = (await fn()) || 0;
-  await addCredits(m.id, credits);
+  if ((p.done || []).includes(name)) return;
+  const ctx = { budget: budgetOf(m.id), key: `market-${m.id}` };
+  const find = async (routes) => {
+    try { const r = await runFirst(routes, ctx); await addUsd(m.id, r.usd); return r.output; } catch (e) {
+      await addUsd(m.id, e.usd);
+      if (e.providerStatus === 404) return [];
+      throw e;
+    }
+  };
+  try { await fn(find); } catch (e) {
+    if (e.fatal || e.code === "BUDGET") throw e;
+    console.warn(`market ${m.id} ${name}: ${String(e.message).slice(0, 200)}`);
+    return;
+  }
   const counts = await q("SELECT source, count(*)::int n FROM voices WHERE market_id = $1 GROUP BY 1", [m.id]);
-  await progress(m.id, { done: [...(p.done || []), key], voices: Object.fromEntries(counts.map((c) => [c.source, c.n])) });
+  await progress(m.id, { done: [...(p.done || []), name], voices: Object.fromEntries(counts.map((c) => [c.source, c.n])) });
 }
 
-function flattenComments(list, out = []) {
-  for (const c of list || []) {
-    if (!c || typeof c !== "object") continue;
-    out.push(c);
-    const kids = Array.isArray(c.replies) ? c.replies : c.replies?.items || c.replies?.comments;
-    if (Array.isArray(kids)) flattenComments(kids, out);
-  }
-  return out;
-}
+const said = (source, rows, extra = {}) => rows.map((r) => ({ source, url: r.url, title: r.title, text: r.text, author: r.author, score: r.score, ...extra }));
 
 async function stageCollect(m) {
   const prof = m.profile || {};
-  const threads = new Map();
 
   // Reddit: search, then comments on the threads with the most discussion.
   for (const query of (prof.reddit_queries || []).slice(0, 12)) {
-    await step(m, `reddit:${query}`, async () => {
-      const r = await tool(`${SC}/reddit/search`, { query, sort: "relevance", timeframe: "year", trim: true });
-      const posts = r.posts || [];
-      await saveVoices(m.id, posts.map((p) => ({ source: "reddit", url: p.url, title: p.title, text: `${p.title}\n${p.selftext || ""}`, author: p.author, score: p.score, query })));
-      return TOOL_RATE;
+    await step(m, `reddit:${query}`, async (find) => {
+      const posts = await find(steps.redditSearch(query));
+      await saveVoices(m.id, said("reddit", posts, { query }).map((p) => ({ ...p, text: `${p.title}\n${p.text || ""}` })));
     });
   }
   // Comments for the 20 threads with the highest score.
   const scored = await q(
     `SELECT url, max(title) title, max(score) s FROM voices WHERE market_id = $1 AND source = 'reddit' AND url LIKE '%/comments/%'
      GROUP BY url ORDER BY s DESC NULLS LAST LIMIT 20`, [m.id]);
-  for (const t of scored) threads.set(t.url, t.title);
-  for (const { url } of scored) {
-    await step(m, `reddit-thread:${url}`, async () => {
-      const r = await tool(`${SC}/reddit/post/comments`, { url, trim: true });
-      const cs = flattenComments(r.comments).filter((c) => c.body && !SKIP_AUTHORS.has(c.author))
-        .sort((a, b) => (b.score || 0) - (a.score || 0)).slice(0, 25);
-      await saveVoices(m.id, cs.map((c) => ({ source: "reddit", url, title: threads.get(url), text: c.body, author: c.author, score: c.score })));
-      return TOOL_RATE;
+  for (const { url, title } of scored) {
+    await step(m, `reddit-thread:${url}`, async (find) => {
+      await saveVoices(m.id, said("reddit", await find(steps.redditComments(url)), { url, title }));
     });
   }
 
   // YouTube: comments on the top videos for each query.
   for (const query of (prof.youtube_queries || []).slice(0, 3)) {
-    await step(m, `youtube:${query}`, async () => {
-      const r = await tool(`${SC}/youtube/search`, { query });
-      let credits = TOOL_RATE;
-      for (const v of (r.videos || []).slice(0, 2)) {
-        try {
-          const c = await tool(`${SC}/youtube/video/comments`, { url: v.url });
-          credits += TOOL_RATE;
-          await saveVoices(m.id, (c.comments || []).map((x) => ({ source: "youtube", url: v.url, title: v.title, text: x.content, author: x.author?.name, score: x.engagement?.likes ?? x.likes })));
-        } catch { /* comments off */ }
+    await step(m, `youtube:${query}`, async (find) => {
+      for (const v of (await find(steps.youtubeSearch(query))).slice(0, 2)) {
+        const comments = await find(steps.youtubeComments(v.url)).catch((e) => { if (e.fatal || e.code === "BUDGET") throw e; return []; });
+        await saveVoices(m.id, said("youtube", comments, { url: v.url, title: v.title }));
       }
-      return credits;
     });
   }
 
   // LinkedIn + Threads posts.
   for (const query of (prof.social_queries || []).slice(0, 4)) {
-    await step(m, `linkedin:${query}`, async () => {
-      const r = await tool(`${SC}/linkedin/search/posts`, { query });
-      await saveVoices(m.id, (r.posts || []).slice(0, 15).map((p) => ({ source: "linkedin", url: p.url, text: p.description || p.text, author: p.author?.name || p.authorName, query })));
-      return TOOL_RATE;
-    });
-    await step(m, `threads:${query}`, async () => {
-      const r = await tool(`${SC}/threads/search`, { query, trim: true });
-      await saveVoices(m.id, (r.posts || []).slice(0, 20).map((p) => ({ source: "threads", url: p.url || (p.code ? `https://www.threads.net/post/${p.code}` : null), text: p.caption?.text || p.text, author: p.user?.username, score: p.like_count, query })));
-      return TOOL_RATE;
-    });
+    await step(m, `linkedin:${query}`, async (find) => saveVoices(m.id, said("linkedin", await find(steps.linkedinPosts(query)), { query })));
+    await step(m, `threads:${query}`, async (find) => saveVoices(m.id, said("threads", await find(steps.threadsPosts(query)), { query })));
   }
 
-  // Exa: reviews, forums, comparison pages (Exa cannot read Reddit).
+  // Reviews, forums and comparison pages. When the search that brings the text along is down: search, then read.
   for (const query of (prof.web_queries || []).slice(0, 4)) {
-    await step(m, `web:${query}`, async () => {
-      const r = await tool("exa:search", { query, numResults: 6, excludeDomains: ["reddit.com"], contents: { text: { maxCharacters: 2500 } } });
-      await saveVoices(m.id, (r.results || []).map((x) => ({ source: "web", url: x.url, title: x.title, text: x.text, query })));
-      return EXA_RATE;
+    await step(m, `web:${query}`, async (find) => {
+      const pages = await find(steps.webPages(query, { exclude: ["reddit.com"] })).catch(async (e) => {
+        if (e.fatal || e.code === "BUDGET") throw e;
+        const hits = (await find(steps.webSearch({ q: `${query} -site:reddit.com`, num: 10 }))).slice(0, 6);
+        const read = [];
+        await lanes(hits, 3, async (h) => {
+          const got = await find(steps.page(h.url, { chars: 2500 })).catch((err) => { if (err.fatal || err.code === "BUDGET") throw err; return null; });
+          if (got?.text) read.push({ url: h.url, title: h.title, text: got.text });
+        });
+        return read;
+      });
+      await saveVoices(m.id, said("web", pages, { query }));
     });
   }
   const n = await one("SELECT count(*)::int n FROM voices WHERE market_id = $1", [m.id]);
@@ -208,7 +200,7 @@ async function stageMatrix(m) {
   const sample = await q(
     `SELECT id, source, left(text, 420) t FROM voices WHERE market_id = $1 ORDER BY source = 'web', score DESC NULLS LAST, id LIMIT 320`, [m.id]);
   const corpus = sample.map((v) => `[${v.source}] ${v.t}`).join("\n");
-  const { out, credits } = await chat(writerModel(), `You build persona matrices for ad positioning.
+  const out = await chat(m.id, BEST, `You build persona matrices for ad positioning.
 
 Company: ${prof.name} — ${prof.one_liner}. Category: ${prof.category}.
 Buyers (from its site): ${JSON.stringify(prof.buyers || [])}
@@ -226,7 +218,7 @@ Prefer themes many comments share. Themes must not overlap.
 Return JSON: {"personas":[{"name":"","description":"one sentence"}],"pains":[{"name":"","description":""}],"outcomes":[{"name":"","description":""}]}
 
 Comments:
-${corpus}`, { maxTokens: 4000 });
+${corpus}`, { maxTokens: 10_000 });
   await pool.query("DELETE FROM personas WHERE market_id = $1", [m.id]);
   await pool.query("DELETE FROM themes WHERE market_id = $1", [m.id]);
   let i = 0;
@@ -237,7 +229,6 @@ ${corpus}`, { maxTokens: 4000 });
   await pool.query("UPDATE voices SET tagged = false WHERE market_id = $1", [m.id]);
   await pool.query("DELETE FROM ad_mapped WHERE market_id = $1", [m.id]);
   await pool.query("DELETE FROM ad_tags WHERE market_id = $1", [m.id]);
-  await addCredits(m.id, credits);
 }
 
 // ───────────────────────── 4 + 5. tagging ─────────────────────────
@@ -259,7 +250,7 @@ export async function tagVoices(marketId, log = () => {}) {
   let done = 0;
   let failed = 0;
   await lanes(batches, 4, async (batch) => {
-    const { out, credits } = await chat(visionModel(), `Tag customer comments into a persona matrix.
+    const out = await chat(marketId, FAST, `Tag customer comments into a persona matrix.
 ${mx.legend}
 
 For each comment decide: does it express a pain or a desired outcome from THEMES, said by (or about) one PERSONA?
@@ -270,7 +261,7 @@ For each comment decide: does it express a pain or a desired outcome from THEMES
 
 Return JSON {"tags":[{"c": <comment number>, "persona": "P#", "themes": [{"t": "T#", "intensity": 1-3}], "quote": "..."}]}
 Comments:
-${batch.map((v, i) => `#${i + 1} [${v.source}] ${v.t}`).join("\n\n")}`, { maxTokens: 6000, temperature: 0.1 }).catch((e) => { log(`tag voices: ${e.message}`); return { out: null, credits: 0 }; });
+${batch.map((v, i) => `#${i + 1} [${v.source}] ${v.t}`).join("\n\n")}`, { maxTokens: 8000 }).catch((e) => { log(`tag voices: ${e.message}`); return null; });
     if (!out) { failed += 1; return; }
     for (const t of out.tags || []) {
       const v = batch[Number(t.c) - 1]; const pid = mx.pid(t.persona);
@@ -284,7 +275,6 @@ ${batch.map((v, i) => `#${i + 1} [${v.source}] ${v.t}`).join("\n\n")}`, { maxTok
       }
     }
     await pool.query("UPDATE voices SET tagged = true WHERE id = ANY($1::bigint[])", [batch.map((v) => String(v.id))]);
-    await addCredits(marketId, credits);
     done += batch.length;
     await progress(marketId, { voices_tagged: done, voices_total: todo.length });
   });
@@ -323,7 +313,7 @@ export async function tagAds(marketId, log = () => {}) {
       if (!ids.length) return;
       await pool.query("DELETE FROM ad_mapped WHERE market_id = $1 AND pending AND ad_id = ANY($2::bigint[])", [marketId, ids]);
     };
-    const { out, credits } = await chat(visionModel(), `Map competitor ads into a persona matrix: which buyer does each ad speak to, and which pains / desired outcomes does its message use?
+    const out = await chat(marketId, FAST, `Map competitor ads into a persona matrix: which buyer does each ad speak to, and which pains / desired outcomes does its message use?
 ${mx.legend}
 
 For each ad:
@@ -339,7 +329,7 @@ copy: ${a.body || ""}
 hook: ${a.hook || ""} | angle: ${a.angle || ""} | offer: ${a.offer || ""}
 summary: ${a.summary || ""} | audience: ${a.target_audience || ""}
 pains: ${(a.pain_points || []).join("; ")} | benefits: ${(a.benefits || []).join("; ")}
-spoken: ${a.transcript || ""}`).join("\n\n")}`, { maxTokens: 5000, temperature: 0.1 }).catch((e) => { log(`tag ads: ${e.message}`); return { out: null, credits: 0 }; });
+spoken: ${a.transcript || ""}`).join("\n\n")}`, { maxTokens: 8000 }).catch((e) => { log(`tag ads: ${e.message}`); return null; });
     if (!out) { await release(mine.map((ad) => ad.id)); return; }
     const seen = new Set();
     for (const r of out.ads || []) {
@@ -368,7 +358,6 @@ spoken: ${a.transcript || ""}`).join("\n\n")}`, { maxTokens: 5000, temperature: 
       if (!seen.has(ad.id)) continue;
       await pool.query("UPDATE ad_mapped SET pending = false, mapped_at = now() WHERE market_id = $1 AND ad_id = $2", [marketId, ad.id]);
     }
-    await addCredits(marketId, credits);
     done += seen.size;
     await progress(marketId, { ads_tagged: done, ads_total: todo.length });
   });
@@ -429,6 +418,7 @@ export async function runMarket(id, { log = console.log, from } = {}) {
   } finally {
     if (beat) clearInterval(beat);
     running.delete(id);
+    budgets.delete(id);
   }
 }
 

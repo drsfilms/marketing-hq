@@ -1,49 +1,46 @@
-// Slack Agent dispatcher (Graphed Cloud service).
+// The agent's app.
 //
-// Slack (@mention, DM, or a reply in a thread it is in) -> run row in Postgres -> scheduler
-// starts the Claude Code worker in a Modal sandbox (Graphed Tools modal:sandbox) -> the worker
-// calls back on /worker/* (public paths, per-run token) with steps, files and the answer ->
-// posted in the Slack thread. Brain + work folders live in Graphed object storage.
-// Settings (name, allow list, this service's address) are rows in Postgres. Spend is shown,
-// never limited: a workspace may spend as much as it wants.
+// Slack (@mention, DM, or a reply in a thread it is in) -> POST /slack/events, checked by its signature -> run row in
+// Postgres -> scheduler starts the Claude Code worker in the thread's sandbox -> everything the sandbox needs comes back
+// here on /sandbox/*: its model requests (relay), its tool calls, steps, files and the answer -> posted in the Slack
+// thread. Memory and work folders are stored files. Settings are rows in Postgres. No key ever goes into a sandbox, and
+// each request and each day has a limit in US dollars.
 import http from "node:http";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
+import { CallError } from "@app/client";
+import { relay } from "@app/client/sandbox";
 import { db } from "./lib/db.mjs";
 import * as slack from "./lib/slack.mjs";
 import * as store from "./lib/storage.mjs";
-import { launch as launchSandbox, reapSandboxes, stopSandbox, cfg } from "./lib/sandbox.mjs";
-import { getSettings, setSetting } from "./lib/settings.mjs";
-import { spentToday, runCredits, fmtCredits, spendReport, recordLlm } from "./lib/spend.mjs";
+import { launch as launchSandbox, reapSandboxes, stopSandbox, sandboxName, cfg } from "./lib/sandbox.mjs";
+import { getSettings, listSettings, setSetting, validate } from "./lib/settings.mjs";
+import { book, budgetOf, dropBudget, usedUp, runCost, spentToday, spendReport, fmtUsd } from "./lib/spend.mjs";
+import { callTool, toolGuide } from "./lib/tools.mjs";
 import { brainWritten, applyBrainPatch, APPLIED_FILE } from "./lib/brain.mjs";
 import { renderUi, uiGuide, ASK_PREFIX } from "./lib/ui.mjs";
-import { slackLink, APP_NAME, appIdOfAppToken } from "./lib/slackapp.mjs";
+import { slackLink, handleOf } from "./lib/slackapp.mjs";
 import { redact } from "./lib/redact.mjs";
 import { vaultReady, readSlackTokens, saveSlackTokens, NO_KEY } from "./lib/vault.mjs";
-import { normalizeSite, memoryPrompt } from "./lib/setup.mjs";
-
-// optional secrets are set to "-" in Graphed (every manifest env name must exist): treat as unset
-for (const k of ["SLACK_BOT_TOKEN", "SLACK_APP_TOKEN", "GRAPHED_CLI_TOKEN", "GRAPHED_ACCOUNT"])
-  if (["-", "none", "*"].includes(String(process.env[k] || "").trim())) delete process.env[k];
+import { normalizeSite, memoryPrompt, startHello } from "./lib/setup.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 3000);
-// offline tests: in-memory database, no listener, no timers (test.mjs drives everything)
+// offline tests: in-memory database, no listener, no timers (test.mjs drives everything). NO_WORKER=1: starts no run.
 const TEST = process.env.SLACK_AGENT_TEST === "1";
+const NO_WORKER = process.env.NO_WORKER === "1";
 const num = (v, d) => (v != null && v !== "" && Number.isFinite(Number(v)) ? Number(v) : d);
 const S = {
-  model: process.env.MODEL || "claude-sonnet-5-5",
-  llm: process.env.LLM || "anthropic/claude-sonnet-5.5",
-  smallModel: process.env.SMALL_MODEL || "claude-haiku-5-5",
-  smallLlm: process.env.SMALL_LLM || "anthropic/claude-haiku-5.5",
+  smallModel: "claude-haiku-5-5",
   maxRuns: num(process.env.MAX_RUNS, 3),
   timeoutMin: num(process.env.RUN_TIMEOUT_MIN, 25),
   maxTurns: num(process.env.MAX_TURNS, 120),
-  account: process.env.GRAPHED_ACCOUNT || "",
 };
 const log = (...a) => console.log(new Date().toISOString(), ...a.map((x) => (typeof x === "string" ? redact(x) : x)));
 const d = await db({ memory: TEST });
@@ -51,17 +48,8 @@ let launch = launchSandbox;
 const safeKey = (s) => String(s).replace(/[^A-Za-z0-9._-]/g, "_");
 const MAX_OUT_FILES = 20; // files one run may send to Slack
 
-// ---------- where the worker calls back ----------
-// The sandbox calls this service from the internet, so it needs our public address. The
-// platform does not pass it in: deploy.sh stores it (`cli.mjs set site`), and the first page
-// view stores it when nothing is set yet.
-async function dispatchUrl() {
-  const st = await getSettings(d);
-  if (st.site) return st.site;
-  if (cfg.runner() === "local") return `http://127.0.0.1:${PORT}`;
-  throw new Error("this service's address is not known yet: open the status page once, or run `node cli.mjs set site https://<this service>`");
-}
-
+// ---------- the public address ----------
+// Slack sends its events there, so the "create app" link needs it. The first page view stores it.
 const publicHost = (req) => String(req.headers["x-forwarded-host"] || req.headers.host || "").split(",")[0].trim().toLowerCase();
 
 async function learnSite(req) {
@@ -87,14 +75,16 @@ async function createRun({ channel = null, channelType = null, threadTs = null, 
   );
   if (!rows.length) return null;
   await d.q(`insert into threads (key, channel, thread_ts) values ($1,$2,$3) on conflict do nothing`, [threadKey, channel, threadTs]);
-  if (channel) {
-    await slack.react(channel, msgTs, "eyes");
-    const { rows: busy } = await d.q(`select 1 from runs where thread_key = $1 and status in ('starting','running','finishing') limit 1`, [threadKey]);
-    const ts = await slack.postText(channel, threadTs, busy.length ? "Queued: I'll start once the current task in this thread is done." : "On it…");
-    if (ts) await d.q("update runs set status_ts = $2 where id = $1", [id, ts]);
-  }
+  if (channel) await announce(id, threadKey, channel, threadTs, msgTs).catch((e) => log("announce", id, e.message));
   kick();
   return id;
+}
+
+async function announce(id, threadKey, channel, threadTs, msgTs) {
+  await slack.react(channel, msgTs, "eyes");
+  const { rows: busy } = await d.q(`select 1 from runs where thread_key = $1 and status in ('starting','running','finishing') limit 1`, [threadKey]);
+  const ts = await slack.postText(channel, threadTs, busy.length ? "Queued: I'll start once the current task in this thread is done." : "On it…");
+  if (ts) await d.q("update runs set status_ts = $2 where id = $1", [id, ts]);
 }
 
 const fmtDur = (ms) => {
@@ -136,7 +126,7 @@ async function postResult(r, { status, text, error, ui }) {
 }
 
 /**
- * End a run: final status, its credits, the result message (unless the caller already posted it),
+ * End a run: final status, its cost, the result message (unless the caller already posted it),
  * then the status line and reactions. A run ends once; a second call does nothing.
  */
 async function finish(run, { status, text, error, files = [], posted = false }) {
@@ -150,16 +140,17 @@ async function finish(run, { status, text, error, files = [], posted = false }) 
   );
   const r = rows[0];
   if (!r) return;
-  const credits = runCredits(r);
-  await d.q("update runs set credits = $2 where id = $1", [r.id, credits]);
+  const cost = runCost(r);
+  await d.q("update runs set cost = $2 where id = $1", [r.id, cost]);
+  dropBudget(r.id);
+  for (const key of r.shared_files || []) store.unshare(key).then(() => store.remove(key)).catch((e) => log("shared file", e.message));
   if (!r.channel) return;
   // The run is over in the database. Slack decoration that fails must not undo or repeat that.
   try {
     if (!posted) await postResult(r, { status, text, error });
     const dur = fmtDur(Date.now() - new Date(r.started_at || r.created_at).getTime());
-    const cost = credits > 0 ? ` · ${fmtCredits(credits)}` : "";
     const word = status === "done" ? "Done in" : status === "cancelled" ? "Stopped after" : "Failed after";
-    await slack.updateText(r.channel, r.status_ts, `${word} ${dur} · ${r.step_count} steps${cost}`);
+    await slack.updateText(r.channel, r.status_ts, `${word} ${dur} · ${r.step_count} steps · ${fmtUsd(cost)}`);
     if (status === "done") await slack.react(r.channel, r.msg_ts, "white_check_mark");
     else if (status !== "cancelled") await slack.react(r.channel, r.msg_ts, "x");
     await slack.react(r.channel, r.msg_ts, "eyes", true);
@@ -187,14 +178,46 @@ async function accessProblem(ev, me, st) {
   return null;
 }
 
-// ---------- Slack events ----------
+// ---------- Slack requests (public paths, checked by their signature) ----------
+let refusedAt = 0; // the last time Slack-like requests came with a wrong signature
+async function slackRequest(p, req, res) {
+  const raw = await readBody(req, 2e6);
+  let payload;
+  try {
+    payload = JSON.parse(p === "/slack/actions" ? new URLSearchParams(raw).get("payload") || "null" : raw);
+  } catch {
+    return json(res, 400, { error: "not a Slack request" });
+  }
+  // Slack asks this once, when the app is made and its secret is not known here yet. The answer gives nothing away.
+  if (p === "/slack/events" && payload?.type === "url_verification") {
+    res.writeHead(200, { "content-type": "text/plain" });
+    return res.end(String(payload.challenge || "").slice(0, 200));
+  }
+  if (!slack.fromSlack(req.headers, raw)) {
+    if (slack.slackConfigured() && req.headers["x-slack-signature"]) refusedAt = Date.now();
+    return json(res, 401, { error: "the signature is not Slack's" });
+  }
+  refusedAt = 0;
+  await d.q("insert into settings (key, value) values ('slack_heard', now()::text) on conflict (key) do nothing");
+  if (p === "/slack/actions") await onSlackAction(payload);
+  else if (payload?.event_id) {
+    // Slack sends an event again when it got no quick answer. An event that failed here may come again.
+    const { rows } = await d.q("insert into slack_events (id) values ($1) on conflict do nothing returning id", [payload.event_id]);
+    if (rows.length) {
+      try {
+        await onSlackEvent(payload);
+      } catch (e) {
+        await d.q("delete from slack_events where id = $1", [payload.event_id]);
+        throw e;
+      }
+    }
+  }
+  return json(res, 200, { ok: true });
+}
+
 async function onSlackEvent(payload) {
   const ev = payload?.event;
   if (!ev) return;
-  if (payload.event_id) {
-    const { rows } = await d.q("insert into slack_events (id) values ($1) on conflict do nothing returning id", [payload.event_id]);
-    if (!rows.length) return;
-  }
   const me = await slack.whoami();
   if (ev.bot_id || (me && ev.user === me.userId) || !ev.user) return;
   if (ev.subtype && !["file_share", "thread_broadcast"].includes(ev.subtype)) return;
@@ -288,7 +311,7 @@ function kick() {
 }
 
 async function tick() {
-  if (ticking) return;
+  if (ticking || NO_WORKER) return;
   ticking = true;
   try {
     await d.withLock(424242, async () => {
@@ -307,6 +330,9 @@ async function tick() {
       );
       for (const r of dead.filter((x) => x.why)) {
         await finish(r, { status: "failed", error: r.why });
+        // nothing of it may go on: its sandbox ends with it
+        const { rows: sbx } = await d.q("select * from sandboxes where name = $1 and stopped_at is null", [r.sandbox]);
+        for (const x of sbx) await stopSandbox(d, x, "the run was given up").catch((e) => log("stop sandbox", e.message));
       }
       // a run whose end was not fully saved: go on from its stored report
       const { rows: half } = await d.q(`select id from runs where status = 'finishing' and done_body is not null and heartbeat_at < now() - interval '30 seconds'`);
@@ -324,19 +350,22 @@ async function tick() {
            order by created_at limit $1`,
           [slots],
         );
+        const st = next.length ? await getSettings(d) : null;
+        const spent = next.length ? (await spentToday(d)).total : 0;
         for (const r of next) {
-          const { rows: claimed } = await d.q(`update runs set status = 'starting', started_at = now() where id = $1 and status = 'queued' returning *`, [r.id]);
+          if (spent >= st.dayLimit) {
+            await finish(r, { status: "failed", error: `today's spending limit of $${st.dayLimit} is used up. I can start again after 00:00 UTC, or an admin can raise the limit on my status page.` });
+            continue;
+          }
+          const { rows: claimed } = await d.q(`update runs set status = 'starting', started_at = now(), sandbox = $2 where id = $1 and status = 'queued' returning *`, [r.id, sandboxName(r.thread_key)]);
           if (!claimed.length) continue;
           const run = claimed[0];
           if (run.channel) await slack.updateText(run.channel, run.status_ts, "Starting a sandbox…");
-          dispatchUrl()
-            .then((url) => launch(d, run, url))
-            .then((sid) => d.q("update runs set sandbox_id = $2 where id = $1", [run.id, sid]))
-            .catch((e) => {
-              const why = redact(e.message, [run.token]);
-              log("launch failed", run.id, why);
-              return finish(run, { status: "failed", error: `Could not start the sandbox: ${why}` });
-            });
+          launch(d, run).catch((e) => {
+            const why = redact(e.message, [run.token]);
+            log("launch failed", run.id, why);
+            return finish(run, { status: "failed", error: `Could not start the sandbox: ${why}` });
+          });
         }
       }
       if (Date.now() - lastReap > 60_000) {
@@ -350,18 +379,18 @@ async function tick() {
     ticking = false;
   }
 }
-if (!TEST) setInterval(tick, 3000);
+if (!TEST && !NO_WORKER) setInterval(tick, 3000);
 
 // ---------- worker callbacks ----------
 async function workerRun(req) {
-  const id = req.headers["x-run-id"];
+  const id = req.headers["x-run-id"], from = req.headers["x-sandbox"];
   const token = String(req.headers["x-run-token"] || "");
-  if (!id || !token) return null;
+  if (!id || !token || !from) return null; // only the Worker sets x-sandbox; it takes it off every other request
   const { rows } = await d.q(`select * from runs where id = $1 and created_at > now() - interval '3 hours'`, [id]);
   const r = rows[0];
   // compare hashes: equal length whatever was sent, so the compare is constant-time and cannot throw
   const h = (s) => crypto.createHash("sha256").update(String(s)).digest();
-  if (!r || !crypto.timingSafeEqual(h(r.token), h(token))) return null;
+  if (!r || r.sandbox !== from || !crypto.timingSafeEqual(h(r.token), h(token))) return null;
   // A run that ended has no access any more. That includes a run the watchdog gave up on: its
   // worker may still be alive, and the 401 it gets here tells it to stop without saving anything.
   if (["done", "cancelled", "failed"].includes(r.status)) return null;
@@ -381,13 +410,14 @@ async function ensureBrain() {
 /** A person as the agent sees them: the name, and the Slack id that a copied display name cannot fake. */
 const who = (name, id) => `${String(name || "Someone").replace(/[\r\n]+/g, " ").slice(0, 80)}${id ? ` (Slack id ${id})` : ""}`;
 
-function handbook(run, st) {
+async function handbook(run, st) {
   const where = run.channel ? (run.channel_type === "im" ? "a Slack DM" : `Slack channel <#${run.channel}>`) : "the web status page";
   return fs
     .readFileSync(path.join(here, "handbook.md"), "utf8")
-    .replaceAll("{{name}}", APP_NAME)
+    .replaceAll("{{name}}", st.name)
     .replaceAll("{{date}}", new Date().toISOString().slice(0, 10))
-    .replaceAll("{{account}}", S.account || "(run `graphed accounts list`)")
+    .replaceAll("{{limit}}", `$${st.runLimit}`)
+    .replaceAll("{{tools}}", await toolGuide())
     .replaceAll("{{requester}}", who(run.user_name, run.user_id))
     .replaceAll("{{where}}", where)
     .replaceAll("{{ui}}", uiGuide());
@@ -434,33 +464,17 @@ async function buildJob(run) {
   const msg = `${who(run.user_name, run.user_id)} wrote:\n\n${run.prompt}${fileNote}`;
   const withHistory = history ? `Earlier in this Slack thread:\n\n${history}\n\n---\n\n${msg}` : msg;
 
-  let storage = {};
-  if (store.storageReady()) {
-    await ensureBrain();
-    // Read: the files of the thread's last finished run. Write: only this run's own keys. The
-    // thread moves to them when this run reports done, so a run that was given up on (and may
-    // still be alive in its sandbox) can never overwrite what a later run of the thread reads.
-    const workspaceKey = thread.workspace_key || (thread.workspace_bytes > 0 ? store.keys.workspace(run.thread_key) : null);
-    const sessionKey = thread.session_id ? thread.session_key || store.keys.session(run.thread_key) : null;
-    const [brainGet, workspaceGet, sessionGet, workspacePut, sessionPut] = await Promise.all([
-      store.signGet(store.keys.brain, 3600),
-      workspaceKey ? store.signGet(workspaceKey, 3600) : null,
-      sessionKey ? store.signGet(sessionKey, 3600) : null,
-      store.signPut(store.keys.runWorkspace(run.id), 3600),
-      store.signPut(store.keys.runSession(run.id), 3600),
-    ]);
-    storage = { brainGet, workspaceGet, sessionGet, workspacePut, sessionPut };
-  }
-
+  await ensureBrain();
   return {
     run: { id: run.id, user: run.user_name, channel: run.channel },
     thread: { key: run.thread_key, sessionId: thread.session_id || null },
     prompt: thread.session_id ? msg : withHistory,
     promptWithHistory: withHistory,
     inbox,
-    handbook: handbook(run, st),
-    storage,
-    settings: { model: S.model, llm: S.llm, smallModel: S.smallModel, smallLlm: S.smallLlm, maxTurns: S.maxTurns, timeoutMin: S.timeoutMin, account: S.account },
+    handbook: await handbook(run, st),
+    // the files of the thread's last run that finished
+    stored: { workspace: Boolean(thread.workspace_key), session: Boolean(thread.session_id && thread.session_key) },
+    settings: { model: st.model, smallModel: S.smallModel, maxTurns: S.maxTurns, timeoutMin: S.timeoutMin },
   };
 }
 
@@ -487,7 +501,7 @@ async function statusUpdate(run, force = false) {
  */
 async function mergeBrain(runId, patch) {
   const wants = Object.keys(patch?.put || {}).length + (patch?.del || []).length;
-  if (!wants || !store.storageReady()) return;
+  if (!wants) return;
   for (let i = 0; i < 120; i++) {
     const done = await d.withLock(515151, async () => {
       const dir = fs.mkdtempSync(path.join(os.tmpdir(), "brain-"));
@@ -517,8 +531,8 @@ let completeHook = null; // tests: called before each step
 const completing = new Set(); // run ids being saved now (this service is one process)
 
 /**
- * Save the end of a run from its stored report (runs.done_body): cost, the thread's session and
- * work folder, the brain changes, the answer in Slack, then the final status. Each step is safe to do again, and a mark
+ * Save the end of a run from its stored report (runs.done_body): the thread's session and work
+ * folder, the brain changes, the answer in Slack, then the final status. Each step is safe to do again, and a mark
  * (runs.done_stage) says which are done, so this can be called again after a failure, by the
  * worker's retry or by the scheduler. One caller at a time per run. Returns false when another
  * caller is saving the run right now.
@@ -532,9 +546,6 @@ async function completeRun(runId) {
     if (!run) return true; // already saved, or ended another way
     const body = run.done_body;
     let stage = run.done_stage;
-
-    await completeHook?.("cost", run);
-    if (body.llm) await recordLlm(d, run.id, body.llm); // counts only what is new
 
     if (!stage) {
       await completeHook?.("thread", run);
@@ -558,7 +569,7 @@ async function completeRun(runId) {
       );
       stage = "thread";
       // the files the thread pointed at before are not read again
-      if (moves && store.storageReady()) {
+      if (moves) {
         const old = before[0] || {};
         for (const [prev, next] of [[old.workspace_key, wsKey], [old.session_key, seKey]]) if (prev && next && prev !== next) store.remove(prev).catch(() => {});
       }
@@ -581,6 +592,11 @@ async function completeRun(runId) {
     // this throws and the next call tries again. (A stop between the post and the mark can post
     // the answer a second time; a lost answer is the worse failure.)
     const result = { status: ["done", "cancelled", "failed"].includes(body.status) ? body.status : "done", text: body.text, error: body.error, ui: body.ui || null };
+    if (usedUp(run.id) && result.status !== "cancelled") {
+      const { runLimit, dayLimit } = await getSettings(d);
+      result.status = "failed";
+      result.error = `this request reached its spending limit ($${runLimit} a request, $${dayLimit} a day). My work so far is saved: reply here to let me go on with a new limit. An admin can change the limits on my status page.`;
+    }
     if (stage === "brain") {
       await completeHook?.("answer", run);
       if (result.ui) await d.q("update runs set ui = $2::jsonb where id = $1", [run.id, JSON.stringify(result.ui)]);
@@ -595,50 +611,39 @@ async function completeRun(runId) {
   }
 }
 
-// ---------- setup guide (status page) ----------
-async function guideState(st, me) {
-  const link = slackLink();
-  const { rows: saved } = await d.q("select team, app_id, updated_at from slack_tokens where id = 1 and bot_token is not null");
-  const tok = slack.tokensFromSecrets() ? { bot: null, unreadable: false } : await readSlackTokens(d);
-  const { rows: first } = await d.q("select 1 from runs where channel is not null and status = 'done' limit 1");
-  const { rows: mem } = await d.q("select id, status from runs where user_name = 'Setup page' order by created_at desc limit 1");
-  return {
-    appName: link.name,
-    assetV: ASSET_V,
-    handle: link.handle,
-    manifestUrl: link.url,
-    tokens: slack.tokensFromSecrets() ? "secrets" : saved[0] ? "page" : null,
-    botSaved: Boolean(tok.bot),
-    // why a paste would fail, said on the page before the person tries
-    tokenProblem: slack.tokensFromSecrets() ? null : !vaultReady() ? NO_KEY : tok.unreadable ? "The saved Slack tokens cannot be read (the key secret TOKEN_KEY was replaced). Paste both tokens again." : null,
-    team: me?.team || saved[0]?.team || null,
-    // the Slack app's ID: from the saved tokens, the app-level token secret, or `cli.mjs set slack_app` (the coding agent)
-    appId: saved[0]?.app_id || appIdOfAppToken(process.env.SLACK_APP_TOKEN) || st.slackApp || null,
-    connected: Boolean(me) && slack.socketConnected(),
-    memoryRun: mem[0] || null,
-    firstSlackAnswer: first.length > 0,
-  };
-}
-
-// ---------- setup checklist (status page + `cli.mjs setup`) ----------
+// ---------- setup (status page) ----------
 let brainCheck = { at: 0, ok: false };
 async function setupState(st, me) {
-  if (store.storageReady() && Date.now() - brainCheck.at > 60_000) {
+  const saved = (await d.q("select team, app_id from slack_tokens where id = 1")).rows[0];
+  const secrets = slack.tokensFromSecrets();
+  const heard = (await d.q("select 1 from settings where key = 'slack_heard'")).rows.length > 0;
+  if (Date.now() - brainCheck.at > 60_000) {
     const b = await brainFiles().catch(() => null);
     brainCheck = { at: Date.now(), ok: brainWritten(b?.claudeMd) };
   }
-  return [
-    { key: "storage", ok: store.storageReady(), label: "Object storage", how: "Deploy on Graphed Cloud; storage is added for the project." },
-    { key: "site", ok: Boolean(st.site), label: "Service address saved", how: "Open this page once, or run: node cli.mjs set site https://<this service>" },
-    { key: "slack_bot", ok: Boolean(me), label: "Slack bot token", how: "Setup steps 1 to 3 on the status page." },
-    { key: "slack_socket", ok: slack.socketConnected(), label: "Slack connection (Socket Mode)", how: "Setup step 4 on the status page." },
-    { key: "cli", ok: Boolean(cfg.cliToken()), label: "Graphed login for the agent", how: "Run scripts/agent-login.sh, or deploy.sh --agent-login." },
-    { key: "brain", ok: brainCheck.ok, label: "Memory written", how: "The coding agent runs: node cli.mjs memory <website> (or scripts/set-memory.sh)." },
-  ];
+  const unreadable = !secrets && (await readSlackTokens(d)).unreadable;
+  return {
+    name: st.name,
+    handle: handleOf(st.name),
+    // Slack must reach this app from the internet, so the link needs its https address
+    manifestUrl: /^https:/.test(st.site) ? slackLink(st).url : null,
+    fromSecrets: secrets,
+    connected: Boolean(me) && slack.slackConfigured(),
+    team: me?.team || saved?.team || null,
+    appId: saved?.app_id || st.slackApp || null,
+    // Slack has no way to check a signing secret, so the first event is the proof
+    heard,
+    problem: secrets ? null
+      : !vaultReady() ? NO_KEY
+      : unreadable ? "What was saved cannot be read (the secret TOKEN_KEY was replaced). Paste both values again."
+      : null,
+    refused: refusedAt > 0 ? "Slack sent something, but the signing secret here does not match. Copy it again from Basic Information." : null,
+    sandboxes: cfg.available(),
+    memory: brainCheck.ok,
+  };
 }
 
 async function brainFiles() {
-  if (!store.storageReady()) return { files: [], claudeMd: "" };
   await ensureBrain();
   const buf = await store.getBuffer(store.keys.brain);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "brainv-"));
@@ -660,8 +665,88 @@ async function brainFiles() {
   }
 }
 
+/** Put a new CLAUDE.md in the memory, or (null) start it over from brain-seed/ with the old one kept beside it. */
+async function writeBrain(claudeMd) {
+  await ensureBrain();
+  for (let i = 0; i < 60; i++) {
+    // one writer at a time, with the runs' own changes
+    const done = await d.withLock(515151, async () => {
+      const old = await store.getBuffer(store.keys.brain);
+      if (claudeMd === null) {
+        await store.putBuffer(`brain/brain-${Date.now()}.tgz`, old, "application/gzip");
+        await store.putBuffer(store.keys.brain, tarDir(path.join(here, "brain-seed")), "application/gzip");
+      } else {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), "brain-"));
+        try {
+          execFileSync("tar", ["-xzf", "-", "-C", dir], { input: old });
+          fs.writeFileSync(path.join(dir, "CLAUDE.md"), claudeMd);
+          await store.putBuffer(store.keys.brain, tarDir(dir), "application/gzip");
+        } finally {
+          fs.rmSync(dir, { recursive: true, force: true });
+        }
+      }
+      await d.q("insert into brain_log (run_id, changed) values ('status page', $1)", [JSON.stringify(["CLAUDE.md"])]);
+      return true;
+    });
+    if (done) return;
+    await new Promise((r) => setTimeout(r, 500));
+  }
+  throw Object.assign(new Error("the memory is being saved by a run: try again"), { status: 409 });
+}
+
+// ---------- requests of a sandbox (/sandbox/*) ----------
+/** The run that is at work in the sandbox a request came from. */
+async function runIn(name) {
+  if (!name) return null;
+  return (await d.q("select * from runs where sandbox = $1 and status in ('starting', 'running') order by started_at desc limit 1", [name])).rows[0] || null;
+}
+
+async function sandboxRequest(p, req, res) {
+  const run = await runIn(req.headers["x-sandbox"]);
+  if (!run) return json(res, 403, { type: "error", error: { type: "permission_error", message: "no request is running in this sandbox" } });
+  if (p === "/v1/messages/count_tokens") return json(res, 200, { input_tokens: Math.ceil((await readBody(req)).length / 3.5) });
+  if (p === "/tools") return json(res, 200, { text: await toolGuide() });
+  const settings = await getSettings(d);
+  const budget = await budgetOf(d, run.id, settings);
+  if (p === "/v1/messages") {
+    const r = await relay({ api: "messages", body: await readBody(req), headers: req.headers }, {
+      budget,
+      onCost: (usd, model) => book(d, run.id, "llm", usd, model).catch((e) => log("spend", run.id, e.message)),
+    });
+    res.writeHead(r.status, Object.fromEntries(r.headers));
+    if (!r.body) return res.end();
+    return pipeline(Readable.fromWeb(r.body), res).catch(() => {}); // the agent hung up
+  }
+  if (p === "/share" && req.method === "POST") {
+    // a file in the sandbox as an https link, for a tool that fetches its input itself; gone when the run ends
+    const name = new URL(req.url, "http://x").searchParams.get("name") || "file";
+    const key = store.keys.shared(run.id, crypto.randomBytes(6).toString("hex"), name);
+    await store.putBuffer(key, await readBytes(req));
+    await d.q("update runs set shared_files = shared_files || $2::jsonb where id = $1", [run.id, JSON.stringify([key])]);
+    return json(res, 200, { url: await store.share(key) });
+  }
+  if (p === "/tool" && req.method === "POST") {
+    const call = JSON.parse((await readBody(req, 2e6)) || "{}");
+    // Some lookups take minutes: a space now and then keeps the connection open, and JSON may start with spaces.
+    res.writeHead(200, { "content-type": "application/json" });
+    const alive = setInterval(() => res.write(" "), 15_000);
+    let answer;
+    try {
+      const r = await callTool(String(call.name), { words: call.words, flags: call.flags }, { d, run, budget, settings });
+      answer = { output: r.output ?? null, file: r.file?.toString("base64"), usd: r.usd || 0 };
+    } catch (e) {
+      if (!(e instanceof CallError) && !e.usage) log("tool", call.name, e.stack || e.message);
+      answer = { error: redact(e.message) };
+    } finally {
+      clearInterval(alive);
+    }
+    return res.end(JSON.stringify({ ...answer, spent: budget.usd, limit: budget.limit }));
+  }
+  return json(res, 404, { error: "not found" });
+}
+
 // ---------- HTTP ----------
-async function readBody(req, limit = 80 * 1024 * 1024) {
+async function readBytes(req, limit = 80 * 1024 * 1024) {
   const chunks = [];
   let n = 0;
   for await (const c of req) {
@@ -669,14 +754,9 @@ async function readBody(req, limit = 80 * 1024 * 1024) {
     if (n > limit) throw Object.assign(new Error("body too large"), { status: 413 });
     chunks.push(c);
   }
-  return Buffer.concat(chunks).toString("utf8");
+  return Buffer.concat(chunks);
 }
-// the only files served from assets/ (fixed names, so a path can never leave the folder)
-const ASSETS = { "/assets/graphed-mark.svg": "image/svg+xml", "/assets/slack-icon.png": "image/png" };
-// the setup guide's screenshots of Slack (public/guide/)
-for (const f of ["1-workspace", "3-install", "5-bot-token", "6-app-token", "7-app-token-dialog", "7b-app-token-copy"]) ASSETS[`/guide/${f}.png`] = "image/png";
-// a hash of the images: the page adds ?v=<it> so a new screenshot shows right after a deploy (the browser keeps them 1 hour)
-const ASSET_V = crypto.createHash("sha1").update(Object.keys(ASSETS).map((k) => fs.readFileSync(path.join(here, k.startsWith("/guide/") ? "public" : "", k.slice(1)))).reduce((a, b) => Buffer.concat([a, b]), Buffer.alloc(0))).digest("hex").slice(0, 10);
+const readBody = async (req, limit) => (await readBytes(req, limit)).toString("utf8");
 const json = (res, code, obj) => {
   res.writeHead(code, { "content-type": "application/json" });
   res.end(JSON.stringify(obj));
@@ -688,18 +768,42 @@ const server = http.createServer(async (req, res) => {
   try {
     if (p === "/health") return json(res, 200, { ok: true });
 
-    // --- worker callbacks (public path, per-run token) ---
-    if (p.startsWith("/worker/")) {
+    if (p === "/api/busy") {
+      // a warm sandbox counts too: this app must be up to stop it
+      const { rows } = await d.q("select exists (select 1 from runs where status in ('queued', 'starting', 'running', 'finishing')) or exists (select 1 from sandboxes where stopped_at is null) as busy");
+      return json(res, 200, { busy: rows[0].busy });
+    }
+    if (p === "/slack/events" || p === "/slack/actions") return req.method === "POST" ? await slackRequest(p, req, res) : json(res, 405, { error: "POST only" });
+
+    // --- the worker in a sandbox: its sandbox's name and a token of its own run ---
+    if (p.startsWith("/sandbox/") && !p.startsWith("/sandbox/worker/")) return await sandboxRequest(p.slice("/sandbox".length), req, res);
+    if (p.startsWith("/sandbox/")) {
       const run = await workerRun(req);
       if (!run) return json(res, 401, { error: "unknown run or bad token" });
-      if (p === "/worker/job" && req.method === "GET") {
+      if (p === "/sandbox/worker/job" && req.method === "GET") {
         await d.q(`update runs set status = 'running', heartbeat_at = now() where id = $1 and status in ('starting','running')`, [run.id]);
         const job = await buildJob(run);
         if (run.channel) await slack.updateText(run.channel, run.status_ts, "Working…");
         return json(res, 200, job);
       }
+      const what = /^\/sandbox\/worker\/stored\/(brain|workspace|session)$/.exec(p)?.[1];
+      if (what && req.method === "GET") {
+        const thread = (await d.q("select workspace_key, session_key from threads where key = $1", [run.thread_key])).rows[0];
+        const key = what === "brain" ? store.keys.brain : thread?.[`${what}_key`];
+        const data = key && (await store.getBuffer(key));
+        if (!data) return json(res, 404, { error: "nothing stored" });
+        res.writeHead(200, { "content-type": "application/gzip" });
+        return res.end(data);
+      }
+      if (what === "brain") return json(res, 404, { error: "the memory is changed with the patch in /done" });
+      if (what && req.method === "PUT") {
+        // Only this run's own files. The thread moves to them when this run reports done, so a run that was given up
+        // on can never overwrite what a later run of the thread reads.
+        await store.putBuffer(what === "session" ? store.keys.runSession(run.id) : store.keys.runWorkspace(run.id), await readBytes(req), "application/gzip");
+        return json(res, 200, { ok: true });
+      }
       const body = JSON.parse((await readBody(req)) || "{}");
-      if (p === "/worker/event") {
+      if (p === "/sandbox/worker/event") {
         if (body.type === "steps" && Array.isArray(body.steps) && body.steps.length) {
           const { rows } = await d.q(
             `update runs set heartbeat_at = now(), step_count = step_count + $2,
@@ -709,12 +813,10 @@ const server = http.createServer(async (req, res) => {
           );
           if (rows[0]) statusUpdate(rows[0]).catch(() => {});
         } else await d.q(`update runs set heartbeat_at = now() where id = $1`, [run.id]);
-        // running cost so far, so the spend page shows a long run before it ends
-        if (body.llm) await recordLlm(d, run.id, body.llm);
         const { rows: c } = await d.q("select cancel from runs where id = $1", [run.id]);
         return json(res, 200, { cancel: Boolean(c[0]?.cancel) });
       }
-      if (p === "/worker/file") {
+      if (p === "/sandbox/worker/file") {
         // a plain file name (no folders, not "." or ".."; letters of any language stay), a cap on files per
         // run, and a name of its own for each file, so two files never share one stored key
         if ((run.out_files || []).length >= MAX_OUT_FILES) return json(res, 429, { ok: false, error: `at most ${MAX_OUT_FILES} files per run` });
@@ -726,12 +828,13 @@ const server = http.createServer(async (req, res) => {
           name = `${name.slice(0, name.length - ext.length).replace(/-\d+$/, "")}-${i}${ext}`;
         }
         const buf = Buffer.from(String(body.data || ""), "base64");
-        if (store.storageReady()) await store.putBuffer(store.keys.outbox(run.id, name), buf).catch((e) => log("outbox store", e.message));
+        const key = store.keys.outbox(run.id, (run.out_files || []).length + 1, name);
+        await store.putBuffer(key, buf);
         const ok = run.channel ? await slack.uploadFile(run.channel, run.thread_ts, name, buf) : true;
-        await d.q(`update runs set out_files = out_files || $2::jsonb where id = $1`, [run.id, JSON.stringify([{ name, size: buf.length, key: store.keys.outbox(run.id, name) }])]);
+        await d.q(`update runs set out_files = out_files || $2::jsonb where id = $1`, [run.id, JSON.stringify([{ name, size: buf.length, key }])]);
         return json(res, ok ? 200 : 502, { ok });
       }
-      if (p === "/worker/done") {
+      if (p === "/sandbox/worker/done") {
         // Store the worker's report together with the claim, then save the end of the run in
         // steps that can each be done again (completeRun). If a step fails or the service
         // restarts, the worker's retry is accepted again and the scheduler also resumes it.
@@ -749,7 +852,7 @@ const server = http.createServer(async (req, res) => {
       return json(res, 404, { error: "not found" });
     }
 
-    // --- private (Graphed login) ---
+    // --- private (signed in through Cloudflare Access) ---
     // A logged-in person's browser sends its cookie with any request, also one another site
     // makes. So a change must come from this page: same origin, and a JSON body (a plain
     // cross-site form cannot send that without a preflight the browser refuses).
@@ -776,13 +879,9 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(200, { "content-type": "text/html; charset=utf-8", "content-security-policy": "frame-ancestors 'none'", "x-frame-options": "DENY", "x-content-type-options": "nosniff", "referrer-policy": "no-referrer" });
       return res.end(fs.readFileSync(path.join(here, "public", "index.html")));
     }
-    if (ASSETS[p] && req.method === "GET") {
-      res.writeHead(200, { "content-type": ASSETS[p], "cache-control": "max-age=3600" });
-      return res.end(fs.readFileSync(path.join(here, p.startsWith("/guide/") ? "public" : "", p.slice(1))));
-    }
     if (p === "/api/state") {
       const { rows: runs } = await d.q(
-        `select id, status, user_name, channel, prompt, step_count, llm, credits, created_at, started_at, finished_at, error, sandbox_id
+        `select id, status, user_name, channel, prompt, step_count, usd, cost, created_at, started_at, finished_at, error
            from runs order by created_at desc limit 60`,
       );
       const { rows: sandboxes } = await d.q(`select * from sandboxes order by created_at desc limit 10`);
@@ -792,23 +891,25 @@ const server = http.createServer(async (req, res) => {
         runs,
         sandboxes,
         setup: await setupState(st, me),
-        guide: await guideState(st, me),
         spend: { today: await spentToday(d), ...(await spendReport(d)) },
-        config: {
-          name: APP_NAME,
-          runner: cfg.runner(),
-          model: S.llm,
-          slack: me ? me.team : null,
-          site: st.site || null,
-          maxRuns: S.maxRuns,
-          allowed: st.allowed.length,
-          guests: st.guests,
-        },
+        config: { name: st.name, model: st.model, slack: me ? me.team : null, maxRuns: S.maxRuns, allowed: st.allowed.length, guests: st.guests, actions: st.actions, runLimit: st.runLimit, dayLimit: st.dayLimit },
       });
+    }
+    if (p === "/api/settings" && req.method === "GET") return json(res, 200, await listSettings(d));
+    if (p === "/api/settings" && req.method === "POST") {
+      // { "run_limit": "5", … }: all of them are right, or none is saved
+      const body = JSON.parse((await readBody(req, 1e5)) || "{}");
+      try {
+        for (const [k, v] of Object.entries(body)) validate(k, v);
+      } catch (e) {
+        return json(res, 400, { error: e.message });
+      }
+      for (const [k, v] of Object.entries(body)) await setSetting(d, k, v);
+      return json(res, 200, await listSettings(d));
     }
     const m = p.match(/^\/api\/runs\/([\w]+)$/);
     if (m) {
-      const { rows } = await d.q(`select id, status, user_name, channel, thread_key, prompt, steps, step_count, result, error, out_files, ui, llm, credits, created_at, started_at, finished_at, sandbox_id from runs where id = $1`, [m[1]]);
+      const { rows } = await d.q(`select id, status, user_name, channel, thread_key, prompt, steps, step_count, result, error, out_files, ui, usd, cost, created_at, started_at, finished_at from runs where id = $1`, [m[1]]);
       return rows[0] ? json(res, 200, rows[0]) : json(res, 404, { error: "not found" });
     }
     const mc = p.match(/^\/api\/runs\/([\w]+)\/cancel$/);
@@ -828,40 +929,51 @@ const server = http.createServer(async (req, res) => {
       const id = await createRun({ prompt: String(body.prompt).trim(), userName: "Status page", threadKeyOverride });
       return json(res, 200, { id });
     }
-    if (p === "/api/brain") return json(res, 200, await brainFiles());
-    const SECRETS_SET = "The Slack tokens are set as project secrets. Change them there (graphed secrets set), then deploy again.";
-    if (p === "/api/setup/slack-bot" && req.method === "POST") {
-      // the bot token alone, saved as soon as it is pasted (step 2c); Connect (2f) then needs only the app-level token
-      if (slack.tokensFromSecrets()) return json(res, 409, { error: SECRETS_SET });
-      const body = JSON.parse((await readBody(req, 1e5)) || "{}");
-      if (!vaultReady()) return json(res, 503, { error: NO_KEY }); // never stored unencrypted
-      const c = await slack.checkBotToken(body.botToken);
-      if (!c.ok) return json(res, 400, { error: c.error });
-      // a new bot token clears the old app-level token: Connect checks the pair again
-      await saveSlackTokens(d, { bot: String(body.botToken).trim(), app: null, team: c.team || null, teamId: c.teamId || null, appId: c.botAppId || null });
-      log("slack bot token saved from the setup page", c.team);
-      return json(res, 200, { ok: true, team: c.team });
+    // a file the agent delivered
+    const mf = p.match(/^\/api\/runs\/([\w]+)\/files\/(\d+)$/);
+    if (mf && req.method === "GET") {
+      const f = (await d.q("select out_files from runs where id = $1", [mf[1]])).rows[0]?.out_files?.[Number(mf[2])];
+      const data = f && (await store.getBuffer(f.key));
+      if (!data) return json(res, 404, { error: "not found" });
+      res.writeHead(200, { "content-type": "application/octet-stream", "x-content-type-options": "nosniff", "content-disposition": `attachment; filename*=UTF-8''${encodeURIComponent(f.name).replace(/'/g, "%27")}` });
+      return res.end(data);
+    }
+    if (p === "/api/brain" && req.method === "GET") return json(res, 200, await brainFiles());
+    if (p === "/api/brain" && req.method === "POST") {
+      const { claudeMd, reset } = JSON.parse((await readBody(req, 1e6)) || "{}");
+      if (reset !== true && (typeof claudeMd !== "string" || !claudeMd.trim())) return json(res, 400, { error: 'send {"claudeMd": "…"}, or {"reset": true}' });
+      if (reset !== true && claudeMd.length > 200_000) return json(res, 400, { error: "CLAUDE.md is over 200 KB: keep the memory short" });
+      await writeBrain(reset === true ? null : claudeMd);
+      brainCheck.at = 0;
+      return json(res, 200, await brainFiles());
     }
     if (p === "/api/setup/slack" && req.method === "POST") {
-      // the Slack tokens, pasted on the setup page: checked with Slack, saved, connected now.
-      // The bot token may come from step 2c (already saved); then only the app-level token is sent.
-      if (slack.tokensFromSecrets()) return json(res, 409, { error: SECRETS_SET });
-      const body = JSON.parse((await readBody(req, 1e5)) || "{}");
+      // what was pasted on the setup page: checked with Slack, saved, used from now on
+      if (slack.tokensFromSecrets()) return json(res, 409, { error: "The Slack values are set as the app's secrets. Change them there." });
       if (!vaultReady()) return json(res, 503, { error: NO_KEY }); // never stored unencrypted
-      let bot = String(body.botToken || "").trim();
-      if (!bot) bot = (await readSlackTokens(d)).bot || "";
-      if (!bot) return json(res, 400, { error: "Paste the bot token in step c and press Save first." });
-      const app = String(body.appToken || "").trim();
-      const c = await slack.checkTokens(bot, app);
+      const body = JSON.parse((await readBody(req, 1e5)) || "{}");
+      const bot = String(body.botToken || "").trim(), secret = String(body.signingSecret || "").trim();
+      const c = await slack.checkTokens(bot, secret);
       if (!c.ok) return json(res, 400, { error: c.error });
-      await saveSlackTokens(d, { bot, app, team: c.team || null, teamId: c.teamId || null, appId: c.appId || null });
-      slack.setTokens({ bot, app });
-      connectSlack();
-      log("slack tokens saved from the setup page", c.team);
+      await saveSlackTokens(d, { bot, secret, team: c.team || null, teamId: c.teamId || null, appId: c.appId || null });
+      slack.setTokens({ bot, secret });
+      refusedAt = 0;
+      await d.q("delete from settings where key = 'slack_heard'");
+      log("slack connected from the setup page", c.team);
       return json(res, 200, { ok: true, team: c.team });
     }
+    if (p === "/api/setup/hello" && req.method === "POST") {
+      // the test in Slack: a direct message to this person, and a first request answered in it
+      const { who } = JSON.parse((await readBody(req, 1e5)) || "{}");
+      const { name } = await getSettings(d);
+      try {
+        return json(res, 200, await startHello(d, slack, { who, name, handle: handleOf(name) }));
+      } catch (e) {
+        return json(res, 400, { error: e.message });
+      }
+    }
     if (p === "/api/setup/memory" && req.method === "POST") {
-      // the agent reads the company's website and connected data, then writes its own memory
+      // the agent reads the company's website, then writes its own memory
       const body = JSON.parse((await readBody(req, 1e5)) || "{}");
       const site = normalizeSite(body.website);
       if (!site) return json(res, 400, { error: "Type the company website, for example acme.com" });
@@ -869,8 +981,8 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, { id });
     }
     if (p === "/api/sandboxes/stop" && req.method === "POST") {
-      const { rows } = await d.q(`select id from sandboxes where stopped_at is null`);
-      for (const s of rows) await stopSandbox(d, s.id, "stopped from status page");
+      const { rows } = await d.q(`select * from sandboxes where stopped_at is null`);
+      for (const s of rows) await stopSandbox(d, s, "stopped from status page");
       return json(res, 200, { stopped: rows.length });
     }
     json(res, 404, { error: "not found" });
@@ -882,29 +994,13 @@ const server = http.createServer(async (req, res) => {
 });
 server.requestTimeout = 0;
 
-// Slack: Socket Mode (the app opens the connection, so Slack needs no public route here).
-// Tokens: the project secrets, else the ones saved on the setup page.
-let stopSocket = null;
-let socketStarts = 0; // tests
-function connectSlack() {
-  stopSocket?.();
-  stopSocket = null;
-  if (!slack.slackConfigured()) return false;
-  socketStarts++;
-  if (!TEST) stopSocket = slack.startSocketMode(onSlackEvent, log, onSlackAction) || null;
-  return true;
-}
 if (!slack.tokensFromSecrets()) {
-  // the pair saved on the setup page (kept encrypted; a row from before encryption is encrypted here)
   const t = await readSlackTokens(d);
-  if (t.bot && t.app) slack.setTokens({ bot: t.bot, app: t.app });
-  if (t.unreadable) log("the saved Slack tokens cannot be read with this TOKEN_KEY: paste them again on the setup page");
+  if (t.bot && t.secret) slack.setTokens(t);
+  if (t.unreadable) log("the saved Slack values cannot be read with this TOKEN_KEY: paste them again on the setup page");
 }
 if (!TEST) {
-  server.listen(PORT, "0.0.0.0", () =>
-    log(`slack-agent on :${PORT} runner=${cfg.runner()} model=${S.llm} slack=${slack.slackConfigured() ? (slack.tokensFromSecrets() ? "socket (secrets)" : "socket (setup page)") : "off"} cli_token=${Boolean(cfg.cliToken())}`),
-  );
-  if (!connectSlack()) log("Slack not connected yet: open the status page and follow the setup steps");
+  server.listen(PORT, "0.0.0.0", () => log(`agent on :${PORT} slack=${slack.slackConfigured() ? (slack.tokensFromSecrets() ? "secrets" : "setup page") : "not connected"} sandboxes=${cfg.available()}`));
 }
 
 /** Tests only. */
@@ -917,10 +1013,8 @@ const _test = {
   buildJob,
   finish,
   setupState,
-  dispatchUrl,
   setLaunch: (fn) => (launch = fn),
   setCompleteHook: (fn) => (completeHook = fn),
-  socketStarts: () => socketStarts,
   completeRun,
 };
 

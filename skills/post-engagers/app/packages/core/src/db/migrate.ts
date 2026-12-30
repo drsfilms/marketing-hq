@@ -6,6 +6,7 @@ import { Migrator, type Migration, type MigrationProvider } from "kysely/migrati
 import { destroyDb, initDb } from "./index";
 import * as postEngagers from "../migrations/0001_post_engagers";
 import * as fetchedAt from "../migrations/0002_fetched_at";
+import * as maxUsd from "../migrations/0003_max_usd";
 import { ensureSchema } from "../migrations/0001_post_engagers";
 import { one } from "./sql";
 import { setInstanceId } from "../store";
@@ -16,6 +17,7 @@ import { setInstanceId } from "../store";
 const migrations: Record<string, Migration> = {
   "0001_post_engagers": postEngagers,
   "0002_fetched_at": fetchedAt,
+  "0003_max_usd": maxUsd,
 };
 
 class InCodeMigrationProvider implements MigrationProvider {

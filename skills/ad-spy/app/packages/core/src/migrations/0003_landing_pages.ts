@@ -30,7 +30,7 @@ const STATEMENTS: string[] = [
       score           int,                        -- 0-100 conversion readiness
       message_match   int,                        -- 0-100 ad promise → page
       summary         text,
-      credits         double precision NOT NULL DEFAULT 0,
+      usd             double precision NOT NULL DEFAULT 0,
       heartbeat_at    timestamptz,
       analyzed_at     timestamptz,
       created_at      timestamptz NOT NULL DEFAULT now(),
@@ -45,7 +45,7 @@ const STATEMENTS: string[] = [
       pages       int NOT NULL DEFAULT 0,
       content     jsonb,
       error       text,
-      credits     double precision NOT NULL DEFAULT 0,
+      usd         double precision NOT NULL DEFAULT 0,
       created_at  timestamptz NOT NULL DEFAULT now()
     )`,
 ];

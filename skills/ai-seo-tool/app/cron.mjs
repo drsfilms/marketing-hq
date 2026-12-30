@@ -1,8 +1,8 @@
-// Scheduled entry point (graphed.yaml jobs). Queues rank checks (daily) or audits + AI runs (weekly).
+// Scheduled entry point (the jobs in app.json). Queues rank checks (daily) or audits + AI runs (weekly).
 // It only queues work; the web service's worker runs it.
 //
-// Exit explicitly: the Graphed SDK and other imports keep handles open, so the process would otherwise stay alive
-// after its work is done, and the platform marks the run "timed out" (failed).
+// Exit explicitly: some imports keep handles open, so the process would otherwise stay alive
+// after its work is done, and the run would count as timed out.
 import { migrate, pool } from "./lib/db.mjs";
 import { scheduled } from "./lib/jobs.mjs";
 

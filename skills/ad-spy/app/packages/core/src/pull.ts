@@ -1,10 +1,10 @@
 // @ts-nocheck
-// Pull a brand's ads from every connected ad library, store new creatives in object storage,
-// save rows in Postgres and queue each new ad for Gemini analysis.
+// Pull a brand's ads from every connected ad library, store new creatives in file storage,
+// save rows in Postgres and queue each new ad for analysis.
 import { q, one, pool } from "./db/sql";
 import { PLATFORMS, normalizeFacebook, normalizeGoogle, normalizeLinkedin } from "./sources";
-import { copyUrl, makeThumb, inputFor, get } from "./storage";
-import { lanes } from "./tools";
+import { copyUrl, makeThumb, get } from "./storage";
+import { lanes, pullBudget, spending } from "./tools";
 
 const GEMINI_INLINE_MAX = 14 * 1024 * 1024; // base64 grows ×1.33; Gemini (AI Studio) caps a request at 20 MB
 
@@ -29,7 +29,7 @@ async function storeMedia(ad, { timeoutMs } = {}) {
       // makeThumb returns null when ffmpeg is missing or cannot read the file; the grid then
       // falls back to the original.
       const t = m.kind === "video" && !posterBody
-        ? await makeThumb({ input: inputFor(file.key), video: true }, `${base}/${i}`)
+        ? await makeThumb(file.body, `${base}/${i}`, { video: true })
         : await makeThumb(posterBody || file.body, `${base}/${i}`);
       if (t) { item.thumb = t.key; item.w = t.w; item.h = t.h; }
       // Gemini takes the video inline (base64); keep a small copy when the HD file is big.
@@ -53,6 +53,7 @@ function expectedFiles(ad) {
 
 const running = new Set();
 export const isPulling = (brandId) => running.has(Number(brandId));
+export const pulling = () => running.size > 0;
 
 // Pull one brand. platforms: subset of facebook|google|linkedin (default: every connected one).
 export async function pullBrand(brandId, { platforms, log = () => {} } = {}) {
@@ -61,6 +62,8 @@ export async function pullBrand(brandId, { platforms, log = () => {} } = {}) {
   running.add(brandId);
   const summary = {};
   try {
+    const spent = await spending();
+    if (spent.over) { log(`daily limit of $${spent.limit} reached ($${spent.usd.toFixed(2)} spent)`); return { skipped: "daily limit reached" }; }
     const brand = await one("SELECT * FROM brands WHERE id = $1", [brandId]);
     if (!brand) throw new Error(`brand ${brandId} not found`);
     for (const [platform, p] of Object.entries(PLATFORMS)) {
@@ -79,13 +82,13 @@ async function pullPlatform(brand, platform, p, log) {
   const pull = await one("INSERT INTO pulls (brand_id, platform) VALUES ($1, $2) RETURNING id", [brand.id, platform]);
   const known = new Set((await q("SELECT external_id FROM ads WHERE brand_id = $1 AND platform = $2", [brand.id, platform])).map((r) => r.external_id));
   const firstPull = known.size === 0;
-  let seen = 0; let added = 0; let credits = 0;
+  let seen = 0; let added = 0; let usd = 0;
   try {
     // Facebook lists ACTIVE ads only, so read the whole list every day to know which stopped.
     // Google and LinkedIn give dates per ad: stop at the first page with nothing new.
     const stop = platform === "facebook" || firstPull ? null : async (ads) => ads.every((a) => known.has(a.external_id));
-    const res = await p.list(brand, { max: brand.max_ads, stop, known });
-    credits += res.credits;
+    const res = await p.list(brand, { max: brand.max_ads, stop, known, key: `pull-${pull.id}`, budget: pullBudget() });
+    usd += res.usd;
     const seenIds = [];
     const fresh = [];
     for (const ad of res.ads) {
@@ -115,7 +118,7 @@ async function pullPlatform(brand, platform, p, log) {
            analysis_status)
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,'queued')
          ON CONFLICT (platform, external_id) DO NOTHING RETURNING id`,
-        [brand.id, platform, ad.external_id, ad.url, ad.format, ad.is_active, ad.started_at, ad.ended_at, ad.days_running,
+        [brand.id, platform, ad.external_id, ad.url, ad.format, ad.is_active ?? true, ad.started_at, ad.ended_at, ad.days_running,
           ad.headline, ad.body, ad.cta, ad.link_url, ad.landing_domain, ad.placements, ad.impressions, ad.variants,
           JSON.stringify(stored.media), ad.youtube_url, JSON.stringify(raw)]);
       added += r.rows.length;
@@ -139,12 +142,13 @@ async function pullPlatform(brand, platform, p, log) {
     if (platform === "google" && res.complete) {
       await pool.query("UPDATE ads SET is_active = false WHERE brand_id = $1 AND platform = 'google' AND is_active AND ended_at < now() - interval '3 days'", [brand.id]);
     }
-    await pool.query("UPDATE pulls SET status = 'done', seen = $2, new_ads = $3, credits = $4, finished_at = now() WHERE id = $1",
-      [pull.id, seen, added, credits]);
-    return { seen, new: added, credits: +credits.toFixed(2) };
+    await pool.query("UPDATE pulls SET status = 'done', seen = $2, new_ads = $3, usd = $4, finished_at = now() WHERE id = $1",
+      [pull.id, seen, added, usd]);
+    return { seen, new: added, usd: +usd.toFixed(4) };
   } catch (e) {
-    await pool.query("UPDATE pulls SET status = 'error', error = $2, seen = $3, new_ads = $4, credits = $5, finished_at = now() WHERE id = $1",
-      [pull.id, String(e.message || e).slice(0, 500), seen, added, credits]);
+    usd += e.usd || 0;
+    await pool.query("UPDATE pulls SET status = 'error', error = $2, seen = $3, new_ads = $4, usd = $5, finished_at = now() WHERE id = $1",
+      [pull.id, String(e.message || e).slice(0, 500), seen, added, usd]);
     log(`${brand.name} ${platform}: ERROR ${e.message}`);
     return { error: String(e.message || e), seen, new: added };
   }
@@ -188,7 +192,7 @@ async function writeMedia(row, source, raw, { timeoutMs } = {}) {
 // Known ads only refresh status, unless their creatives never landed in storage.
 async function touchKnown(platform, ad) {
   await pool.query(
-    `UPDATE ads SET is_active = $3, ended_at = coalesce($4, ended_at), days_running = coalesce($5, days_running),
+    `UPDATE ads SET is_active = coalesce($3, is_active), ended_at = coalesce($4, ended_at), days_running = coalesce($5, days_running),
        impressions = coalesce($6, impressions), variants = coalesce($7, variants), last_seen_at = now()
      WHERE platform = $1 AND external_id = $2`,
     [platform, ad.external_id, ad.is_active, ad.ended_at, ad.days_running, ad.impressions, ad.variants]);
@@ -258,7 +262,7 @@ export async function pullAll({ log = console.log } = {}) {
 }
 
 // Backfill thumbnails for ads stored before thumbnails existed (`node cli.mjs thumbs`).
-// Reads each stored file once and writes <key>-t.jpg; free (no Graphed Tools calls).
+// Reads each stored file once and writes <key>-t.jpg; free (no paid calls).
 export async function backfillThumbs({ brand = null, limit = 100000, log = (_m) => {} } = {}) {
   const rows = await q(`SELECT id, media FROM ads
     WHERE jsonb_array_length(media) > 0
@@ -274,8 +278,9 @@ export async function backfillThumbs({ brand = null, limit = 100000, log = (_m) 
       const base = m.key.replace(/\.[a-z0-9]+$/i, "");
       let t = null;
       try {
-        if (m.kind === "video" && !m.poster) t = await makeThumb({ input: inputFor(m.key), video: true }, base);
-        else t = await makeThumb(await get(m.poster || m.key), base);
+        const video = m.kind === "video" && !m.poster;
+        const file = await get(m.poster || m.key);
+        t = file && await makeThumb(file, base, { video });
       } catch { t = null; }
       if (t) { m.thumb = t.key; m.w = t.w; m.h = t.h; made++; changed = true; } else failed++;
     }

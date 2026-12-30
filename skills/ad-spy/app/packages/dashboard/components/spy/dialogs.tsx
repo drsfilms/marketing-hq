@@ -155,7 +155,7 @@ export function AddBrandDialog({
                 </Field>
                 <div>
                   <label className="label">Cost</label>
-                  <div className="desc cost">≈0.2 credits per library page + ≈0.2 (image) to 1 (video) credit per new ad for Gemini.</div>
+                  <div className="desc cost">≈$0.002 per library page, plus per new ad ≈$0.001 (image) to ≈$0.015 (video) for the model that reads it.</div>
                 </div>
               </div>
               <div className="dlg-f">

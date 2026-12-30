@@ -1,16 +1,21 @@
-// Offline tests: npm test. No Graphed login, no network, no credits.
+// Offline tests: npm test. No key, no network, no money.
 //   1. Pure checks: transcript format, playlists, the edit document, the chunk plan, the sandbox scripts, audio sync.
 //   2. The app on an embedded Postgres (PGlite): projects, comments, the @agent queue, first-cut briefs,
-//      the agent API (REST + MCP), save_edit / get_edit. Nothing here starts a render or calls a vendor.
-import { spawn } from "node:child_process";
+//      the agent API (REST + MCP), save_edit / get_edit.
+//   3. With ffmpeg on this machine: uploads, transcripts (a stand-in for Monid), the two scripts, and a whole render on
+//      stand-ins for the sandboxes, which run the real bash files here.
+import { spawn, spawnSync } from "node:child_process";
 import { createServer } from "node:net";
 import http from "node:http";
 import { randomBytes } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import * as files from "@app/client/files";
 
-// storage is never reached: presigned links are computed locally
-Object.assign(process.env, { GRAPHED_STORAGE_ENDPOINT: "http://127.0.0.1:9", GRAPHED_STORAGE_BUCKET: "test-bucket",
-  GRAPHED_STORAGE_ACCESS_KEY_ID: "test", GRAPHED_STORAGE_SECRET_ACCESS_KEY: "test" });
+for (const k of ["MONID_API_KEY", "CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID", "FILES_URL", "PUBLIC_URL"]) delete process.env[k];
+const HOME = mkdtempSync(join(tmpdir(), "ave-test-"));
+process.env.FILES_DIR = join(HOME, "files");
 
 let fails = 0, n = 0;
 const ok = (c, m) => { n++; if (!c) { fails++; console.log("FAIL", m); } else if (process.env.VERBOSE) console.log("ok  ", m); };
@@ -30,7 +35,8 @@ process.env.DATABASE_URL = DATABASE_URL;
 // ---------- 1. pure checks ----------
 const { toWords, mergeSources } = await import("./words.mjs");
 const { segmentsOf, isCloudRender, retireCuts, projectKeys, openVerified, withVerified, db: libDb } = await import("./lib.mjs");
-const { mentionsAgent, briefText, audioShort } = await import("./agent.mjs");
+const { mentionsAgent, briefText } = await import("./agent.mjs");
+const { audioShort } = await import("./speech.mjs");
 const { normalizeEdit, planChunks, playlistSeconds, chunkScript, prepScript, xcorrLag, CHUNK_S } = await import("./render.mjs");
 
 const tr = toWords({ duration_seconds: 3, segments: [{ speaker: "SPEAKER_00", words: [{ word: "Hello", start: 0.1, end: 0.4 }, { word: "42" }, { word: "world", start: 1.0, end: 1.3 }] }] }, 3, { speaker: "Sam mic" });
@@ -80,20 +86,20 @@ const chunks2 = planChunks(normalizeEdit(moved, SOURCES), SOURCES);
 ok(chunks2[0].key === chunks[0].key && chunks2[1].key === chunks[1].key && chunks2[3].key !== chunks[3].key, "planChunks: a change at the end keeps the earlier chunks' keys");
 ok(chunks[0].pieces[0].video_ms === 10_000 && chunks.at(-1).pieces.at(-1).own_audio === true, "planChunks: source time and own-audio pieces");
 
-const script = await chunkScript(chunks[0], edit, "t");
-ok(!/https?:\/\/[^\s'"]*sources\//.test(script) && /-i \/tmp\/src\/[0-9a-f]{16}\.mp4/.test(script), "chunkScript: reads local files, never a storage URL");
+const script = chunkScript(chunks[0], edit, "t");
+ok(!/https?:\/\/[^\s'"]*sources\//.test(script) && /-i "\$W"\/src\/[0-9a-f]{16}\.mp4/.test(script), "chunkScript: reads local files, never a storage URL");
 ok(/aevalsrc=0\|0/.test(script), "chunkScript: silence for a mic that has not started");
 ok(/nb_read_packets/.test(script) && /of 900 frames|of \d+ frames/.test(script), "chunkScript: checks every piece's frame count");
-ok((script.match(/X-Amz-Signature/g) || []).length >= 7 && /curl -sf --retry 4/.test(script), "chunkScript: presigned PUTs with retries");
-const adScript = await chunkScript(chunks.at(-1), edit, "t");
+ok(script.includes(`"http://files.internal/videos/t/renders/chunks/${chunks[0].key}/$f"`) && /curl -sf --retry 4/.test(script) && /exit 5/.test(script), "chunkScript: every file goes to storage, with retries");
+const adScript = chunkScript(chunks.at(-1), edit, "t");
 ok(/force_original_aspect_ratio=decrease,pad=1920:1080/.test(adScript), "chunkScript: contain fit pads to the frame");
 // own sound plays at its source's gain, and the gain is part of the chunk's key
 const loud = structuredClone(EDIT); loud.sources[4] = { offset_ms: -400_000, gain_db: 6 };
 const loudEdit = normalizeEdit(loud, SOURCES), chunksLoud = planChunks(loudEdit, SOURCES);
 ok(chunksLoud.at(-1).key !== chunks.at(-1).key && chunksLoud.slice(0, -1).every((c, i) => c.key === chunks[i].key), "planChunks: gain on an own-audio clip changes that chunk's key only");
-ok(/volume=6dB/.test(await chunkScript(chunksLoud.at(-1), loudEdit, "t")) && /volume=0dB/.test(adScript) && !/volume=6dB/.test(adScript), "chunkScript: a clip's own sound plays at its source's gain");
+ok(/volume=6dB/.test(chunkScript(chunksLoud.at(-1), loudEdit, "t")) && /volume=0dB/.test(adScript) && !/volume=6dB/.test(adScript), "chunkScript: a clip's own sound plays at its source's gain");
 const camOnly = normalizeEdit({ audio: [], sources: { 1: { gain_db: -3 } }, clips: [{ in_ms: 0, out_ms: 10_000, video: "1" }] }, SOURCES);
-ok(/volume=-3dB/.test(await chunkScript(planChunks(camOnly, SOURCES)[0], camOnly, "t")), "chunkScript: camera sound with no audio mix uses the camera's gain");
+ok(/volume=-3dB/.test(chunkScript(planChunks(camOnly, SOURCES)[0], camOnly, "t")), "chunkScript: camera sound with no audio mix uses the camera's gain");
 
 ok(audioShort(3500, 3600) && audioShort(57, 60) && !audioShort(3590, 3600) && !audioShort(59, 60) && !audioShort(null, 60) && !audioShort(60, null), "audioShort: more than 2 s or 0.5 % missing");
 const fmp4 = '#EXTM3U\n#EXT-X-MAP:URI="init.mp4"\n#EXTINF:6.0,\nseg_0000.m4s\n#EXT-X-ENDLIST\n';
@@ -114,17 +120,17 @@ const up = http.createServer((req, res) => {
   res.writeHead(206, { ...head, "Content-Length": full.length }); res.write(full.subarray(0, Math.floor(full.length * 0.6))); setTimeout(() => res.destroy(), 5);
 });
 await new Promise((res) => up.listen(0, "127.0.0.1", res));
-const upSign = async () => `http://127.0.0.1:${up.address().port}/a.mp4`;
+const read = (key, range) => fetch(`http://127.0.0.1:${up.address().port}/a.mp4`, { headers: { range } });
 const bytes = async (url, range) => Buffer.from(await (await fetch(url, range ? { headers: { Range: range } } : {})).arrayBuffer());
-const v = await openVerified("videos/t/sources/1-a.mp4", { size: blob.length, sign: upSign, piece: 40_000 });
+const v = await openVerified("videos/t/sources/1-a.mp4", { size: blob.length, read, piece: 40_000 });
 ok((await bytes(v.url)).equals(blob) && upCut >= 5 && !v.failed(), `openVerified: the whole object comes through byte for byte (${upCut} of ${upCalls} storage answers were cut short)`);
 ok((await bytes(v.url, "bytes=123456-")).equals(blob.subarray(123456)) && (await bytes(v.url, "bytes=10-19")).equals(blob.subarray(10, 20)) && !v.failed(), "openVerified: byte ranges (ffmpeg seeks)");
 ok((await fetch(v.url, { headers: { Range: `bytes=${blob.length}-` } })).status === 416, "openVerified: a range past the end is refused");
 v.close();
-ok((await withVerified("k", { sign: upSign, piece: 40_000 }, async (url) => (await bytes(url)).length)) === blob.length, "withVerified: returns the reader's result");
-await throws(() => openVerified("k", { size: blob.length - 1, sign: upSign }), /bytes expected/, "openVerified: the stored size must equal the uploaded size");
+ok((await withVerified("k", { read, piece: 40_000 }, async (url) => (await bytes(url)).length)) === blob.length, "withVerified: returns the reader's result");
+await throws(() => openVerified("k", { size: blob.length - 1, read }), /bytes expected/, "openVerified: the stored size must equal the uploaded size");
 upMode = "dead";
-await throws(() => withVerified("videos/t/sources/1-a.mp4", { sign: upSign, piece: 40_000 }, async (url) => { try { return (await bytes(url)).length; } catch { return -1; } }),
+await throws(() => withVerified("videos/t/sources/1-a.mp4", { read, piece: 40_000 }, async (url) => { try { return (await bytes(url)).length; } catch { return -1; } }),
   /did not complete .*no bytes at 1\d{5}/, "withVerified: storage that stops for good makes the read fail, whatever the reader returned");
 up.closeAllConnections(); up.close();
 
@@ -159,8 +165,8 @@ for (const [parts, size] of [[23, 23 * 10 - 3], [1, 7]]) {
     `page upload, ${parts} part(s): every part PUT once to its signed link (${puts.length} PUTs, ${urls.filter((u) => !u.startsWith("https://")).length} without a link)`);
 }
 
-const prep = await prepScript([{ key: SOURCES[0].key, size: 1001 }, { key: SOURCES[2].key, size: 3000 }]);
-ok((prep.match(/^fetch /gm) || []).length === 2 && /xargs -P 48/.test(prep) && /size mismatch/.test(prep) && / 1001 \/tmp\/src\//.test(prep), "prepScript: whole files, parallel ranges, size check");
+const prep = prepScript([{ key: SOURCES[0].key, size: 1001 }, { key: SOURCES[2].key, size: 3000 }]);
+ok((prep.match(/^fetch /gm) || []).length === 2 && /xargs -P 8/.test(prep) && /download failed/.test(prep) && / 1001 "\$W"\/src\//.test(prep), "prepScript: whole files, parallel ranges, size check");
 
 // audio sync: the same envelope 37 steps later is found
 let seed = 7; const rnd = () => ((seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648) - 0.5;   // fixed noise, like speech loudness
@@ -169,8 +175,58 @@ const late = new Float64Array(4000); late.set(env.subarray(0, 4000 - 37), 37);
 const x = xcorrLag(env, late, 500);
 ok(x.lag === 37 && x.score > 6, `xcorrLag: lag ${x.lag}, score ${x.score}`);
 
+// ---------- stand-ins for Monid and for the sandboxes ----------
+const speechRuns = [], boxes = { opened: [], closed: [], dirs: new Map() }, shared = new Map();
+let speechFails = 0;
+const body = async (req) => { const all = []; for await (const c of req) all.push(c); return Buffer.concat(all); };
+const reply = (res, code, obj) => { res.writeHead(code, { "content-type": "application/json" }); res.end(JSON.stringify(obj)); };
+const HAVE_FFMPEG = !spawnSync("ffmpeg", ["-version"]).error && !spawnSync("ffprobe", ["-version"]).error;
+const fakes = http.createServer(async (req, res) => {
+  const u = new URL(req.url, "http://x"), at = `http://127.0.0.1:${fakes.address().port}`;
+  if (u.pathname === "/v1/run") {
+    const { provider, endpoint, input } = JSON.parse(await body(req)), done = (output, usd = 0) => reply(res, 200, { runId: "r1", status: "COMPLETED", output, cost: { value: usd }, providerResponse: { httpStatus: 200 } });
+    if (provider === "sfs") return done(endpoint === "/put" ? { uploadUrl: `${at}/shared/${input.body.path}` } : endpoint === "/cat" ? { download_link: `${at}/shared/${input.body.path}` } : {});
+    speechRuns.push({ provider, body: input.body });
+    if (speechFails > 0) { speechFails--; return reply(res, 200, { runId: "r2", status: "FAILED", reason: "down", cost: { value: 0 }, providerResponse: { httpStatus: 400, error: "down" } }); }
+    // the words are made from the length of the sound that was really sent
+    const f = join(HOME, "heard.mp3"); writeFileSync(f, shared.get(JSON.stringify(input.body).match(/shared\/([^"?]+)/)[1]));
+    const seconds = Number(spawnSync("ffprobe", ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", f]).stdout);
+    const segments = Array.from({ length: Math.floor(seconds) }, (_, i) => ({ text: `w${i}`, start: i + 0.1, end: i + 0.5 }));
+    if (provider !== "fishaudio") return reply(res, 500, { message: "only fishaudio is played here" });
+    return done({ text: segments.map((x) => x.text).join(" "), duration: seconds, segments, speaker_turns: [] }, 0.006);
+  }
+  if (u.pathname.startsWith("/shared/")) { shared.set(u.pathname.slice(8), await body(req)); return res.end(); }
+  if (u.pathname.startsWith("/files/")) {          // what a sandbox sees at http://files.internal/
+    const path = join(process.env.FILES_DIR, u.pathname.slice(7));
+    if (req.method === "PUT") { mkdirSync(dirname(path), { recursive: true }); writeFileSync(path, await body(req)); return res.end(); }
+    if (!existsSync(path)) { res.writeHead(404); return res.end(); }
+    const all = readFileSync(path), [, a, b] = /bytes=(\d+)-(\d+)/.exec(req.headers.range) || [, 0, all.length - 1];
+    if (Number(b) >= all.length) { res.writeHead(416); return res.end(); }
+    res.writeHead(206); return res.end(all.subarray(Number(a), Number(b) + 1));
+  }
+  const [, , name, action] = u.pathname.split("/"), dir = join(HOME, "boxes", name || "x");      // /box/<name>/<action>
+  if (action === "open") { boxes.opened.push(name); mkdirSync(dir, { recursive: true }); return reply(res, 200, { fresh: true }); }
+  if (action === "close") { boxes.closed.push(name); return reply(res, 200, {}); }
+  if (boxes.lose && boxes.opened[0] === name) return reply(res, 410, { error: "gone" });
+  if (action === "file") { const p = join(dir, u.searchParams.get("path").replace("/tmp/render/", "")); writeFileSync(p, await body(req)); return res.end(); }
+  if (action === "exec") {
+    const { command } = JSON.parse(await body(req)), env = { ...process.env, W: dir };
+    for (const k of Object.keys(env)) if (/^(https?|all)_proxy$/i.test(k)) delete env[k];
+    const p = spawn("bash", ["-c", command], { env, stdio: ["ignore", "pipe", "pipe"] }); let stdout = "", stderr = "";
+    p.stdout.on("data", (d) => { stdout += d; }); p.stderr.on("data", (d) => { stderr += d; });
+    p.on("exit", (exit) => setTimeout(() => reply(res, 200, { exit, stdout, stderr }), 20));
+    return;
+  }
+  reply(res, 404, {});
+});
+await new Promise((r) => fakes.listen(0, "127.0.0.1", r));
+const FAKE = `http://127.0.0.1:${fakes.address().port}`;
+// the app asks https://api.monid.ai; here that is the stand-in, and nothing else outside this machine is reachable
+const toFake = `const real = globalThis.fetch; globalThis.fetch = (u, o) => { u = String(u.url || u).replace("https://api.monid.ai", ${JSON.stringify(FAKE)}); if (!/^http:..(127.0.0.1|localhost)/.test(u)) throw new Error("no network in tests: " + u); return real(u, o); };`;
+const FAKES = { MONID_API_KEY: "test", SANDBOX_URL: `${FAKE}/box`, SANDBOX_FILES_URL: `${FAKE}/files`, RENDER_POLL_MS: "200", NODE_OPTIONS: `--import data:text/javascript,${encodeURIComponent(toFake)}` };
+
 // ---------- 2. the app on an embedded Postgres ----------
-const srv = spawn("node", ["server.mjs"], { env: { ...process.env, DATABASE_URL, PORT: String(port), PUBLIC_URL: `http://127.0.0.1:${port}` }, stdio: ["ignore", "pipe", "pipe"] });
+const srv = spawn("node", ["server.mjs"], { env: { ...process.env, DATABASE_URL, PORT: String(port), PUBLIC_URL: `http://127.0.0.1:${port}`, ...FAKES }, stdio: ["ignore", "pipe", "pipe"] });
 let log = ""; srv.stdout.on("data", (d) => { log += d; }); srv.stderr.on("data", (d) => { log += d; });
 const B = `http://127.0.0.1:${port}`;
 const j = async (p, o = {}) => { const r = await fetch(B + p, { ...o, headers: { "Content-Type": "application/json", ...(o.headers || {}) } }); const t = await r.text(); let b; try { b = JSON.parse(t); } catch { b = t; } return { s: r.status, b }; };
@@ -197,8 +253,7 @@ try {
   const prompt = await (await fetch(B + P + "/agent-prompt")).text();
   const tok = prompt.match(/ave_[\w-]+/)?.[0];
   ok(tok && prompt.includes(`${B}/agent/mcp`) && prompt.includes("save_edit") && prompt.includes("upload-sources.mjs") && prompt.includes("add-video.mjs"), "project prompt: token, MCP line, cloud edit, scripts");
-  ok(!/act_[0-9a-z]{20}|graphed\.cloud/.test(prompt), "project prompt has no account id or foreign URL");
-  ok((await (await fetch(B + "/api/agent-prompt")).text()).includes("add-video.mjs"), "new-video prompt");
+  ok(!/graphed/i.test(prompt), "project prompt names no other service");
   const A = (tool, body = {}, t = tok) => j("/agent/" + tool, { method: "POST", body: JSON.stringify(body), headers: { Authorization: "Bearer " + t } });
   ok((await A("get_project", {}, "ave_wrongwrongwrongwrongwrongwrong")).s === 401 && (await j("/agent/tools")).s === 401, "agent API refuses a wrong or missing token");
   const tools = (await j("/agent/tools", { headers: { Authorization: "Bearer " + tok } })).b;
@@ -303,26 +358,114 @@ try {
   await db.query(`update settings set value = $1 where key = 'lead'`, [lead]);
   ok(await until(async () => (await job(q1.id)) === "done", 9000), "the lead process takes the queued work");
 
-  // AVE_WORKERS=off (smoke.mjs): a second copy of the app leaves the lead and work in progress alone
+  // NO_WORKER=1 (smoke.mjs): a second copy of the app leaves the lead and work in progress alone
   const { rows: [w1] } = await db.query(`insert into jobs (kind, project, ref, status) values ('noop', 'test-podcast', 'y', 'working') returning id`);
   const { rows: [r1] } = await db.query(`insert into renders (project, version, edit, status, runner) values ('test-podcast', 'v9', '{}', 'rendering', $1) returning id`, [lead]);
   const port2 = await freePort();
-  const srv2 = spawn("node", ["server.mjs"], { env: { ...process.env, DATABASE_URL, PORT: String(port2), AVE_WORKERS: "off" }, stdio: "ignore" });
+  const srv2 = spawn("node", ["server.mjs"], { env: { ...process.env, DATABASE_URL, PORT: String(port2), NO_WORKER: "1" }, stdio: "ignore" });
   const up2 = await until(async () => (await fetch(`http://127.0.0.1:${port2}/health`).catch(() => null))?.ok, 15000);
   const { rows: [q2] } = await db.query(`insert into jobs (kind, project, ref) values ('noop', 'test-podcast', 'z') returning id`);
-  ok(up2 && (await (await fetch(`http://127.0.0.1:${port2}/api/projects`)).json()).some((p) => p.slug === "test-podcast"), "a copy with AVE_WORKERS=off serves the API");
+  ok(up2 && (await (await fetch(`http://127.0.0.1:${port2}/api/projects`)).json()).some((p) => p.slug === "test-podcast"), "a copy with NO_WORKER=1 serves the API");
   ok((await job(w1.id)) === "working" && (await db.query(`select status, runner from renders where id = $1`, [r1.id])).rows[0].status === "rendering"
     && (await db.query(`select value from settings where key = 'lead'`)).rows[0].value === lead, "that copy does not requeue work in progress or take the lead");
   ok(await until(async () => (await job(q2.id)) === "done", 9000), "new work still goes to the live process");
   srv2.kill();
   await db.query(`delete from renders where id = $1`, [r1.id]);
   const delOther = await j("/api/projects/other", { method: "DELETE" });
-  ok(delOther.b.ok === true && !(await j("/api/projects")).b.some((p) => p.slug === "other"), "delete a project (storage is not reachable here: the rows still go)");
+  ok(delOther.b.ok === true && !(await j("/api/projects")).b.some((p) => p.slug === "other"), "delete a project");
+
+  // ---------- 3. uploads, transcripts and a render ----------
+  if (!HAVE_FFMPEG) console.log("no ffmpeg here: uploads, transcripts and the render are not checked");
+  else {
+    const make = (name, args) => { const f = join(HOME, name), r = spawnSync("ffmpeg", ["-v", "error", "-y", ...args, f]); if (r.status) throw new Error(String(r.stderr)); return f; };
+    const camF = make("cam.mp4", ["-f", "lavfi", "-i", "testsrc=size=320x180:rate=30:duration=40", "-f", "lavfi", "-i", "sine=frequency=300:duration=40", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac"]);
+    // a recording with pauses, so a long one can be cut in them
+    const mic = make("mic.wav", ["-f", "lavfi", "-i", "aevalsrc='0.4*sin(2*PI*220*t)*lt(mod(t,7),6)':s=16000:d=40"]);
+    const { slug } = (await j("/api/projects", { method: "POST", body: JSON.stringify({ title: "Render", language: "zh" }) })).b, Q = `/api/projects/${slug}`;
+    const tokR = (await (await fetch(B + Q + "/agent-prompt")).text()).match(/ave_[\w-]+/)[0], R = (tool, b) => A(tool, b, tokR);
+
+    // the page's way: parts to the app, a missing part is noticed, the list says what has arrived
+    const data = readFileSync(camF);
+    const src = (await j(Q + "/sources", { method: "POST", body: JSON.stringify({ file_name: "cam.mp4", size: data.length, content_type: "video/mp4", label: "Wide" }) })).b;
+    ok(src.parts === 1 && src.part_size === files.PART, "upload starts");
+    ok((await j(`/api/sources/${src.id}/complete`, { method: "POST" })).s === 500, "an upload with no parts cannot be finished");
+    const { urls } = (await j(`/api/sources/${src.id}/parts`, { method: "POST", body: JSON.stringify({ parts: [1] }) })).b;
+    ok((await fetch(B + urls[1], { method: "PUT", body: data.subarray(1) })).status === 409, "a part of the wrong size is refused");
+    ok((await fetch(B + urls[1], { method: "PUT", body: data })).ok && (await j(`/api/sources/${src.id}/complete`, { method: "POST" })).b.bytes === data.length, "upload from the page");
+    const part = await fetch(B + `/api/sources/${src.id}/file`, { headers: { range: "bytes=10-19" } });
+    ok(part.status === 206 && Buffer.from(await part.arrayBuffer()).equals(data.subarray(10, 20)) && part.headers.get("content-type") === "video/mp4", "a source plays from the app, with byte ranges");
+
+    // the script's way: signed links
+    const script = (args, env = {}) => new Promise((done) => { const p = spawn("node", args, { env: { ...process.env, HOME, AVE_SITE: B, AVE_TOKEN: tokR, ...env } }); let out = ""; p.stdout.on("data", (d) => { out += d; }); p.stderr.on("data", (d) => { out += d; }); p.on("close", (code) => done({ code, out })); });
+    const got = await fetch(B + "/agent/scripts/upload-sources.mjs");
+    ok(got.ok && (await got.text()).includes("upload-sources.mjs --site"), "the scripts can be fetched");
+    const upl = await script(["scripts/upload-sources.mjs", `${mic}=Sam mic`]);
+    ok(upl.code === 0 && /uploaded/.test(upl.out), `upload-sources.mjs ${upl.out.slice(-300)}`);
+    const list = async () => (await j(Q + "/sources")).b;
+    ok(await until(async () => (await list()).every((x) => x.tx_status === "done"), 40000), `both are transcribed ${JSON.stringify(await list())}`);
+    const micS = (await list()).find((x) => x.label === "Sam mic"), words = (await j(`/api/sources/${micS.id}/transcript`)).b;
+    ok(words.speakers[0] === "Sam mic" && words.words.length === micS.tx_words && Math.abs(micS.tx_words - 40) <= 2 && micS.tx_usd > 0, `the words, the speaker and the price are kept (${micS.tx_words}, $${micS.tx_usd})`);
+    ok(speechRuns.length === 2 && speechRuns.every((r) => r.provider === "fishaudio"), "each recording is asked once, at the cheapest service");
+    const link = (await R("get_source_url", { source_id: micS.id })).b;
+    ok(Buffer.from(await (await fetch(link.url)).arrayBuffer()).equals(readFileSync(mic)) && (await fetch(link.audio_url)).ok, "signed links to a source and its sound");
+    ok((await fetch(link.url.replace(/sig=.{4}/, "sig=AAAA"))).status === 403 && (await fetch(link.url.replace(`/file/${micS.id}`, `/file/${src.id}`))).status === 403 && (await fetch(link.url.replace(/exp=\d+/, "exp=1"))).status === 403, "a changed, moved or old link is refused");
+    ok((await j("/api/spending")).b.usd > 0.01, "the spending is counted");
+
+    // a render: two sandboxes, one lost at the start; its chunks go to another one
+    const clips = [{ in_ms: 0, out_ms: 20_000, video: src.id, crop: { x: 0.5, y: 0.5, zoom: 1.2 } }, { in_ms: 21_000, out_ms: 40_000, video: src.id }];
+    const sv = await R("save_edit", { edit: { format: { width: 320, height: 180, fps: 30 }, audio: [micS.id], clips } });
+    ok(sv.b.chunks === 2, `save_edit ${JSON.stringify(sv.b).slice(0, 200)}`);
+    boxes.lose = true;
+    const rd = (await R("render", { changes: "first" })).b, status = async () => (await R("render_status")).b;
+    ok((await j("/api/busy")).b.busy === true, "the app is busy while it renders");
+    await until(async () => ["done", "failed"].includes((await status()).status), 90000);
+    const st = await status();
+    ok(st.status === "done" && st.chunks_done === 2 && st.stats.sandboxes === 2 && st.stats.usd > 0, `render ${JSON.stringify(st)}`);
+    ok(boxes.opened.length === 2 && boxes.opened.every((b) => boxes.closed.includes(b)) && boxes.opened.every((b) => /^[a-z0-9-]{1,60}$/.test(b)), "every sandbox is stopped");
+    const m3u8 = join(HOME, "out.m3u8"), pl = await (await fetch(B + `/p/${slug}/hls/index.m3u8`)).text();
+    writeFileSync(m3u8, pl.replace(/(URI="|^)(chunks\/)/gm, `$1${B}/p/${slug}/hls/$2`));
+    // not spawnSync: the app behind the link needs the database, which runs in this process
+    const probe = JSON.parse(await new Promise((done) => { const c = spawn("ffprobe", ["-v", "error", "-protocol_whitelist", "file,http,tcp", "-allowed_extensions", "ALL", "-count_packets", "-show_entries", "stream=codec_type,nb_read_packets,width", "-of", "json", m3u8], { env: { ...process.env, http_proxy: "", HTTP_PROXY: "" } }); let out = ""; c.stdout.on("data", (d) => { out += d; }); c.on("close", () => done(out || "{}")); }));
+    const vid = probe.streams?.find((x) => x.codec_type === "video");
+    ok(Number(vid?.nb_read_packets) === 39 * 30 && vid.width === 320 && probe.streams.some((x) => x.codec_type === "audio"), `the player gets every frame of the edit (${JSON.stringify(vid)})`);
+    ok(!readdirSync(join(HOME, "boxes", boxes.opened[1])).some((f) => f.startsWith("chunk.")), "a sandbox keeps no chunk files");
+    clips[1].out_ms = 39_000; boxes.lose = false;
+    await R("save_edit", { edit: { format: { width: 320, height: 180, fps: 30 }, audio: [micS.id], clips } }); await R("render", {});
+    await until(async () => ["done", "failed"].includes((await status()).status), 60000);
+    const st2 = await status();
+    ok(st2.status === "done" && st2.version === "v2" && st2.chunks_cached === 1 && st2.chunks_done === 1, `a change renders only its chunk ${JSON.stringify(st2)}`);
+
+    // a finished video from outside, with its transcript
+    const add = await script(["scripts/add-video.mjs", camF, "--version", "v3", "--speakers", "Sam", "--changes", "outside"]);
+    ok(add.code === 0 && /transcript done/.test(add.out), `add-video.mjs ${add.out.slice(-400)}`);
+    const pv = (await j(`/p/${slug}/api/project`)).b;
+    ok(pv.version === "v3" && pv.rendered === false && pv.words > 30 && (await fetch(B + `/p/${slug}/hls/init.mp4`)).ok, `the new version is up with its script (${pv.words} words)`);
+    ok((await fetch(B + "/agent/version/v3/../../x", { method: "PUT", headers: { Authorization: "Bearer " + tokR }, body: "x" })).status >= 400
+      && (await fetch(B + "/agent/version/v3/hls/evil.html", { method: "PUT", headers: { Authorization: "Bearer " + tokR }, body: "x" })).status === 400, "only a version's own files are taken");
+
+    // a transcript that fails, and a second try
+    speechFails = 9;
+    await j(`/api/sources/${micS.id}/transcribe`, { method: "POST" });
+    ok(await until(async () => (await list()).find((x) => x.id === micS.id).tx_status === "failed", 40000), "a transcript that no service can make fails with a reason");
+    speechFails = 0;
+    await j(`/api/sources/${micS.id}/transcribe`, { method: "POST" });
+    ok(await until(async () => (await list()).find((x) => x.id === micS.id).tx_status === "done", 20000), "and works on the next try");
+
+    ok((await j(Q, { method: "DELETE" })).b.ok, "delete the project");
+    const left = []; (function walk(d) { for (const f of existsSync(d) ? readdirSync(d) : []) statSync(join(d, f)).isDirectory() ? walk(join(d, f)) : left.push(f); })(join(process.env.FILES_DIR, "videos", slug));
+    ok(left.length === 0, `no file of the project is left in storage (${left.join(", ")})`);
+
+    // long recordings are cut in a pause
+    const { cutPoints } = await import("./speech.mjs");
+    const cuts = await cutPoints(mic, 40, 25);
+    ok(cuts.length === 3 && cuts[0] === 0 && cuts[2] === 40 && cuts[1] % 7 > 6 && cuts[1] % 7 < 7, `cutPoints: in a pause (${cuts})`);
+  }
   await db.end();
 } catch (e) { ok(false, `${e.stack}\n--- server log ---\n${log.slice(-1500)}`); }
-srv.kill();
+srv.kill(); fakes.closeAllConnections(); fakes.close();
 await libDb.end().catch(() => {});
 await pgServer.stop().catch(() => {});
 await pglite.close().catch(() => {});
 console.log(fails ? `${fails} of ${n} checks FAILED` : `all ${n} checks passed`);
+rmSync(HOME, { recursive: true, force: true });
 process.exit(fails ? 1 : 0);

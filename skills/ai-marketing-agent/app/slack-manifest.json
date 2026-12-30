@@ -1,9 +1,9 @@
 {
   "display_information": {
-    "name": "Graphed",
+    "name": "Marketing Agent",
     "description": "Your AI teammate. Ask it for data, research, files and marketing work.",
-    "long_description": "An AI teammate that works in Slack. Mention it in a channel or send it a direct message and it does the task: it pulls numbers from your connected marketing and business data, researches companies and people, writes drafts, makes charts and files, and answers in the thread. It runs Claude Code in a private cloud sandbox on Graphed, remembers what it learns about your company, and shows each step in plain English while it works. Reply in the thread to continue, or write stop to cancel.",
-    "background_color": "#0b0a0d"
+    "long_description": "An AI teammate that works in Slack. Mention it in a channel or send it a direct message and it does the task: it looks up companies, people, keywords and search results, reads your Search Console and Google Analytics data, writes drafts, makes charts and files, and answers in the thread. It runs Claude Code in a private cloud sandbox, remembers what it learns about your company, and shows each step in plain English while it works. Reply in the thread to continue, or write stop to cancel.",
+    "background_color": "#1f2937"
   },
   "features": {
     "app_home": {
@@ -12,7 +12,7 @@
       "messages_tab_read_only_enabled": false
     },
     "bot_user": {
-      "display_name": "graphed",
+      "display_name": "marketing-agent",
       "always_online": true
     }
   },
@@ -37,6 +37,7 @@
   },
   "settings": {
     "event_subscriptions": {
+      "request_url": "https://example.com/slack/events",
       "bot_events": [
         "app_mention",
         "message.im",
@@ -46,10 +47,11 @@
       ]
     },
     "interactivity": {
-      "is_enabled": true
+      "is_enabled": true,
+      "request_url": "https://example.com/slack/actions"
     },
     "org_deploy_enabled": false,
-    "socket_mode_enabled": true,
+    "socket_mode_enabled": false,
     "token_rotation_enabled": false
   }
 }

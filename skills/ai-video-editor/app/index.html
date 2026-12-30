@@ -357,7 +357,7 @@
 <script>
 const $ = (s) => document.querySelector(s);
 const FPS = 30;
-// BOOT comes from the server: base = /p/<slug> (owner, behind Graphed login) or /public/<token> (share link)
+// BOOT comes from the server: base = /p/<slug> (owner, behind the login) or /public/<token> (share link)
 const BOOT = window.BOOT || { base: "", shared: true };
 const BASE = BOOT.base;
 let CHAPTERS = [], INSERTS = [];
@@ -442,7 +442,11 @@ async function load() {
   const tr = await api("/api/transcript");
   W = tr.words || []; SPK = tr.speakers || []; T0 = W.map((w) => w[0]);
   buildDoc();
-  if (!W.length) $("#doc").innerHTML = `<div class="empty"><div class="ico"><svg class="i"><use href="#i-file"/></svg></div><b>No transcript for this video</b><div style="margin-top:4px">Comments, ranges and drawings still work. Add one with <code>add-video.mjs --transcript</code>.</div></div>`;
+  if (!W.length) {
+    const t = asset.transcript, going = ["queued", "working"].includes(t?.status);
+    $("#doc").innerHTML = `<div class="empty"><div class="ico"><svg class="i"><use href="#i-file"/></svg></div><b>${going ? "Transcribing this video…" : t?.status === "failed" ? "The transcript failed" : "No transcript for this video"}</b><div style="margin-top:4px">${t?.status === "failed" ? esc(t.error || "") + "<br>" : ""}Comments, ranges and drawings ${going ? "already" : "still"} work.</div></div>`;
+    if (going) { const h = setInterval(async () => { const p = await api("/api/project").catch(() => null); if (p && !["queued", "working"].includes(p.transcript?.status)) { clearInterval(h); location.reload(); } }, 15000); }
+  }
   await Promise.all([refresh(), refreshCuts()]);
   if (!me) askName(); else $("#me").textContent = me;
 }
@@ -853,7 +857,7 @@ function renderSources() {
   if (!rows.length) { $("#srclist").innerHTML = `<div class="srcempty">No source files yet</div>`; return; }
   $("#srclist").innerHTML = rows.map((s) => {
     const u = s.up, pct = u ? Math.floor(u.sent / u.size * 100) : 0;
-    const tx = { queued: " · transcript queued", working: " · transcribing…", done: ` · ${(s.tx_words || 0).toLocaleString()} words`, failed: " · transcript failed" }[s.tx_status] || "";
+    const tx = { queued: " · transcript queued", working: " · transcribing…", done: ` · ${(s.tx_words || 0).toLocaleString()} words`, skipped: " · no sound", failed: " · transcript failed" }[s.tx_status] || "";
     const state = u ? (u.error ? "failed" : u.waiting ? "waiting" : `${pct}%`) : s.status === "ready" ? fmtSize(Number(s.size)) + tx : "stopped";
     return `<div class="src ${(u?.error || (!u && s.status !== "ready")) ? "bad" : ""}" data-src="${s.id ?? ""}">
       <div class="row1"><svg class="i sm"><use href="#i-film"/></svg><span class="nm" title="${esc(s.file_name || s.label)}">${esc(s.label)}</span><span class="ct">${state}</span></div>
@@ -863,7 +867,7 @@ function renderSources() {
 }
 function sourceDialog(s) {
   const ready = s.status === "ready", url = `/api/sources/${s.id}/file`;
-  dialog(s.label, `${s.file_name} · ${fmtSize(Number(s.size))}${ready ? "" : " · upload did not finish, delete it and upload again"}`,
+  dialog(s.label, `${s.file_name} · ${fmtSize(Number(s.size))}${s.tx_usd ? ` · transcript $${s.tx_usd.toFixed(3)}` : ""}${ready ? "" : " · upload did not finish, delete it and upload again"}`,
     ready ? `<video controls preload="metadata" src="${url}" style="width:100%;max-height:40vh;background:#000;border-radius:8px"></video>
       <div class="muted" style="font-size:12px;margin-top:6px">Some camera formats (ProRes, MXF) do not play in the browser. Open file downloads them.</div>
       <div style="margin-top:12px"><input id="slabel" value="${esc(s.label)}" placeholder="Label = speaker name for this mic, e.g. Alex"></div>
@@ -977,7 +981,7 @@ function firstCutDialog() {
   dialog("Ask the agent for a first cut",
     "The agent reads every source transcript, picks the best takes, drops stumbles and retakes, builds the edit and posts v1 with a note on what it chose." + (waiting ? ` ${waiting} transcript${waiting > 1 ? "s are" : " is"} still running; the agent waits for them.` : ""),
     `<div class="fl">What is this video for?</div>
-     <textarea id="fcGoal" rows="3" placeholder="e.g. 30 s Meta ad for Graphed. Hook on 'you don't need a data team'. End on 'book a call'.">${esc(b.goal || "")}</textarea>
+     <textarea id="fcGoal" rows="3" placeholder="e.g. 30 s ad for our product. Hook on 'you don't need a data team'. End on 'book a call'.">${esc(b.goal || "")}</textarea>
      <div style="display:flex;gap:10px">
        <div style="flex:1"><div class="fl">Format</div><select id="fcFormat">
          <option value="vertical">Vertical 9:16 (Reels, TikTok, Shorts)</option><option value="square">Square 1:1</option>
@@ -1009,7 +1013,7 @@ function watchRender(r) {
     playerMsg(`Rendering ${r.version} in the cloud${parts}`);
     renderTimer = setTimeout(async () => {
       const p = await api("/api/project").catch(() => null); if (!p) return watchRender(r);
-      if (p.render?.status === "done" && p.render.id === r.id) { playerMsg(`${r.version} is ready. Loading…`); return location.reload(); }
+      if (p.render?.status === "done" && p.render.id === r.id) { playerMsg(`${r.version} is ready${p.render.stats?.usd ? ` (about $${p.render.stats.usd.toFixed(2)})` : ""}. Loading…`); return location.reload(); }
       watchRender(p.render);
     }, 4000);
   } else if (r.status === "failed" && Date.now() - new Date(r.finished_at || 0) < 3600e3) playerMsg(`Render ${r.version} failed: ${r.error || "unknown error"}`);
@@ -1021,7 +1025,7 @@ async function shareDialog() {
   const link = p.share ? location.origin + p.share : "";
   const call = async (b) => { await fetch(`/api/projects/${encodeURIComponent(BOOT.slug)}/share`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(b) }); closeDialog(); shareDialog(); };
   dialog(p.share ? "Share link is on" : "Share this video",
-    p.share ? "Anyone with this link can watch, comment and cut the script for this video only. No Graphed login." : "This video is private. Turn on a link to let someone outside Graphed watch, comment and cut the script.",
+    p.share ? "Anyone with this link can watch, comment and cut the script for this video only. No login needed." : "This video is private. Turn on a link to let someone without a login watch, comment and cut the script.",
     p.share ? `<div style="display:flex;gap:6px"><input id="shl" readonly value="${esc(link)}"><button class="btn btn-outline btn-sm" id="shc">Copy</button></div>` : "",
     p.share ? [["Turn off", "btn-outline", () => call({ on: false })], ["New link", "btn-outline", () => call({ rotate: true })], ["Done", "btn-primary", closeDialog]]
             : [["Cancel", "btn-outline", closeDialog], ["Turn on link", "btn-primary", () => call({ on: true })]]);

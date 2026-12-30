@@ -1,5 +1,4 @@
-// Read-only smoke test, run inside the deployed image:
-//   graphed exec --project <slug> --account <act> -- node smoke.mjs
+// Read-only smoke test of a built image: docker run --rm <image> node smoke.mjs
 // Starts a second copy of the server with the worker off, calls the read endpoints, writes
 // nothing, and prints SMOKE ALL PASS.
 import { spawn } from "node:child_process";
@@ -44,9 +43,10 @@ try {
   });
   await check("stats", async () => {
     const s = await get("/api/stats");
-    if (!Array.isArray(s.waterfall) || !s.rates || !String(s.agentPrompt || "").includes("cli.mjs add")) throw new Error("stats");
+    if (!Array.isArray(s.waterfall) || !s.rates || !String(s.agentPrompt || "").includes("/api/jobs")) throw new Error("stats");
     return s.waterfall.join(" → ");
   });
+  await check("busy", async () => { if (typeof (await get("/api/busy")).busy !== "boolean") throw new Error("busy"); });
   await check("jobs", async () => { const j = await get("/api/jobs"); if (!Array.isArray(j)) throw new Error("jobs"); return `${j.length} jobs`; });
   await check("tracked", async () => { const t = await get("/api/tracked"); if (!Array.isArray(t)) throw new Error("tracked"); return `${t.length} profiles`; });
   await check("people", async () => { const p = await get("/api/people?since=7"); if (!Array.isArray(p)) throw new Error("people"); return `${p.length} people`; });

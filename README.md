@@ -90,7 +90,7 @@ Each skill's description names the related skill to use instead, so your agent p
 </td>
 <td width="33%" valign="top">
 <a href="skills/post-engagers/SKILL.md"><picture><source media="(prefers-color-scheme: dark)" srcset="skills/post-engagers/thumbnails/dark.webp"><img src="skills/post-engagers/thumbnails/light.webp" alt="Post engagers" width="100%"></picture></a>
-<p><a href="skills/post-engagers/SKILL.md"><b>Post engagers</b></a><br>Deploys a LinkedIn lead tool for your team. Paste a post, or track a profile every day, and get everyone who reacted or commented, with their profile and a verified work email.</p>
+<p><a href="skills/post-engagers/SKILL.md"><b>Post engagers</b></a><br>Deploys a LinkedIn lead tool for your team. Paste a post, or track a profile every day, and get the people who reacted or commented, with their profile and a verified work email.</p>
 </td>
 <td width="33%" valign="top">
 <a href="skills/enrichment-tables/SKILL.md"><picture><source media="(prefers-color-scheme: dark)" srcset="skills/enrichment-tables/thumbnails/dark.webp"><img src="skills/enrichment-tables/thumbnails/light.webp" alt="Enrichment tables" width="100%"></picture></a>
@@ -128,7 +128,7 @@ Each skill's description names the related skill to use instead, so your agent p
 <tr>
 <td width="33%" valign="top">
 <a href="skills/ai-marketing-agent/SKILL.md"><picture><source media="(prefers-color-scheme: dark)" srcset="skills/ai-marketing-agent/thumbnails/dark.webp"><img src="skills/ai-marketing-agent/thumbnails/light.webp" alt="AI marketing agent" width="100%"></picture></a>
-<p><a href="skills/ai-marketing-agent/SKILL.md"><b>AI marketing agent</b></a><br>Deploys an AI teammate into your Slack. Mention it or send it a message and it pulls your numbers, researches, and makes files with your Graphed data and tools, then answers in the thread with tables, charts and next-step buttons. It remembers your company and shows what each task cost.</p>
+<p><a href="skills/ai-marketing-agent/SKILL.md"><b>AI marketing agent</b></a><br>Deploys an AI teammate into your Slack. Mention it or send it a message and it pulls your search and traffic numbers, researches, and makes files, then answers in the thread with tables, charts and next-step buttons. It remembers your company, shows what each task cost, and stops at your spending limit.</p>
 </td>
 <td width="33%" valign="top">
 <a href="skills/ai-search/SKILL.md"><picture><source media="(prefers-color-scheme: dark)" srcset="skills/ai-search/thumbnails/dark.webp"><img src="skills/ai-search/thumbnails/light.webp" alt="AI search" width="100%"></picture></a>
@@ -161,6 +161,11 @@ Each skill's description names the related skill to use instead, so your agent p
 <td width="33%" valign="top">
 <a href="skills/tam-database/SKILL.md"><picture><source media="(prefers-color-scheme: dark)" srcset="skills/tam-database/thumbnails/dark.webp"><img src="skills/tam-database/thumbnails/light.webp" alt="TAM Database" width="100%"></picture></a>
 <p><a href="skills/tam-database/SKILL.md"><b>TAM Database</b></a><br>Deploys one shared database of your target accounts. Import your list, and it keeps every value with its source and date, hides customers and open deals using HubSpot, ranks the accounts to work now, and only buys missing data after you approve the cost. Your team's agents read it through a simple API.</p>
+</td>
+</tr>
+<tr>
+<td width="33%" valign="top">
+<p><a href="skills/social-post/SKILL.md"><b>Social post</b></a><br>Schedules finished videos and images on TikTok, Instagram and your other social accounts. Your agent saves a draft, shows you exactly what will go out, and publishes only after you say yes.</p>
 </td>
 </tr>
 </table>

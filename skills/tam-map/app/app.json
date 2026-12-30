@@ -1,0 +1,21 @@
+{
+  "slug": "tam-map",
+  "name": "TAM Map",
+  "port": 3000,
+  "health": "/health",
+  "busy": "/api/busy",
+  "size": "basic",
+  "env": ["DATABASE_URL", "APP_TIMEZONE"],
+  "required": ["DATABASE_URL"],
+  "publicPaths": ["^/v1(/.*)?$", "^/api/inbound/.*$"],
+  "jobs": [
+    {
+      "name": "daily",
+      "command": "node cron.mjs daily",
+      "cron": "0 7 * * *",
+      "timezone": "America/New_York",
+      "timeoutSeconds": 300,
+      "retries": 1
+    }
+  ]
+}

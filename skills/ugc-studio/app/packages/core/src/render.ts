@@ -1,26 +1,28 @@
 // @ts-nocheck
-// One video, script in → MP4 out. Port of ugc-video's make_ugc.py:
-//   1 spoken text   2 TTS (fal MiniMax, avatar's shared voice)   3 fit ≤29 s (pause trim + atempo ≤1.10)
-//   4 Seedance 2.5 480p (ByteDance ModelArk) or Kling Avatar 720p (kie)   5-6 word check + fix (engine/fix_words.py, graphed:transcription)
+// One video, script in → MP4 out:
+//   1 spoken text   2 the voice reads it (voice.ts)   3 fit ≤29 s (pause trim + atempo ≤1.10)
+//   4 the take (films.ts)   5-6 word check + fix (engine/fix_words.py) when a video model spoke the words
 //   7 upscale (resize + grain, no AI)
-// Every finished step stores its file key in videos.keys, so a restart resumes where it stopped, and paid
-// tool calls use idempotency keys (a replay returns the finished run for free).
+// Every finished step stores its file key in videos.keys, so a restart resumes where it stopped, and paid calls have a
+// key of their own (a replay returns the finished run for free). One Budget per clip: videos.usd is what was spent,
+// videos.limit_usd what may be spent.
 import { mkdirSync, rmSync, readFileSync, writeFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
-import { one, logVideo, setVideo } from "./db/sql";
-import { tool } from "./tools";
+import { one, pool, logVideo, setVideo } from "./db/sql";
+import { Budget, runFirst } from "@app/client";
+import { download } from "@app/client/files";
+import { transcribe as hear } from "@app/client/steps";
+import { film } from "@app/client/video";
+import { budgets } from "./tools";
+import { speak } from "./voice";
+import { engineOf, filmRoutes, speaksOurs } from "./films";
 import * as store from "./storage";
-import { ENGINE, ffmpeg, run, duration, spoken, estimate, TARGET, MAX_TEMPO, WORDS_PER_SEC, CREDITS } from "./media";
-import { prompt } from "./prompts";
+import { ENGINE, ffmpeg, run, duration, spoken, measure, TARGET, MAX_TEMPO, WORDS_PER_SEC } from "./media";
 import { STEP_OF_STAGE } from "./eta";
 import { makePoster } from "./links";
 import { coreEnv, txToken } from "./config";
 
-const TTS = "fal:fal-ai/minimax/speech-02-hd";
-const SEEDANCE = "bytedance:seedance-2-5";
-const KLING = "kie:kling/ai-avatar-standard";
-const TRANSCRIBE = "graphed:transcription";
 // More than this share of the script wrong after the fix = a failed take (status bad_take, not done).
 export const BAD_TAKE = 0.2;
 
@@ -67,62 +69,45 @@ function placeMissingTimes(pieces) {
   return out;
 }
 
-// graphed:transcription returns WhisperX segments. The fixer still wants the
-// fal chunk shape: a leading space starts a new word. Every spoken word stays
-// in the text, including one whose start or end time was null.
-export function chunksFromTranscript(result) {
-  const pieces = [];
-  for (const segment of result?.segments || []) {
-    const words = (segment.words || []).filter((word) => spokenText(word.word));
-    if (words.length) {
-      for (const word of words) {
-        pieces.push({ text: spokenText(word.word), start: finite(word.start), end: finite(word.end) });
-      }
-      continue;
-    }
-    const text = typeof segment.text === "string" ? segment.text.trim() : "";
-    if (!text) continue;
-    const parts = text.split(/\s+/);
-    const start = finite(segment.start);
-    const end = finite(segment.end) ?? start;
-    parts.forEach((part, index) => {
-      let partStart = start;
-      let partEnd = end;
-      if (start != null && end != null && parts.length > 1) {
-        const step = (end - start) / parts.length;
-        partStart = start + index * step;
-        partEnd = start + (index + 1) * step;
-      }
-      pieces.push({ text: ` ${part}`, start: partStart, end: partEnd });
-    });
-  }
-  const placed = placeMissingTimes(pieces);
-  const joined = placed.map((piece) => piece.text).join("").trim();
-  const given = typeof result?.text === "string" ? result.text.trim() : "";
+// Heard words → the shape the fixer reads: a leading space starts a new word. Every spoken word stays in the text,
+// including one without a start or end time.
+export function chunksFromWords(words) {
+  const placed = placeMissingTimes(words.filter((w) => spokenText(w.word))
+    .map((w) => ({ text: spokenText(w.word), start: finite(w.start), end: finite(w.end) })));
   return {
-    text: given || joined,
+    text: placed.map((piece) => piece.text).join("").trim(),
     chunks: placed.map((piece) => ({ timestamp: [piece.start, piece.end], text: piece.text })),
   };
 }
 
-export async function transcribe(path) {
+export async function transcribe(path, budget) {
+  const seconds = await duration(path).catch(() => 0);
+  if (!(seconds >= 0.1)) return { text: "", chunks: [] }; // a cut past the end of the take: nothing to hear
   const key = `tmp/tx/${randomUUID()}.wav`;
-  await store.putFile(key, path, "audio/wav");
+  await store.putFile(key, path);
   try {
-    const heard = await tool(TRANSCRIBE, { url: await store.url(key, 1800), language: "en" }, null, { timeoutSeconds: 600 });
-    return chunksFromTranscript(heard);
-  } finally { store.del(key); }
-}
-
-// ---------- voice clone (shared voice) ----------
-export async function cloneVoice(voice) {
-  const res = await tool("fal:fal-ai/minimax/voice-clone", { audio_url: await store.url(voice.ref_key, 3600) }, null, { timeoutSeconds: 600 });
-  if (!res.custom_voice_id) throw new Error("no custom_voice_id in clone result");
-  return res.custom_voice_id;
+    const { output } = await runFirst(hear({ url: await store.share(key), seconds, language: "en" }), { budget });
+    return chunksFromWords(output.words);
+  } finally {
+    await store.unshare(key).catch((e) => console.warn(e.message));
+    await store.del(key).catch((e) => console.warn(e.message));
+  }
 }
 
 // ---------- the pipeline ----------
-export async function renderVideo(v, { heavy, holder = null }) {
+export async function renderVideo(v, options) {
+  const budget = new Budget(v.limit_usd ?? 2);
+  budget.usd = Number(v.usd) || 0;
+  budgets().set(Number(v.id), budget); // the word check asks for transcripts over HTTP: they count too
+  try {
+    await pipeline(v, { ...options, budget });
+  } finally {
+    budgets().delete(Number(v.id));
+    await pool.query("UPDATE videos SET usd = greatest(usd, $2) WHERE id = $1", [v.id, budget.usd]);
+  }
+}
+
+async function pipeline(v, { heavy, holder = null, budget }) {
   const dir = join(WORK, `v${v.id}`);
   mkdirSync(dir, { recursive: true });
   // Cancel only flips the row. Stop before the next paid step, and stop if another worker took the clip.
@@ -130,7 +115,7 @@ export async function renderVideo(v, { heavy, holder = null }) {
     const row = await one("SELECT status, holder FROM videos WHERE id = $1", [v.id]);
     if (!row || row.status === "canceled" || (holder && row.holder !== holder)) {
       const err = new Error("canceled");
-      err.canceled = true;
+      err.canceled = err.fatal = true; // fatal: no backup is asked either
       throw err;
     }
   };
@@ -146,7 +131,7 @@ export async function renderVideo(v, { heavy, holder = null }) {
     return p;
   };
   const log = (s) => logVideo(v.id, s);
-  // Each stage records its step's start/end time (lib/eta.mjs learns the estimates from these).
+  // Each stage records its step's start/end time (eta.ts learns the estimates from these).
   const steps = { ...(v.steps || {}) };
   let cur = null;
   const stage = (s) => {
@@ -157,14 +142,13 @@ export async function renderVideo(v, { heavy, holder = null }) {
   };
   const avatar = await one("SELECT * FROM avatars WHERE id = $1", [v.avatar_id]);
   if (!avatar) throw new Error("avatar not found");
-  const voice = await one("SELECT * FROM voices WHERE id = $1", [avatar.voice]);
-  if (!voice || !voice.voice_id) throw new Error(`voice '${avatar.voice}' has no voice id (clone it in Avatars → Voice)`);
-  const kling = v.engine === "kling";
-  const tag = (s) => `ugc-v${v.id}-a${v.attempt}-${s}`;
+  const engine = engineOf(v.engine);
+  let model = v.model;
+  const tag = (s) => `ugc-${v.created_at ? new Date(v.created_at).getTime() : 0}-v${v.id}-a${v.attempt}-${s}`;
 
   // 1 spoken text
   const sp = await spoken(v.script);
-  const est = estimate(sp.words, sp.spoken.length, v.engine);
+  const est = measure(sp.words);
   if (est.tooLong) throw new Error(`Too long: ~${est.read}s of speech. Cut about ${est.cut} words.`);
   writeFileSync(join(dir, "script-spoken.txt"), sp.spoken + "\n");
 
@@ -172,9 +156,9 @@ export async function renderVideo(v, { heavy, holder = null }) {
   if (!keys.voice) {
     await alive();
     await stage("voice");
-    const res = await tool(TTS, { text: sp.spoken, output_format: "url",
-      voice_setting: { voice_id: voice.voice_id, speed: 1, vol: 1, pitch: 0 } }, tag("tts"), { timeoutSeconds: 300 });
-    const raw = await store.download(res.audio.url, join(dir, "voice-raw.mp3"));
+    const said = await speak(avatar.voice, sp.spoken, { key: tag("tts"), budget });
+    const raw = join(dir, "voice-raw.audio");
+    writeFileSync(raw, await download(said.url));
     await heavy(async () => {
       await ffmpeg(["-i", raw, "-af", "silenceremove=start_periods=1:start_threshold=-45dB:stop_periods=-1:stop_duration=0.3:" +
         "stop_threshold=-45dB:stop_silence=0.25", "-ar", "44100", join(dir, "voice-trim.wav")]);
@@ -182,42 +166,27 @@ export async function renderVideo(v, { heavy, holder = null }) {
       const tempo = Math.max(1, trim / TARGET);
       if (tempo > MAX_TEMPO) throw new Error(`The read is ${trim.toFixed(1)}s; fitting 29 s needs ${tempo.toFixed(3)}x. Cut about ${Math.ceil((trim - TARGET * MAX_TEMPO) * WORDS_PER_SEC)} words.`);
       await ffmpeg(["-i", join(dir, "voice-trim.wav"), "-af", `atempo=${tempo.toFixed(4)}`, "-c:a", "libmp3lame", "-b:a", "192k", join(dir, "voice.mp3")]);
-      await log(`voice: ${(await duration(raw)).toFixed(2)}s → trim ${trim.toFixed(2)}s → atempo ${tempo.toFixed(3)} → ${(await duration(join(dir, "voice.mp3"))).toFixed(2)}s`);
+      await log(`voice (${said.service}): ${(await duration(raw)).toFixed(2)}s → trim ${trim.toFixed(2)}s → atempo ${tempo.toFixed(3)} → ${(await duration(join(dir, "voice.mp3"))).toFixed(2)}s`);
     });
-    await save("voice", join(dir, "voice.mp3"));
+    await save("voice", join(dir, "voice.mp3"), { usd: budget.usd });
   }
   const voiceMp3 = await local("voice", "voice.mp3");
   const vsecs = await duration(voiceMp3);
-  const seconds = Math.min(30, Math.max(4, Math.ceil(vsecs)));
 
   // 4 the take
   if (!keys.raw) {
     await alive();
-    await stage(kling ? "kling" : "seedance");
-    // 1-hour links, same as `graphed storage url --expires-in 3600` in ugc-video. With 2-hour links Seedance
-    // refused the audio ("Invalid value for parameter: content[2].audio_url.url", Nov 2026); the same file
-    // with a 1-hour link was accepted.
-    const au = await store.url(keys.voice, 3600);
-    const im = await store.url(avatar.image_key, 3600);
-    let res;
-    if (kling) {
-      await log(`Kling Avatar: ${vsecs.toFixed(1)}s at 720p, ~${Math.round(vsecs * CREDITS.kling)} credits`);
-      res = await tool(KLING, { image_url: im, audio_url: au, prompt: prompt("kling-avatar.txt") }, tag("kling"), { timeoutSeconds: 1800 });
-    } else {
-      await log(`Seedance: ${seconds}s at 480p, ~${Math.round(seconds * CREDITS.seedance)} credits, usually 5-10 min`);
-      const dialogue = v.brand ? sp.spoken.replace(new RegExp(`\\b${v.brand.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "g"), v.brand.toUpperCase()) : sp.spoken;
-      const p = prompt("seedance.txt").replace("{dialogue}", dialogue).replace("{duration}", String(seconds));
-      // ModelArk field names: image_urls / audio_urls / ratio. kie's reference_*_urls and aspect_ratio are
-      // ignored without an error, which renders a paid text-to-video of a stranger. ModelArk has no
-      // negative_prompt: the "no captions, no halo, ..." lines live in prompts/seedance.txt.
-      res = await tool(SEEDANCE, { prompt: p, image_urls: [im], audio_urls: [au],
-        resolution: "480p", ratio: "9:16", duration: seconds, generate_audio: true, watermark: false, output_format: "mp4" },
-        // A new key: a replay of a kie-era "seedance" key with another tool is refused as a mismatch.
-        tag("seedance-bytedance"), { timeoutSeconds: 1800, file: true });
-    }
-    const raw = await store.download(kling ? res.resultUrls[0] : res.url, join(dir, "raw.mp4"));
-    await save("raw", raw, { credits: (kling ? vsecs * CREDITS.kling : seconds * CREDITS.seedance) + sp.spoken.length * 0.0115 });
-    await log(`take: ${(await duration(raw)).toFixed(2)}s`);
+    await stage("filming");
+    const dialogue = v.brand ? sp.spoken.replace(new RegExp(`\\b${v.brand.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "g"), () => v.brand.toUpperCase()) : sp.spoken;
+    const routes = await filmRoutes(engine, { image: await store.share(avatar.image_key), audio: await store.share(keys.voice), length: vsecs, dialogue },
+      { key: tag("film"), alive, log });
+    await log(`filming ${vsecs.toFixed(1)}s, first ${routes[0].label}`);
+    const shot = await film(routes, { key: tag("film"), budget });
+    model = shot.model;
+    writeFileSync(join(dir, "raw.mp4"), shot.data);
+    await save("raw", join(dir, "raw.mp4"), { usd: budget.usd, model });
+    await store.unshare(keys.voice).catch((e) => console.warn(e.message)); // the photo's link is shared with other clips
+    await log(`take by ${model}: ${(await duration(join(dir, "raw.mp4"))).toFixed(2)}s, $${shot.usd.toFixed(3)}`);
   }
 
   // 5-6 check + fix
@@ -226,16 +195,16 @@ export async function renderVideo(v, { heavy, holder = null }) {
     const raw = await local("raw", "raw.mp4");
     const fixed = join(dir, "fixed.mp4");
     let report = { splices: [], cuts: [], unfixed: [] };
-    if (kling) {
+    if (speaksOurs(model)) {
       await heavy(() => ffmpeg(["-i", raw, "-i", voiceMp3, "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-shortest", fixed]));
-      await log("check: skipped (Kling lip-syncs our MP3, the words are the script)");
+      await log("check: skipped (the photo speaks our recording, the words are the script)");
     } else {
       await stage("checking words");
       await heavy(async () => {
         const out = await run("python3", [join(ENGINE, "fix_words.py"), raw, voiceMp3, join(dir, "script-spoken.txt"), fixed, "--report", join(dir, "report.json")], {
           // serve.cjs binds every interface. Without that, this loopback call is refused:
           // the standalone server listens only on the container hostname.
-          env: { UGC_TX_URL: `http://127.0.0.1:${TX.port}/internal/transcribe`, UGC_TX_TOKEN: TX.token }, timeoutMs: 40 * 60_000 });
+          env: { UGC_TX_URL: `http://127.0.0.1:${TX.port}/internal/transcribe?video=${v.id}`, UGC_TX_TOKEN: TX.token }, timeoutMs: 40 * 60_000 });
         report = JSON.parse(readFileSync(join(dir, "report.json"), "utf8"));
         delete report.found;
         await log("check:\n" + out.split("\n").filter((l) => /splice|cut|wrong|extra|stutter/.test(l)).slice(0, 30).join("\n"));
@@ -246,16 +215,16 @@ export async function renderVideo(v, { heavy, holder = null }) {
     const wrong = (report.unfixed || []).reduce((s, u) => s + (u.script ? u.script.split(/\s+/).filter(Boolean).length : 0), 0);
     report.wrong_pct = Math.min(1, wrong / total);
     if (report.wrong_pct > BAD_TAKE) await log(`take failed: ${Math.round(report.wrong_pct * 100)}% of the script is wrong after the fix`);
-    await save("fixed", fixed, { report });
+    await save("fixed", fixed, { report, usd: budget.usd });
   }
 
-  // 7 upscale: Lanczos + light sharpen + phone grain (resize-grain.sh), 1080x1920
+  // 7 upscale: Lanczos + light sharpen + phone grain, 1080x1920. A photo of another shape is cropped, not stretched
   if (!keys.final) {
     await alive();
     await stage("upscale");
     const fixed = await local("fixed", "fixed.mp4");
     const final = join(dir, "final.mp4");
-    await heavy(() => ffmpeg(["-i", fixed, "-vf", "scale=1080:1920:flags=lanczos,unsharp=5:5:0.6:5:5:0,noise=alls=6:allf=t,format=yuv420p",
+    await heavy(() => ffmpeg(["-i", fixed, "-vf", "scale=1080:1920:force_original_aspect_ratio=increase:flags=lanczos,crop=1080:1920,setsar=1,unsharp=5:5:0.6:5:5:0,noise=alls=6:allf=t,format=yuv420p",
       "-c:v", "libx264", "-preset", "veryfast", "-threads", "2", "-b:v", "12M", "-maxrate", "14M", "-bufsize", "24M", "-tune", "grain",
       "-c:a", "copy", "-movflags", "+faststart", final], { timeoutMs: 30 * 60_000 }));
     await save("final", final, { secs: await duration(final) });

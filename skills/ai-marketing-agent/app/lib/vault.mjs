@@ -1,16 +1,16 @@
-// The Slack tokens a person pastes on the setup page are kept in Postgres, encrypted. The key is the
-// project secret TOKEN_KEY (deploy.sh makes it once, at the first deploy). So a database dump, a backup
-// or a SQL query shows no usable token; reading one needs the database and the secret together.
+// The Slack bot token and signing secret a person pastes on the setup page are kept in Postgres, encrypted. The
+// key is the app's secret TOKEN_KEY (any random text of 32 characters or more, set once). So a database dump, a
+// backup or a SQL query shows nothing usable; reading a value needs the database and the secret together.
 // AES-256-GCM, a new random nonce per value, and the field name bound in, so values cannot be swapped.
 import crypto from "node:crypto";
 
 const PREFIX = "enc:v1:";
 export const NO_KEY =
-  "The key that protects saved tokens is not set (project secret TOKEN_KEY). Run the skill's deploy.sh again: it makes the key. Or set both Slack tokens as project secrets.";
+  "The key that protects saved tokens is not set. Set the secret TOKEN_KEY to a random text of 32 characters or more (`node shared/web/app.mjs secret <app dir> TOKEN_KEY`), or set SLACK_BOT_TOKEN and SLACK_SIGNING_SECRET as secrets.";
 
 function key() {
   const k = String(process.env.TOKEN_KEY || "").trim();
-  if (k.length < 32) return null; // also "-", the placeholder for a secret that is not set
+  if (k.length < 32) return null;
   return crypto.createHash("sha256").update(`slack tokens v1\n${k}`).digest();
 }
 
@@ -43,36 +43,23 @@ export function unseal(stored, label) {
 }
 
 /**
- * The saved Slack tokens: { bot, app, unreadable }.
- * unreadable = a token is stored but this service cannot read it (the key is missing or was replaced):
- * the person pastes the tokens again.
- * A row from before encryption (plain text) is read once and encrypted in place when the key is there.
+ * What was pasted on the setup page: { bot, secret, unreadable }.
+ * unreadable = a value is stored but this service cannot read it (the key is missing or was replaced):
+ * the person pastes both again.
  */
 export async function readSlackTokens(d) {
-  const { rows } = await d.q("select bot_token, app_token from slack_tokens where id = 1");
-  const row = rows[0];
-  if (!row) return { bot: null, app: null, unreadable: false };
-  const out = { bot: null, app: null, unreadable: false };
-  for (const [field, col] of [["bot", "bot_token"], ["app", "app_token"]]) {
-    const v = row[col];
-    if (!v) continue;
-    if (isSealed(v)) {
-      out[field] = unseal(v, col);
-      if (out[field] === null) out.unreadable = true;
-    } else {
-      out[field] = v;
-      if (vaultReady()) await d.q(`update slack_tokens set ${col} = $1 where id = 1 and ${col} = $2`, [seal(v, col), v]);
-    }
-  }
-  return out;
+  const row = (await d.q("select bot_token, signing_secret from slack_tokens where id = 1")).rows[0] || {};
+  const bot = unseal(row.bot_token, "bot_token");
+  const secret = unseal(row.signing_secret, "signing_secret");
+  return { bot, secret, unreadable: Boolean((row.bot_token && bot === null) || (row.signing_secret && secret === null)) };
 }
 
-/** Save the pair (or the bot token alone, app = null), encrypted. Throws NO_KEY (status 503) without the key. */
-export async function saveSlackTokens(d, { bot, app = null, team = null, teamId = null, appId = null }) {
+/** Save the pair, encrypted. Throws NO_KEY (status 503) without the key. */
+export async function saveSlackTokens(d, { bot, secret, team = null, teamId = null, appId = null }) {
   await d.q(
-    `insert into slack_tokens (id, bot_token, app_token, team, team_id, app_id, updated_at) values (1, $1, $2, $3, $4, $5, now())
-     on conflict (id) do update set bot_token = excluded.bot_token, app_token = excluded.app_token, team = excluded.team,
+    `insert into slack_tokens (id, bot_token, signing_secret, team, team_id, app_id, updated_at) values (1, $1, $2, $3, $4, $5, now())
+     on conflict (id) do update set bot_token = excluded.bot_token, signing_secret = excluded.signing_secret, team = excluded.team,
        team_id = excluded.team_id, app_id = excluded.app_id, updated_at = now()`,
-    [seal(bot, "bot_token"), app ? seal(app, "app_token") : null, team, teamId, appId],
+    [seal(bot, "bot_token"), seal(secret, "signing_secret"), team, teamId, appId],
   );
 }

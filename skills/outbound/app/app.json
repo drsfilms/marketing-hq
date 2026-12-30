@@ -1,0 +1,15 @@
+{
+  "slug": "outbound",
+  "name": "Cold email replies",
+  "port": 3000,
+  "health": "/api/health",
+  "busy": "/api/busy",
+  "size": "basic",
+  "sleepMinutes": 3,
+  "env": ["DATABASE_URL", "INSTANTLY_API_KEY"],
+  "required": ["DATABASE_URL"],
+  "vars": { "DAILY_LIMIT_USD": "3" },
+  "jobs": [
+    { "name": "outbound-replies", "command": "node_modules/.bin/tsx packages/core/src/jobs/replies.ts", "cron": "*/10 * * * *", "timezone": "UTC", "timeoutSeconds": 600, "retries": 0 }
+  ]
+}

@@ -1,0 +1,14 @@
+{
+  "slug": "slack-agent",
+  "name": "Marketing Agent",
+  "port": 3000,
+  "health": "/health",
+  "busy": "/api/busy",
+  "size": "basic",
+  "sleepMinutes": 5,
+  "env": ["DATABASE_URL", "TOKEN_KEY", "SLACK_BOT_TOKEN", "SLACK_SIGNING_SECRET", "GOOGLE_CREDENTIALS"],
+  "required": ["DATABASE_URL"],
+  "webhooks": { "^/slack/events$": 503, "^/slack/actions$": 200 },
+  "files": true,
+  "sandbox": "standard-2"
+}

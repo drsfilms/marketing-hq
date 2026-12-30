@@ -7,7 +7,8 @@
 import { createHmac } from "node:crypto";
 import { pool, one } from "./db.mjs";
 import { safeRequest } from "./fetch.mjs";
-import { call } from "./tools.mjs";
+import { verifyEmail } from "@app/client/steps";
+import { Budget, find } from "./tools.mjs";
 
 // Tests swap this for a fake.
 let fakeFetch = null;
@@ -19,8 +20,7 @@ async function send(url, init) {
   let json = null; try { json = JSON.parse(r.body); } catch {}
   return { status: r.status, ok: r.status >= 200 && r.status < 300, json, text: r.body };
 }
-// A project secret reaches the app only when the deploy declares it (deploy.sh --secrets NAME).
-const need = (name) => { const v = process.env[name]; if (!v) throw new Error(`the app has no ${name}: set the project secret (graphed secrets set ${name} --project <slug>), then deploy again with it declared (deploy.sh --secrets ${name},…)`); return v; };
+const need = (name) => { const v = process.env[name]; if (!v) throw new Error(`the app has no ${name}: save it with \`app.mjs secret <app folder> ${name}\` (see AGENTS.md)`); return v; };
 
 // ---------- Instantly ----------
 const INSTANTLY = "https://api.instantly.ai/api/v2";
@@ -29,11 +29,10 @@ export async function sendOutreach(b, id, { campaign } = {}) {
   const o = await one("SELECT * FROM outreach WHERE id = $1 AND brand_id = $2", [id, b.id]);
   if (!o) throw new Error("outreach target not found");
   if (!o.email) throw new Error("no email for this target: draft it first (it finds the author's email)");
-  // Only an address Million Verifier checked as ok is sent. An address typed or changed by hand is checked now
-  // (≈ 0.05 credits); the check is tied to that exact address.
+  // Only an address that was checked as ok is sent. An address typed or changed by hand is checked now
+  // ($0.004); the check is tied to that exact address.
   if (o.email_verified !== o.email || !o.email_status) {
-    const v = await call("million-verifier:validate", { email: o.email }, { ctx: { brandId: b.id }, ttlDays: 30 });
-    const status = String((v && v.result) || "unknown");
+    const status = (await find({ brandId: b.id, budget: new Budget(0.03) }, "email check", verifyEmail(o.email), { ttlDays: 30 })) || "unknown";
     await pool.query("UPDATE outreach SET email_status = $2, email_verified = $3 WHERE id = $1", [o.id, status, o.email]);
     o.email_status = status; o.email_verified = o.email;
   }

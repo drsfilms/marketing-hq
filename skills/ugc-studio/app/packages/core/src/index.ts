@@ -5,4 +5,3 @@ export { q, one, pool, retryVideo } from "./db/sql";
 export { handleApi, fileResponse, mediaResponse, HttpError } from "./api";
 export { seed, startWorker, stopWorker } from "./worker";
 export { TX } from "./render";
-export { isCloud, readLocal, typeOf } from "./storage";

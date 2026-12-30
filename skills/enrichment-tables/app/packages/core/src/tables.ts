@@ -1,4 +1,4 @@
-// Table, row, and cell operations. SQL stays here so the queue, credit totals, and
+// Table, row, and cell operations. SQL stays here so the queue, cost totals, and
 // change cursor behave the same as before. The schema itself is the Kysely migration.
 import { one, pool, q } from "./db/sql";
 export { one, pool, q };
@@ -70,27 +70,27 @@ export async function queueCells(columnId: number, rowIds: Array<string | number
   return queue.length + running.length;
 }
 
-// Write a finished attempt. Credits accumulate once per attempt, so a free replay does not
+// Write a finished attempt. Dollars accumulate once per attempt, so a free replay does not
 // add the cost again and a later error does not wipe what was already spent.
 // Returns "saved", "requeued" (inputs changed mid-run), or "lost" (attempt moved on).
-export async function settleCell(rowId: string | number, columnId: number, attempt: number, fields: { status?: string; display?: string; value?: unknown; error?: string | null; credits?: number }): Promise<string> {
+export async function settleCell(rowId: string | number, columnId: number, attempt: number, fields: { status?: string; display?: string; value?: unknown; error?: string | null; usd?: number }): Promise<string> {
   const value = fields.value === undefined ? null : JSON.stringify(fields.value);
   const saved = await q(
     `UPDATE cells SET status = $3, display = $4, value = $5::jsonb, error = $6,
-       credits = CASE WHEN billed_attempt = $8 THEN credits ELSE credits + $7 END,
+       usd = CASE WHEN billed_attempt = $8 THEN usd ELSE usd + $7 END,
        billed_attempt = $8, rerun = false, updated_at = now(), heartbeat_at = NULL
      WHERE row_id = $1 AND column_id = $2 AND attempt = $8 AND status = 'running' AND rerun = false
      RETURNING row_id`,
-    [String(rowId), columnId, fields.status, fields.display ?? "", value, fields.error || null, fields.credits || 0, attempt]);
+    [String(rowId), columnId, fields.status, fields.display ?? "", value, fields.error || null, fields.usd || 0, attempt]);
   if (saved.length) return "saved";
   const again = await q(
     `UPDATE cells SET
-       credits = CASE WHEN billed_attempt = $4 THEN credits ELSE credits + $3 END,
+       usd = CASE WHEN billed_attempt = $4 THEN usd ELSE usd + $3 END,
        billed_attempt = $4, status = 'queued', rerun = false, error = NULL,
        attempt = attempt + 1, updated_at = now(), heartbeat_at = NULL
      WHERE row_id = $1 AND column_id = $2 AND attempt = $4 AND status = 'running' AND rerun = true
      RETURNING row_id`,
-    [String(rowId), columnId, fields.credits || 0, attempt]);
+    [String(rowId), columnId, fields.usd || 0, attempt]);
   return again.length ? "requeued" : "lost";
 }
 

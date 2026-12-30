@@ -1,0 +1,40 @@
+{
+  "name": "@app/client",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./index.js"
+    },
+    "./steps": {
+      "types": "./steps.d.ts",
+      "default": "./steps.js"
+    },
+    "./seo": {
+      "types": "./seo.d.ts",
+      "default": "./seo.js"
+    },
+    "./google": {
+      "types": "./google.d.ts",
+      "default": "./google.js"
+    },
+    "./files": {
+      "types": "./files.d.ts",
+      "default": "./files.js"
+    },
+    "./sandbox": {
+      "types": "./sandbox.d.ts",
+      "default": "./sandbox.js"
+    },
+    "./images": {
+      "types": "./images.d.ts",
+      "default": "./images.js"
+    },
+    "./video": {
+      "types": "./video.d.ts",
+      "default": "./video.js"
+    }
+  }
+}

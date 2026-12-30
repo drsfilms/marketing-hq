@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { migrate } from "./db/migrate.ts";
 import * as db from "./store.ts";
-import { planProfileBatches, applyProfileBatch, runLanes } from "./worker.ts";
-import { batchKey, enrichPeople } from "./enrich.ts";
-import { confirmedMiss, graphed, tryTool, ToolTransientError } from "./tools.ts";
+import { CallError, forgetHealth, timing } from "@app/client";
+import { planProfileBatches, applyProfileBatch } from "./worker.ts";
+import { enrichPeople } from "./enrich.ts";
+import { Budget, confirmedMiss, pool as lanes, tool, ToolTransientError, STEPS } from "./tools.ts";
 import { claimDueProfile, fetchSince, queueSavedPosts, type TrackedProfile } from "./tracker.ts";
 import { resetCoreEnvCache } from "./config.ts";
 
@@ -14,25 +15,73 @@ process.env.DATABASE_URL = "postgres://postgres:postgres@127.0.0.1:1/post-engage
 resetCoreEnvCache();
 
 await migrate();
-assert.equal(batchKey([{ linkedinUrl: "https://www.linkedin.com/in/a" }]), batchKey([{ linkedinUrl: "https://www.linkedin.com/in/a" }]));
-assert.notEqual(
-  batchKey([{ linkedinUrl: "https://www.linkedin.com/in/a" }]),
-  batchKey([{ linkedinUrl: "https://www.linkedin.com/in/a" }, { linkedinUrl: "https://www.linkedin.com/in/b" }]),
-);
-assert.equal(confirmedMiss(Object.assign(new Error("missing"), { status: 404 })), true);
-assert.equal(confirmedMiss(Object.assign(new Error("no credits"), { status: 402 })), false);
-assert.equal(confirmedMiss(Object.assign(new Error("slow"), { name: "GraphedTimeoutError" })), false);
-assert.equal(confirmedMiss(new Error("actor crashed")), false);
-assert.equal(confirmedMiss(new Error("vendor 404 not found")), true);
-graphed.tools.start = async () => { throw Object.assign(new Error("insufficient credits"), { status: 402 }); };
-await assert.rejects(() => tryTool("leadmagic:people.email-finder", {}, "k"), ToolTransientError);
+assert.equal(confirmedMiss(new CallError("missing", { providerStatus: 404 })), true);
+assert.equal(confirmedMiss(new CallError("no such endpoint", { code: "ENDPOINT_NOT_FOUND" })), false);
+assert.equal(confirmedMiss(new CallError("slow", { code: "WAIT_TIMEOUT", retry: true })), false);
+assert.equal(confirmedMiss(new Error("vendor 404 not found")), false);
+globalThis.fetch = async () => Response.json({ errorCode: "INSUFFICIENT_BALANCE", message: "wallet is empty" }, { status: 402 });
+await assert.rejects(() => tool(STEPS.hunter({}), "k", { usd: 0 }), (e) => e instanceof ToolTransientError && e.fatal);
 let saved = false;
 await assert.rejects(() => enrichPeople(
   [{ urn: "ACoAA1", data: { profileUrl: "https://www.linkedin.com/in/jane" } }],
-  "k",
+  "k", { usd: 0 },
   async () => { saved = true; },
 ), ToolTransientError);
 assert.equal(saved, false);
+
+// When the search for an email ends, and which address wins.
+const lookup = async (d, answers) => {
+  const asked = [];
+  globalThis.fetch = async (_, init) => {
+    const { endpoint, input } = JSON.parse(init.body);
+    asked.push(endpoint);
+    const output = endpoint === "/verify-email" ? { email_status: answers.check?.[input.body.email] } : answers[endpoint] ?? { matches: [] };
+    if (output === "down") return Response.json({ runId: "r", status: "COMPLETED", output: null, providerResponse: { httpStatus: 503 }, cost: { value: 0 } });
+    return Response.json({ runId: "r", status: "COMPLETED", output, cost: { value: 0.01 } });
+  };
+  let row;
+  await enrichPeople([{ urn: "ACoAA1", data: d }], "k", { usd: 0 }, async (_, r) => { row = r; });
+  return { ...row, finders: asked.filter((e) => e !== "/verify-email").length, asked };
+};
+const jane = { firstName: "Jane", lastName: "Doe", company: "Acme, Inc.", profileUrl: "https://www.linkedin.com/in/jane" };
+const amf = (email, company) => ({ email_status: "valid", valid_email: email, person_company_name: company });
+const apollo = (email, status) => ({ person: { email, email_status: status, linkedin_url: "http://www.linkedin.com/in/jane", organization: { name: "Acme", primary_domain: "acme.com" } } });
+
+// Anymail Finder has checked its own address: no second check, no other provider.
+timing.second = 0;
+let found = await lookup(jane, { "/find-email/person": amf("jane@acme.com", "Acme") });
+assert.deepEqual([found.email, found.verify, found.firmo.companyDomain, found.asked], ["jane@acme.com", "ok", "acme.com", ["/find-email/person"]]);
+// An address at her side business loses against one at her employer, and never names the employer's domain.
+found = await lookup({ ...jane, lastName: "D." }, {
+  "/find-email/person": amf("jane@pottery.com", "Jane's Pottery"), "/people/match": apollo("jdoe@acme.com", "verified"),
+  check: { "jdoe@acme.com": "risky" },
+});
+assert.deepEqual([found.email, found.source, found.verify, found.firmo.companyDomain, found.finders], ["jdoe@acme.com", "apollo", "unknown", "acme.com", 2]);
+found = await lookup({ ...jane, lastName: "D." }, {
+  "/find-email/person": amf("jane@pottery.com", "Jane's Pottery"), "/people/match": { person: null },
+});
+assert.deepEqual([found.email, found.firmo.companyDomain], ["jane@pottery.com", ""]);
+// Data Legion's address is checked; an invalid one is dropped and the search goes on.
+const legion = (email, url) => ({ matches: [{ person: { work_email: email, company_name: "Acme", linkedin_url: url } }] });
+const none = { email_status: "not_found", valid_email: null };
+found = await lookup(jane, { "/find-email/person": none, "/person/work-email": legion("jane@acme.com", "linkedin.com/in/jane"), check: { "jane@acme.com": "valid" } });
+assert.deepEqual([found.email, found.source, found.verify, found.finders], ["jane@acme.com", "datalegion", "ok", 2]);
+found = await lookup(jane, { "/find-email/person": none, "/person/work-email": legion("old@acme.com"), "/people/match": apollo("jane@acme.com", "verified"), check: { "old@acme.com": "invalid", "jane@acme.com": "valid" } });
+assert.deepEqual([found.email, found.source], ["jane@acme.com", "apollo"]);
+found = await lookup(jane, { "/find-email/person": none, "/person/work-email": legion("x@acme.com", "linkedin.com/in/other-jane"), "/people/match": { person: null }, "/email-finder": { data: { email: null } } });
+assert.equal(found.email, "");
+
+// A provider that is down is skipped. Only when every one of them is down does the search fail.
+const warn = console.warn;
+console.warn = () => {};
+found = await lookup(jane, { "/find-email/person": "down", "/person/work-email": legion("jane@acme.com"), check: { "jane@acme.com": "valid" } });
+assert.deepEqual([found.email, found.source], ["jane@acme.com", "datalegion"]);
+assert.match(found.tried.anymailfinder.error, /503/);
+await assert.rejects(() => lookup({ ...jane, companySite: "acme.com" }, { "/find-email/person": "down", "/person/work-email": "down", "/people/match": "down", "/email-finder": "down" }), ToolTransientError);
+// The spending limit stops the search instead.
+await assert.rejects(() => enrichPeople([{ urn: "x", data: jane }], "k", { usd: 0, budget: new Budget(0.01) }, async () => {}), /spending limit/);
+forgetHealth();
+console.warn = warn;
 
 const person = (urn, comment) => ({
   urn, name: urn, headline: "CEO", profileUrl: `https://www.linkedin.com/in/${urn}`,
@@ -104,10 +153,10 @@ async function job(postId) {
     { id: "ACoAA102a", firstName: "Ada", lastName: "L", headline: "CEO" },
     { id: "ACoAA102b", firstName: "Bea", lastName: "Lee", headline: "VP" },
   ];
-  await applyProfileBatch(j.id, second[0], items);
-  await applyProfileBatch(j.id, second[0], items);
+  await applyProfileBatch(j.id, second[0], items, 0.012);
+  await applyProfileBatch(j.id, second[0], items, 0.012);
   const { rows: [credits] } = await db.pool.query("SELECT credits FROM jobs WHERE id = $1", [j.id]);
-  assert.ok(Math.abs(Number(credits.credits) - (1 + 2 * 0.414)) < 1e-6);
+  assert.ok(Math.abs(Number(credits.credits) - (1 + 0.012)) < 1e-6);
   const { rows: [open] } = await db.pool.query(
     "SELECT count(*)::int n FROM profile_batches WHERE job_id = $1 AND NOT done", [j.id]);
   assert.equal(open.n, 0);
@@ -230,12 +279,12 @@ async function job(postId) {
   assert.equal(jobs[0].status, "failed");
 }
 
-// A failed profile lane does not start the remaining batches, and in-flight work finishes first.
+// After a failure no further lookup starts, and in-flight work finishes first.
 {
   let started = 0;
   let release = () => {};
   const gate = new Promise<void>((resolve) => { release = resolve; });
-  const running = runLanes([1, 2, 3, 4], 2, async (n) => {
+  const running = lanes([1, 2, 3, 4], 2, async (n) => {
     started++;
     if (n === 1) throw new Error("lane failed");
     await gate;

@@ -1,12 +1,14 @@
-import { coreEnv, numberEnv, projectSlug } from "./config";
+import { coreEnv, numberEnv } from "./config";
 import { agentPrompt } from "./prompt";
 import { pool, listPeople, insertManualJob, retryJob, HttpError, type JobRow } from "./store";
-import { RATES, emailWaterfall } from "./worker";
+import { RATES, emailWaterfall, jobsWaiting, ENGAGEMENT_CAP } from "./worker";
+import { defaultLimit } from "./tools";
 import { checkProfile, parseUsername, type TrackedProfile } from "./tracker";
 import { parsePostUrl, toCsv } from "./parse";
 import { personRow, COLUMNS } from "./rows";
 
-const DEFAULT_MAX = () => numberEnv(coreEnv().MAX_PROFILES_PER_JOB, 1000);
+const MOST_PEOPLE = 2 * ENGAGEMENT_CAP; // everyone who can come out of one post
+const DEFAULT_MAX = () => numberEnv(coreEnv().MAX_PROFILES_PER_JOB, 50);
 
 function json(code: number, body: unknown): Response {
   return Response.json(body, { status: code, headers: { "cache-control": "no-store", "x-robots-tag": "noindex, nofollow" } });
@@ -28,7 +30,7 @@ function jobOut(j: JobRow) {
     id: j.id, postUrl: j.post_url, postId: j.post_id, status: j.status, stage: j.stage, error: j.error,
     engagements: j.engagements, uniquePeople: j.unique_people, profiles: j.profiles, emails: j.emails,
     totalReactions: j.total_reactions, totalComments: j.total_comments, maxProfiles: j.max_profiles,
-    credits: Number(j.credits), createdAt: j.created_at, startedAt: j.started_at, finishedAt: j.finished_at,
+    usd: Number(j.credits), maxUsd: j.max_usd == null ? null : Number(j.max_usd), createdAt: j.created_at, startedAt: j.started_at, finishedAt: j.finished_at,
     source: j.source, trackedId: j.tracked_id, newPeople: j.new_people, verified: j.verified,
   };
 }
@@ -77,6 +79,9 @@ function asBody(body: unknown): Record<string, unknown> {
   return body && typeof body === "object" ? body as Record<string, unknown> : {};
 }
 
+/** A spending limit from a request: null when it is left out, NaN when it is not an amount. */
+const dollars = (v: unknown): number | null => (v == null || v === "" ? null : Number(v) > 0 ? Number(v) : NaN);
+
 async function route(method: string, url: URL, body: unknown): Promise<Response> {
   const p = url.pathname;
   const m = p.match(/^\/api\/jobs\/(\d+)(\/[a-z.]+)?$/);
@@ -84,6 +89,8 @@ async function route(method: string, url: URL, body: unknown): Promise<Response>
   const input = asBody(body);
 
   if (p === "/health" || p === "/api/health") return json(200, { ok: true });
+
+  if (p === "/api/busy") return json(200, { busy: checking.size > 0 || await jobsWaiting() });
 
   if (method === "GET" && p === "/api/stats") {
     const { rows } = await pool.query<Record<string, number>>(`SELECT
@@ -95,9 +102,8 @@ async function route(method: string, url: URL, body: unknown): Promise<Response>
       (SELECT count(*) FROM people WHERE created_at > now() - interval '1 day')::int new1,
       (SELECT count(*) FROM people WHERE created_at > now() - interval '7 days')::int new7,
       (SELECT count(*) FROM tracked_profiles WHERE active)::int tracked,
-      (SELECT COALESCE(sum(credits),0) FROM jobs)::float credits`);
-    const slug = projectSlug();
-    return json(200, { ...rows[0], rates: RATES, waterfall: emailWaterfall(), defaultMaxProfiles: DEFAULT_MAX(), slug, agentPrompt: agentPrompt(slug) });
+      (SELECT COALESCE(sum(credits),0) FROM jobs)::float usd`);
+    return json(200, { ...rows[0], rates: RATES, waterfall: emailWaterfall(), defaultMaxProfiles: DEFAULT_MAX(), engagementCap: ENGAGEMENT_CAP, defaultMaxUsd: defaultLimit(DEFAULT_MAX()), agentPrompt: agentPrompt(url.origin) });
   }
 
   if (method === "GET" && p === "/api/jobs") {
@@ -109,9 +115,11 @@ async function route(method: string, url: URL, body: unknown): Promise<Response>
     const post = parsePostUrl(input.url);
     if (!post) return json(400, { error: "That does not look like a LinkedIn post URL. Use a linkedin.com/posts/… or feed/update/… link." });
     const requested = Number(input.maxProfiles);
-    const max = Math.max(0, Math.min(10_000, Number.isFinite(requested) ? requested : DEFAULT_MAX()));
+    const max = Math.max(0, Math.min(MOST_PEOPLE, Number.isFinite(requested) ? requested : DEFAULT_MAX()));
+    const maxUsd = dollars(input.maxUsd);
+    if (Number.isNaN(maxUsd)) return json(400, { error: "maxUsd must be an amount in US dollars, for example 1.5." });
     try {
-      return json(201, jobOut(await insertManualJob(post.url, post.postId, max)));
+      return json(201, jobOut(await insertManualJob(post.url, post.postId, max, maxUsd)));
     } catch (e) {
       if (e instanceof HttpError && e.statusCode === 409) return json(409, { error: e.message });
       throw e;
@@ -128,8 +136,10 @@ async function route(method: string, url: URL, body: unknown): Promise<Response>
     if (method === "GET" && sub === "/people") return json(200, (await listPeople(id)).map(personRow));
     if (method === "GET" && sub === "/export.csv") return csv(`post-engagers-${j.post_id}.csv`, (await listPeople(id)).map(personRow));
     if (method === "POST" && sub === "/retry") {
+      const maxUsd = dollars(input.maxUsd);
+      if (Number.isNaN(maxUsd)) return json(400, { error: "maxUsd must be an amount in US dollars, for example 1.5." });
       try {
-        const r = await retryJob(id);
+        const r = await retryJob(id, maxUsd);
         if (!r) return json(404, { error: "No such job" });
         return json(200, jobOut(r));
       } catch (e) {
@@ -155,7 +165,7 @@ async function route(method: string, url: URL, body: unknown): Promise<Response>
     const username = parseUsername(String(input.url || ""));
     if (!username) return json(400, { error: "Use a LinkedIn profile URL like linkedin.com/in/<name>, or the username." });
     const backfill = Math.max(0, Math.min(90, Number(input.backfillDays ?? 7)));
-    const max = Math.max(0, Math.min(10_000, Number(input.maxProfiles ?? DEFAULT_MAX())));
+    const max = Math.max(0, Math.min(MOST_PEOPLE, Number(input.maxProfiles ?? DEFAULT_MAX())));
     const { rows } = await pool.query<TrackedProfile>(
       `INSERT INTO tracked_profiles (username, backfill_days, max_profiles) VALUES ($1,$2,$3)
        ON CONFLICT (username) DO UPDATE SET active = true, backfill_days = EXCLUDED.backfill_days, max_profiles = EXCLUDED.max_profiles

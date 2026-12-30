@@ -1,179 +1,104 @@
 ---
 name: ad-spy
-description: "When the user wants to track competitors' ads, or asks what ads a rival is running, which hooks and angles they test, where their ads send traffic, or where their own messaging has gaps: a Foreplay-style ad spy, competitor ad research, an ad swipe file, positioning gaps. Deploys a hosted Ad Spy app on Graphed that pulls Meta, Google and LinkedIn ads every day, has Gemini watch, transcribe and tag each creative, screenshots and grades every landing page the ads point to, and maps what buyers say on Reddit, YouTube, LinkedIn and review sites against what competitor ads say, with ad ideas for each open gap. By default ask for the user's website and 2-4 competitors and set both up from the terminal. To make the ads, see static-ads or ugc-studio. Also /graphed:ad-spy."
+description: "When the user wants to track competitors' ads, or asks what ads a rival is running, which hooks and angles they test, where their ads send traffic, or where their own messaging has gaps: a Foreplay-style ad spy, competitor ad research, an ad swipe file, positioning gaps. Deploys a hosted Ad Spy app on the user's own Cloudflare account that pulls Meta, Google and LinkedIn ads every day, has a model watch, transcribe and tag each creative, screenshots and grades every landing page the ads point to, and maps what buyers say on Reddit, YouTube, LinkedIn and review sites against what competitor ads say, with ad ideas for each open gap. By default ask for the user's website and 2-4 competitors and set both up from the terminal. Paid through Monid and Cloudflare AI Gateway: say the cost and get a yes first. To make the ads, see static-ads or ai-ad-studio."
 argument-hint: "[your website] [competitor, competitor, …]"
 ---
 
 # Ad Spy
 
-A small web app the user deploys to their own Graphed project. Most ad spy tools only help you
-copy. This one also shows what nobody in the category is saying yet.
+A small web app on the user's own Cloudflare account: one Next.js container, Postgres, and an R2 bucket for the media.
+Most ad spy tools only help you copy. This one also shows what nobody in the category is saying yet.
 
-- **Ad library:** track a competitor. Every morning a cron job pulls its net-new ads from the
-  Meta (Facebook + Instagram), Google (Ads Transparency) and LinkedIn ad libraries, copies
-  every image and video into project object storage (ad CDN links expire), and queues each ad
-  for Gemini 3.5 Flash. Gemini watches the video with sound or looks at the images, reads the
-  copy, and writes typed columns: transcript, on-screen text, hook, hook type, angle, offer,
-  creative style, audience, emotions, pain points, benefits, tags. The grid shows a small
-  thumbnail per creative (ffmpeg, made at pull time), 24 cards at a time with more loading as
-  you scroll, so a brand with hundreds of video ads opens in under a second.
-- **Landing pages:** every link in a competitor ad becomes one landing page per brand (tracking
-  parameters stripped, so 40 ads to the same page are one row). Each page gets a full-page
-  screenshot and its text, and Gemini grades it: page type, hero headline, main CTA and what it
-  asks for, offer, form, social proof, sections top to bottom, a 0-100 conversion score, and a
-  0-100 message match (does the page keep the ad's promise). **Write takeaways** has Claude read
-  every page at once: patterns, standout pages, white space no competitor covers, and a
-  playbook for the user's own pages.
-- **Positioning gaps (home page):** the user pastes their business URL once. The app reads the
-  site, collects what buyers say about the problem (Reddit threads and comments, YouTube
-  comments, LinkedIn and Threads posts, Exa web pages), builds a persona × pain / desired
-  outcome matrix from those comments, then tags every comment and every competitor ad into its
-  cells. The heat map shows demand (customers) against coverage (competitor ads). A cell that
-  is loud with customers and quiet in the ads is an opening. Click it for the customer quotes,
-  the competitor ads in it, and **Write ad concepts** (3 concepts in the customers' own words
-  that avoid what competitors already say).
-- **No chat in the app.** The user's coding agent queries the database with
-  `node cli.mjs sql "<select …>"`. **Ask your agent** in the sidebar copies that prompt with the
-  table list.
+- **Ad library:** track a competitor. Every morning a cron job pulls its net-new ads from the Meta (Facebook +
+  Instagram), Google (Ads Transparency) and LinkedIn ad libraries, copies every image and video into the bucket (ad CDN
+  links expire), and queues each ad for a model. Gemini watches a video with its sound, Claude Haiku looks at images; both
+  read the copy and fill typed columns: transcript, on-screen text, hook, hook type, angle, offer, creative style,
+  audience, emotions, pain points, benefits, tags. The grid shows a small thumbnail per creative (ffmpeg, made at pull
+  time), 24 cards at a time with more loading as you scroll.
+- **Landing pages:** every link in a competitor ad becomes one landing page per brand (tracking parameters stripped, so 40
+  ads to the same page are one row). Each page gets a full-page screenshot and its text, and Gemini grades it: page type,
+  hero headline, main CTA and what it asks for, offer, form, social proof, sections top to bottom, a 0-100 conversion
+  score, and a 0-100 message match (does the page keep the ad's promise). **Write takeaways** has Claude read every page
+  at once: patterns, standout pages, white space no competitor covers, and a playbook for the user's own pages.
+- **Positioning gaps (home page):** the user pastes their business URL once. The app reads the site, collects what buyers
+  say about the problem (Reddit threads and comments, YouTube comments, LinkedIn and Threads posts, web pages), builds a
+  persona × pain / desired outcome matrix from those comments, then tags every comment and every competitor ad into its
+  cells. The heat map shows demand (customers) against coverage (competitor ads). A cell that is loud with customers and
+  quiet in the ads is an opening. Click it for the customer quotes, the competitor ads in it, and **Write ad concepts**
+  (3 concepts in the customers' own words that avoid what competitors already say).
+- **No chat in the app.** The user's coding agent queries the database through a read-only SQL route. **Ask your agent** in
+  the sidebar copies that prompt with the table list.
 
-The app sits behind the Graphed login, so the user's teammates on that account can open it.
-Every vendor call is a Graphed Tool or the Graphed OpenRouter proxy, billed to the project's
-Graphed credits. There are no vendor keys.
+`<skill-dir>` is this skill's own directory and `<repo>` is the root of the skills repository. The base that every web app
+shares is in `<repo>/shared/web`; its [README](../../shared/web/README.md) explains `app.mjs` and `app.json`.
 
-Use this skill's own directory. When the skill loads, that directory is the "Base directory
-for this skill". Below, `<skill-dir>` means that path.
+## Deploy
 
-```
-<skill-dir>/
-  app/                         the deployable app (copied into the user's project folder on deploy)
-    packages/core              schema, ad library adapters, pull, thumbnails, Gemini analysis, landing pages, research, gaps, JSON API
-    packages/dashboard         Next.js UI at / (React app in components/spy), /api and /m (media) routes
-    cli.mjs                    daily job, pull, pages, research, gaps, thumbs, sql (run with graphed exec)
-    smoke.mjs                  read-only smoke test inside the deployed image
-    graphed.yaml               service, release migration, daily-pull cron (6am America/Denver)
-  scripts/deploy.sh            copy app/ into a folder, install, test, graphed deploy
-```
-
-## Before you start
-
-1. If `graphed` is not on PATH, stop and ask the user to install it (`npm i -g @graphed-inc/cli`)
-   and run `graphed login`. Node 20+ must be on PATH.
-2. Ask which Graphed account to deploy to (`graphed --format json accounts list`). Ask for a
-   project slug. The default is `ad-spy`. Check that the slug is free with
-   `graphed --format json projects list --account <account_id>`.
-3. Read the tool contracts once. Do not swap in other tools.
-
-   ```sh
-   graphed tools catalog detail scrapecreators:v1/facebook/adLibrary/search/companies
-   graphed tools catalog detail scrapecreators:v1/facebook/adLibrary/company/ads
-   graphed tools catalog detail scrapecreators:v1/google/adLibrary/advertisers/search
-   graphed tools catalog detail scrapecreators:v1/google/company/ads
-   graphed tools catalog detail scrapecreators:v1/google/ad
-   graphed tools catalog detail scrapecreators:v1/linkedin/ads/search
-   graphed tools catalog detail scrapecreators:v1/reddit/search
-   graphed tools catalog detail scrapecreators:v1/reddit/post/comments
-   graphed tools catalog detail scrapecreators:v1/youtube/search
-   graphed tools catalog detail scrapecreators:v1/youtube/video/comments
-   graphed tools catalog detail scrapecreators:v1/linkedin/search/posts
-   graphed tools catalog detail scrapecreators:v1/threads/search
-   graphed tools catalog detail exa:search
-   graphed tools catalog detail serper:scrape
-   graphed tools catalog detail apify:apify~screenshot-url
-   ```
-
-4. Tell the user what it costs (table below). Deploy only after they say yes.
-
-## 1. Deploy
+Check that Node 22.13+ and Docker run, and that wrangler can reach the account (`npx wrangler whoami`). R2 must be turned on
+once in the Cloudflare dashboard; the first deploy makes the bucket. Then follow "First deploy of an app" in the
+[README](../../shared/web/README.md#first-deploy-of-an-app). In short:
 
 ```sh
-bash <skill-dir>/scripts/deploy.sh --account <account_id> [--slug ad-spy] [--name "Ad Spy"] [--dir apps/<slug>]
+APP=<skill-dir>/app; RUN="node <repo>/shared/web/app.mjs"
+$RUN test $APP                                     # offline and free
+$RUN deploy $APP --dry-run
+$RUN deploy $APP                                   # after the user's yes
+printf %s "$DATABASE_URL" | $RUN secret $APP DATABASE_URL
+printf %s "$MONID_API_KEY" | $RUN secret $APP MONID_API_KEY
+printf %s "$AI_GATEWAY_TOKEN" | $RUN secret $APP AI_GATEWAY_TOKEN
 ```
 
-The script copies `app/` into `apps/<slug>/` in the current directory, runs `npm install` and
-`npm test`, and deploys. It prints the service URL. A `--dry-run` flag validates the manifest
-without deploying. The cloud build runs `npm run db:migrate` before the Next server starts.
-The page at `/` is the app. Health is `GET /api/health`. The image installs ffmpeg for the grid
-thumbnails; without it (plain `node` on a machine with no ffmpeg) the grid shows the original
-files instead.
+Never print a secret or write it into a file. Turn on Cloudflare Access for the Worker; until then it answers 403. Do not
+add `publicPaths`: the app has no login of its own. The server migrates the database when it starts. Running `deploy`
+again is an update; brands, ads, files and markets stay.
 
-- Running it again is an update. Code is copied again from `<skill-dir>/app/`. The folder's
-  `.graphed.json` and `.git` stay: `graphed deploy` pushes that repo. The cloud Postgres and
-  object storage keep every brand, ad, file and market.
-- To change the app, edit `<skill-dir>/app/` and deploy again. Edits made only in
-  `apps/<slug>/` are overwritten.
-- Never add `public.paths` to the manifest. The app has no auth of its own; the Graphed
-  gateway is its login.
+## Set it up
 
-Prove the deploy before you hand it over:
+Do this from the terminal, with the Access service token in `CF_ACCESS_CLIENT_ID` and `CF_ACCESS_CLIENT_SECRET`. The page
+is how the user looks at the results afterward. Unless the user already gave them, ask two things: their website, and 2-4
+competitors (names or websites). Say the cost (table below) and get a yes.
 
 ```sh
-graphed exec --project <slug> --account <account_id> -- node smoke.mjs
-```
-
-It exits 0 and ends with `SMOKE ALL PASS`. It starts a second copy of the server with the
-worker off, calls the read endpoints (state, ads, a stored media file, gaps, landing pages,
-agent prompt), and writes nothing.
-
-## 2. Set it up
-
-Do this from the terminal. The page is how the user looks at the results afterward.
-
-Unless the user already gave them, ask two things: their website, and 2-4 competitors (names
-or websites). Then run both steps. `graphed exec` runs inside the deployed app; each stdout
-line is prefixed with `[runtime …] `.
-
-```sh
-E="graphed exec --project <slug> --account <account_id> --"
+URL=https://<app>; $RUN call $URL/api/health; $RUN call $URL/api/state
 ```
 
 ### Competitors
 
-Look each competitor up in all three ad libraries (3 calls, ≈0.65 credits), pick the right
-Meta page, Google domain or advertiser id, and LinkedIn company id from the output, then add
-it with a small cap for the first pull:
+Look each competitor up in all three ad libraries, pick the right Meta page, Google domain or advertiser id, and LinkedIn
+company id from the answer, then add it with a small cap for the first pull:
 
 ```sh
-$E node cli.mjs find "<name or domain>"
-$E node cli.mjs add "<Name>" --fb <page_id> --google <domain> --linkedin <company_id> --max 20
-$E node cli.mjs pull <brand id|name>
+$RUN call $URL/api/brands/find '{"query":"<name or domain>"}'
+$RUN call $URL/api/brands '{"name":"<Name>","fbPageId":"<id>","googleDomain":"<domain>","linkedinCompanyId":"<id>","maxAds":20}'
 ```
 
-Leave out a platform the brand does not advertise on. `--google-id <AR…>` takes an advertiser
-id instead of a domain. `pull` lists the ads, stores the media and a grid thumbnail, and analyzes every new ad
-before it returns. The web worker then links each ad to its landing page and analyzes new
-pages, 4 at a time (≈2-3 minutes each, most of it the screenshot). The web worker also analyzes anything still queued. Raise the cap
-(`max_ads`, per platform per pull; default 150) only after the user agrees.
+Leave out a platform the brand does not advertise on. `googleAdvertiserId` (AR…) takes the place of the domain. Adding a
+brand starts its first pull; `$RUN call $URL/api/brands/<id>` shows each library's result, cost and error. The web worker
+then analyzes the ads, links each one to its landing page and analyzes new pages, 4 at a time. Raise the cap only after the
+user agrees: `$RUN call $URL/api/brands/<id> PATCH '{"maxAds":150}'` (per platform per pull; 150 is the default).
 
 ### Positioning gaps
 
 ```sh
-$E node cli.mjs research <their website>
-$E node cli.mjs gaps
+$RUN call $URL/api/market '{"url":"<their website>"}'
+$RUN call $URL/api/market       # stage, progress, cost
+$RUN call $URL/api/gaps         # the matrix, with the top openings under "gaps"
 ```
 
-`research` runs 5 stages and resumes where it stopped: `site` (read the URL, plan queries,
-name 4-8 competitors) → `collect` (≈60 tool calls, ≈3 minutes) → `matrix` (4-6 buyer personas
-× 6-9 pains + 5-8 desired outcomes) → `tag_voices` → `tag_ads`. `gaps` prints the top openings:
-persona × theme, how many customers say it, how many competitor ads do. The UI can start the
-same run: the home page asks for the website when no market exists.
-
-Reply with the app URL, the brands and ad counts, the matrix size, and the top 3 gaps with one
-customer quote each.
+The research runs 5 stages and resumes where it stopped: `site` (read the URL, plan queries, name 4-8 competitors) →
+`collect` → `matrix` (4-6 buyer personas × 6-9 pains + 5-8 desired outcomes) → `tag_voices` → `tag_ads`. The UI can start
+the same run: the home page asks for the website when no market exists. `$RUN call $URL/api/market/rerun '{"from":"matrix"}'`
+starts again from a stage.
 
 ### Landing pages
 
-Nothing to set up: pages are found from the ads. After the first pulls, check them and write
-the takeaways once most pages are done:
+Nothing to set up: pages are found from the ads. `$RUN call $URL/api/pages` lists them. Once most are done,
+`$RUN call $URL/api/pages/report POST` writes the market takeaways.
 
-```sh
-$E node cli.mjs pages                  # link ads to pages; table of every page with status, type, score, match, ads
-$E node cli.mjs pages --run --limit 5  # analyze queued pages now instead of waiting for the worker
-$E node cli.mjs pages-report           # market takeaways across every analyzed page (Claude Sonnet)
-```
+Reply with the app URL, the brands and ad counts, the matrix size, the top 3 gaps with one customer quote each, and the top
+3 takeaways (pattern, white space, playbook line).
 
-Add the top 3 takeaways (pattern, white space, playbook line) to the reply.
-
-## 3. Use it
+## Use it
 
 In the app:
 
@@ -197,56 +122,61 @@ In the app:
   screenshot and the Analysis, Sections, Ads and Page text tabs.
 - **Ask your agent** copies the database prompt for Claude Code or Cursor.
 
-From the terminal:
+From the terminal, on the deployed app:
 
 ```sh
-$E node cli.mjs status                         # brands, ad counts, analysis queue, credits, last pulls
-$E node cli.mjs daily                          # what the cron runs: pull all, analyze, map into the matrix
-$E node cli.mjs analyze                        # drain the analysis queue
-$E node cli.mjs pages [--run] [--retry]        # landing pages: status table; --run analyzes queued pages, --retry requeues failed ones
-$E node cli.mjs pages-report                   # write the landing page market takeaways
-$E node cli.mjs thumbs [--brand <id>]          # grid thumbnails for ads stored before thumbnails existed (free)
-$E node cli.mjs research --from matrix         # rebuild the matrix from the same comments (also collect, tag_ads)
-$E node cli.mjs sql "select hook, days_running from ads where is_active order by days_running desc limit 10"
-$E node cli.mjs sql "<select …>" --key out/result.json
-graphed storage download out/result.json . --project <slug> --account <account_id>
-graphed jobs run daily-pull --project <slug> --account <account_id>
+$RUN call $URL/api/pull-all POST                    # what the daily job does first
+$RUN call $URL/api/reanalyze-errors POST            # queue failed ads again; /api/pages/retry POST for pages
+$RUN call $URL/api/sql '{"sql":"select hook, days_running from ads where is_active order by days_running desc limit 10"}'
 ```
 
-`sql` runs one read-only transaction and refuses anything but SELECT / WITH. The exec log
-stream sometimes drops output: when a command prints nothing, add `--key` and download the
-file.
+`/api/sql` runs one SELECT in a transaction that cannot write, for at most 20 seconds. On a machine that has the app's
+`DATABASE_URL`, `node cli.mjs` in the app folder lists more commands: `status`, `pull`, `pages`, `research`, `gaps`, `sql`,
+`export-market`, `import-market`.
 
-## Cost (1 credit = 1¢)
+## Cost (say it before the first pull)
 
-Measured on live runs, Nov-Dec 2026.
+US dollars. Library, screenshot and search prices are Monid's list prices of 2026-12-29. Model costs are worked out from
+the token prices and have not been compared with a real run yet.
 
-| Step | Graphed tool | Credits |
-| --- | --- | --- |
-| Ad library page (Meta 30 ads, Google 40, LinkedIn 10) | `scrapecreators:v1/{facebook,google,linkedin}/…` | 0.22 / call |
-| Google ad detail (copy, YouTube link, impressions), new ads only | `scrapecreators:v1/google/ad` | 0.22 / ad |
-| Gemini on a text or image ad | `google/gemini-3.5-flash` (OpenRouter proxy) | ≈1.4–1.7 / ad |
-| Gemini on a carousel | `google/gemini-3.5-flash` | ≈2 / ad |
-| Gemini on a video (inline MP4 or YouTube link) | `google/gemini-3.5-flash` | ≈3.3 / ad (long videos more) |
-| Landing page: full-page screenshot + text + Gemini read | `apify:apify~screenshot-url`, `serper:scrape`, Gemini | ≈4.2 / page |
-| Landing page market takeaways | Claude Sonnet | ≈11 / write-up |
-| Gaps research (site + ≈60 searches + matrix + tagging) | ScrapeCreators, Exa, Serper, Claude Sonnet, Gemini | ≈40 / run |
-| Rebuild the matrix from the same comments | Claude Sonnet + Gemini | ≈8 |
-| Map 50 new ads into the matrix | Gemini | ≈1 |
-| One set of 3 ad concepts | Claude Sonnet | ≈3 |
+| Step | US dollars |
+| --- | --- |
+| Ad library page (Meta 30 ads, Google 40, LinkedIn 10) | 0.002 |
+| Google ad detail (copy, YouTube link, impressions), new ads only | 0.002 an ad |
+| Look a brand up in all three libraries | 0.006 |
+| Read an image or text ad (Claude Haiku) | about 0.001 |
+| Watch a video ad (Gemini 3.8 Flash), 30 seconds | about 0.02 |
+| Landing page: screenshot, text, grade | about 0.02 |
+| Landing page market takeaways (Claude Sonnet) | about 0.10 |
+| Gaps research (site, about 60 searches, matrix, tagging) | about 0.30 |
+| One set of 3 ad concepts | about 0.03 |
 
-A first pull of 20 ads per platform for one brand is about 150 credits with Gemini 3.5 Flash,
-plus ≈4 per landing page those ads point to (most brands send ads to 5-20 pages; a page is
-analyzed once, not per ad). Thumbnails are free (ffmpeg in the app). A quiet daily pull is
-about 1 credit per brand. Meta is listed in full every day (only ACTIVE ads are listed, so a
-missing ad means it stopped); Google and LinkedIn stop at the first page with nothing new.
+A first pull of 20 ads per platform for one brand is about $0.50 to $1, most of it for watching the videos, plus the landing
+pages. A quiet day is about 1 cent per brand. Meta is listed in full every day (only running ads are listed, so a missing ad
+means it stopped); Google and LinkedIn stop at the first page with nothing new.
 
-Models: `VISION_MODEL` (default `google/gemini-3.5-flash`) and `WRITER_MODEL` (default
-`anthropic/claude-sonnet-5.5`). `google/gemini-2.5-flash` is gone from OpenRouter (404). Gemini
-3.5 Flash is a thinking model, so it costs several times what 2.5 did; `google/gemini-3-flash-preview`
-also works and costs less. To change one, add it under `services.web.env` (and
-`jobs.daily-pull.env`) in `<skill-dir>/app/graphed.yaml`, run
-`graphed secrets set <NAME> --project <slug> --account <account_id>`, and deploy again.
+Limits that hold with every backup included, set in `vars` of `app.json`:
+
+- `PULL_BUDGET_USD` (0.50): one ad library of one brand, one pull.
+- `RESEARCH_BUDGET_USD` (2): one market research run.
+- `DAILY_BUDGET_USD` (5): pulls, ad and page analysis, and reports together in 24 hours. When it is reached, waiting ads
+  stay in the queue and go on later; the sidebar says so. Research and ad concepts have their own limits.
+
+## Backups
+
+Every step moves on to the next source by itself when one is down, too slow, or answers something unusable.
+
+| Step | Sources, in order |
+| --- | --- |
+| Meta ads | ScrapeCreators, AnyAPI, an Apify actor |
+| Google ads / one ad's details | ScrapeCreators, EveryInfra, DataForSEO / ScrapeCreators, EveryInfra, AnyAPI |
+| LinkedIn ads | ScrapeCreators, AnyAPI, EveryInfra |
+| Page screenshot / page text | LiteScrape, MrScraper, Context.dev, DataForSEO / LiteScrape, Keenable |
+| Reddit, YouTube | a free tool (200 calls a day), then ScrapeCreators; LiteScrape for Reddit comments |
+| LinkedIn and Threads posts | AnyAPI, ScrapeCreators |
+| Web pages | Exa, then the shared web search and page reader |
+| Watching a video | Gemini 3.8 Flash, Gemini 3.5 Flash, then six still frames for Claude Haiku |
+| Reading, tagging / writing | Claude Haiku, GPT-6 Luna, Gemini / Claude Sonnet, Gemini 3.5 Flash, Claude Opus |
 
 ## How the gap score works
 
@@ -256,40 +186,38 @@ and little demand is marked CROWDED. Openings need at least 2 customer comments.
 be buyers: comments from non-buyers (workers worried about their jobs, vendors, students) are
 skipped.
 
-## Tool quirks (handled in the code)
+## Rules the app follows (do not undo them)
 
-- **Storage presigned URLs** over 1 hour are rejected by the Graphed gateway. The UI uses
-  `/m/<key>`. Grid thumbnails and brand logos are streamed by the app with a one-year immutable
-  cache (keys never change content). Originals and videos 302 to a presigned URL whose signing
-  time is rounded down to a 30-minute window, so the same file gets the same URL and the
-  browser cache keeps it.
-- **Grid thumbnails** are a 480px JPEG per creative (`<key>-t.jpg`: the image, the video
-  poster, or a frame at 0.5 s), stored with `thumb`, `w`, `h` in `ads.media`. Ads stored before
-  this release get them with `node cli.mjs thumbs`.
-- **Ad links carry tracking.** Landing page URLs drop `utm_*`, `fbclid`, `gclid`, `li_fat_id`,
-  `hsa_*`, unfilled `{{ad.id}}` macros and the like, unwrap `l.facebook.com/l.php?u=`, and skip
-  social, app store and link-shortener hosts. Lead-form ads have no link and no page.
-- **The Apify screenshot store** answers 502 now and then; the download retries 4 times. If the
-  screenshot still fails, the page is analyzed from its text alone.
-- **Gemini (AI Studio) caps a request at 20 MB.** Videos go inline as base64 (×1.33), so the
-  inline limit is 14 MB. A bigger Meta video also stores its SD file for analysis.
-- **Google video ads are YouTube links.** Gemini takes them directly. Long or private ones fail
-  upstream; the ad is then analyzed from its thumbnail and copy, and `analysis.analysis_note`
-  says so.
-- **Meta DCO ads** keep their creatives in `snapshot.cards`; `{{product.name}}` placeholders are
-  skipped. Meta lists 30 ads per page and ignores smaller page sizes.
-- **Some LinkedIn video ads** have no video file in the library, only a cover image.
-- **Exa cannot read Reddit.** Reddit goes through ScrapeCreators `reddit/search` and
-  `reddit/post/comments`; Exa is used for reviews, forums and blogs with `excludeDomains`.
-- **Threads search** often returns nothing for B2B categories. The other sources cover it.
+- **An empty Meta list is checked with a second source** before every stored ad is marked as stopped. A list that broke off
+  halfway, or that no source could confirm, changes no ad's status.
+- **Page cursors belong to one source.** When a source fails in the middle of a list, the next one starts at its own first
+  page and the ads that are already there are skipped.
+- **Backup rows are turned into ScrapeCreators' field names** before they are normalized and saved in `ads.raw`, so the
+  retry of a failed download works the same whoever answered.
+- **Ad links carry tracking.** Landing page URLs drop `utm_*`, `fbclid`, `gclid`, `li_fat_id`, `hsa_*`, unfilled
+  `{{ad.id}}` macros and the like, unwrap `l.facebook.com/l.php?u=`, and skip social, app store and link-shortener hosts.
+  Lead-form ads have no link and no page.
+- **One request to Gemini holds 20 MB.** Videos go inline as base64 (×1.33), so the inline limit is 14 MB. A bigger Meta
+  video also stores its SD file for analysis.
+- **Google video ads are YouTube links.** Gemini takes them directly, the first 3 minutes. For a private one the ad is
+  analyzed from its thumbnail and copy, and `analysis.analysis_note` says so.
+- **Meta DCO ads** keep their creatives in `snapshot.cards`; `{{product.name}}` placeholders are skipped.
+- **Media keys never change content**, so `/m/<key>` is cached by the browser for a year. Grid thumbnails are a 480px JPEG
+  per creative (`<key>-t.jpg`).
+
+## Limits
+
+- Some LinkedIn video ads have no video file in the library, only a cover image. EveryInfra's LinkedIn rows have no dates.
+- Exa cannot read Reddit; Reddit has its own sources. Threads search often returns nothing for B2B categories.
+- The answers of the backup sources, and video through Cloudflare, are read by their documentation and were not seen in a
+  paid run yet.
+
+## Develop
+
+`$RUN test $APP` (offline, no paid calls). `$RUN dev $APP` runs the app on this machine with an embedded database.
+`docker run --rm <image> node smoke.mjs` checks a built image without writing anything. `app/AGENTS.md` has the code map.
 
 ## Done
 
-Reply with the app URL, the smoke test result, each brand with its ad count, and, after
-research, the matrix size and the top gaps (persona × theme, customers vs competitor ads, one
-quote). If a stage failed, say which one and show its error (`status` for pulls, the market
-`error` in `gaps` output or the home page).
-
-## About Graphed
-
-Graphed is a marketing cloud. It includes the infrastructure for an agent to do marketing: a data warehouse, data pipelines, a Postgres database, cron jobs, runtime servers, a tool catalog, custom domains, and internal app tooling.
+Reply with the app URL, each brand with its ad count and cost, and, after research, the matrix size and the top gaps
+(persona × theme, customers vs competitor ads, one quote). If a stage failed, say which one and show its error.

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { z, type ZodType } from "zod";
 
@@ -9,7 +9,7 @@ import { z, type ZodType } from "zod";
 export function projectRoot(from: string = process.cwd()): string {
   let dir = resolve(from);
   while (true) {
-    if (existsSync(join(dir, "graphed.yaml")) || existsSync(join(dir, ".env"))) return dir;
+    if (existsSync(join(dir, "app.json")) || existsSync(join(dir, ".env"))) return dir;
     const parent = dirname(dir);
     if (parent === dir) return resolve(from);
     dir = parent;
@@ -44,14 +44,8 @@ const coreEnvSchema = z.object({
   NO_WORKER: z.string().optional(),
   PORT: z.string().optional(),
   WORK_DIR: z.string().optional(),
-  LOCAL_STORAGE_DIR: z.string().optional(),
   VIDEO_LANES: z.string().optional(),
   HEAVY_LANES: z.string().optional(),
-  LLM_MODEL: z.string().optional(),
-  GRAPHED_STORAGE_ENDPOINT: z.string().optional(),
-  GRAPHED_STORAGE_ACCESS_KEY_ID: z.string().optional(),
-  GRAPHED_STORAGE_SECRET_ACCESS_KEY: z.string().optional(),
-  GRAPHED_STORAGE_BUCKET: z.string().optional(),
 });
 
 let cachedCoreEnv: z.infer<typeof coreEnvSchema> | null = null;
@@ -79,11 +73,4 @@ export function txToken(): string {
   const token = randomUUID();
   process.env.UGC_TX_TOKEN = token;
   return token;
-}
-
-export function projectSlug(from?: string): string {
-  const file = join(from ? projectRoot(from) : projectRoot(), "graphed.yaml");
-  if (!existsSync(file)) return "";
-  const match = readFileSync(file, "utf8").match(/^slug:\s*(\S+)\s*$/m);
-  return match ? match[1] : "";
 }

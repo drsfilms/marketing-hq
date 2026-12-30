@@ -4,7 +4,7 @@ import { Button } from "@/components/ui/button";
 import { useEffect, useRef, useState, type MouseEvent } from "react";
 import { api } from "./api";
 import { Icon } from "./icons";
-import { ADDW, fmtCr, isUrl, linkLabel, NUMW, ROWH, TYPE, visibleColumns } from "./model";
+import { ADDW, fmtUsd, isUrl, linkLabel, NUMW, ROWH, TYPE, visibleColumns } from "./model";
 import { useSheet } from "./provider";
 import type { CellDetail, Column, MenuEntry, Row } from "./types";
 
@@ -112,9 +112,9 @@ function Header({ column, onResize }: { column: Column; onResize: (event: MouseE
   const openRun = (event: MouseEvent) => {
     const items: MenuEntry[] = [
       { label: `Run ${column.name}` },
-      { text: "All rows", icon: "play", hint: column.perRow ? `≈${fmtCr(column.perRow * rows)} cr` : "free", run: () => void actions.runColumn(column, "all") },
+      { text: "All rows", icon: "play", hint: column.perRow ? `≈${fmtUsd(column.perRow * rows)}` : "free", run: () => void actions.runColumn(column, "all") },
       { text: "Empty + errors", icon: "refresh", run: () => void actions.runColumn(column, "empty") },
-      { text: "First 10 rows", icon: "play", hint: column.perRow ? `≈${fmtCr(column.perRow * Math.min(10, rows))} cr` : "", run: () => void actions.runColumn(column, "first10") },
+      { text: "First 10 rows", icon: "play", hint: column.perRow ? `≈${fmtUsd(column.perRow * Math.min(10, rows))}` : "", run: () => void actions.runColumn(column, "first10") },
     ];
     if (view.length !== rows) {
       items.push({ text: "Filtered rows only", icon: "filter", hint: `${view.length} rows`, run: () => void actions.runRows(column, view.map((row) => row.id)) });
@@ -125,7 +125,7 @@ function Header({ column, onResize }: { column: Column; onResize: (event: MouseE
     const items: MenuEntry[] = [{ label: column.name }];
     if (column.type !== "text") {
       items.push(
-        { text: "Run all rows", icon: "play", hint: column.perRow ? `≈${fmtCr(column.perRow)} cr/row` : "free", run: () => void actions.runColumn(column, "all") },
+        { text: "Run all rows", icon: "play", hint: column.perRow ? `≈${fmtUsd(column.perRow)}/row` : "free", run: () => void actions.runColumn(column, "all") },
         { text: "Run empty + errors", icon: "refresh", run: () => void actions.runColumn(column, "empty") },
         { text: "Run first 10 rows", icon: "play", run: () => void actions.runColumn(column, "first10") },
       );

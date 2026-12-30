@@ -1,5 +1,5 @@
-// Postgres. Cloud: DATABASE_URL = the project's database. Local (no DATABASE_URL): embedded PGlite
-// in ./.data/pglite, tests use PGLITE_DIR=memory. Same pattern as the Plays app.
+// Postgres. On Cloudflare: DATABASE_URL. Local (no DATABASE_URL): embedded PGlite
+// in ./.data/pglite, tests use PGLITE_DIR=memory.
 // SQL here uses `?` placeholders; they become $1, $2… below.
 import pg from "pg";
 import fs from "node:fs";
@@ -73,12 +73,12 @@ CREATE TABLE IF NOT EXISTS api_keys (
   id serial PRIMARY KEY, name text NOT NULL, hash text UNIQUE NOT NULL, hint text,
   created_at timestamptz NOT NULL DEFAULT now(), last_used timestamptz, revoked_at timestamptz);
 CREATE TABLE IF NOT EXISTS ledger (
-  id bigserial PRIMARY KEY, ws_id int, job_id int, what text, credits double precision, at timestamptz NOT NULL DEFAULT now());
+  id bigserial PRIMARY KEY, ws_id int, job_id int, what text, usd double precision, at timestamptz NOT NULL DEFAULT now());
 CREATE INDEX IF NOT EXISTS ledger_ws ON ledger(ws_id, at);
 CREATE INDEX IF NOT EXISTS ledger_job ON ledger(job_id);
 CREATE TABLE IF NOT EXISTS jobs (
   id serial PRIMARY KEY, ws_id int, kind text, payload jsonb NOT NULL DEFAULT '{}',
-  status text NOT NULL DEFAULT 'queued', note text, error text, credits double precision NOT NULL DEFAULT 0,
+  status text NOT NULL DEFAULT 'queued', note text, error text, usd double precision NOT NULL DEFAULT 0,
   created_at timestamptz NOT NULL DEFAULT now(), started_at timestamptz, heartbeat_at timestamptz, finished_at timestamptz);
 CREATE INDEX IF NOT EXISTS jobs_status ON jobs(status) WHERE status IN ('queued', 'running');
 ALTER TABLE accounts ADD COLUMN IF NOT EXISTS last_touched_at timestamptz;
@@ -136,15 +136,17 @@ export async function update(table, id, obj) {
 export const workspace = (slugOrId) => one(`SELECT * FROM workspaces WHERE slug = ? OR id = ?`, String(slugOrId), Number(slugOrId) || -1);
 export const account = (id) => one(`SELECT * FROM accounts WHERE id = ?`, Number(id));
 
-// Spend is written per call, so the UI shows a live total and budget stops are exact.
-// jobSpend: live in-process total per job, so budget guards stop at once (not after a DB poll).
-export const jobSpend = new Map();
-export async function spend({ ws_id, job_id = null, what, credits }) {
-  if (!credits) return;
-  if (job_id) jobSpend.set(job_id, (jobSpend.get(job_id) || 0) + credits);
-  await insert("ledger", { ws_id, job_id, what, credits });
+// A new workspace costs nothing by itself: the daily refresh is off. dailyBudget is in US dollars.
+export async function createWorkspace({ slug, name, website = "", notes = "" }) {
+  return insert("workspaces", { slug, name: name || website || slug, website, icp: { notes }, inbound_token: crypto.randomBytes(18).toString("base64url"),
+    settings: { daily: false, dailyBudget: 1, refreshTiers: ["A", "B"], refreshDays: 7, halfLifeDays: 30, investors: [], champions: [], weights: {}, buyerEmails: 1 } });
 }
-export const spent = async (where, ...a) => Number((await one(`SELECT COALESCE(SUM(credits),0)::float8 AS c FROM ledger WHERE ${where}`, ...a)).c);
+
+// Spend is written per call, in US dollars, so the UI shows a live total.
+export async function spend({ ws_id, job_id = null, what, usd }) {
+  if (usd) await insert("ledger", { ws_id, job_id, what, usd });
+}
+export const spent = async (where, ...a) => Number((await one(`SELECT COALESCE(SUM(usd),0)::float8 AS c FROM ledger WHERE ${where}`, ...a)).c);
 
 // Upsert one account by domain. New fields merge into company; segments are a set.
 export async function upsertAccount(ws_id, a, segment_id = null) {

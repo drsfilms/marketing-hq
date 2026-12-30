@@ -1,4 +1,4 @@
-// Postgres. In the cloud DATABASE_URL points at the project's database. Locally (no
+// Postgres. On Cloudflare DATABASE_URL points at the app's database. Locally (no
 // DATABASE_URL) an embedded PGlite database in ./.data is used, so the app and tests run with
 // no server to install.
 import pg from "pg";
@@ -39,10 +39,9 @@ export async function migrate() {
       competitors  jsonb NOT NULL DEFAULT '[]',         -- [{ name, domain, aliases: [] }]
       engines      text[] NOT NULL DEFAULT '{chatgpt,gemini,aimode,aio,copilot,perplexity,claude}',
       country      text NOT NULL DEFAULT 'US',
-      fanout       boolean NOT NULL DEFAULT false,      -- ChatGPT query fan-out (paid add-on)
       daily        boolean NOT NULL DEFAULT true,
-      gsc_schema   text, gsc_site text,
-      ga4_schema   text, ga4_property text,
+      gsc_site     text,
+      ga4_property text,
       created_at   timestamptz NOT NULL DEFAULT now()
     );
     CREATE TABLE IF NOT EXISTS topics (
@@ -74,8 +73,7 @@ export async function migrate() {
       ok          boolean NOT NULL DEFAULT true,       -- false = engine gave no answer (no AI Overview, error)
       text        text NOT NULL DEFAULT '',
       sources     jsonb NOT NULL DEFAULT '[]',          -- [{ url, domain, title, position }]
-      fanout      text[] NOT NULL DEFAULT '{}',
-      entities    text[] NOT NULL DEFAULT '{}',
+      fanout      text[] NOT NULL DEFAULT '{}',        -- the searches the assistant ran, when it says
       mentions    jsonb NOT NULL DEFAULT '[]',          -- [{ key, name, position, sentiment, why }]
       others      jsonb NOT NULL DEFAULT '[]',          -- untracked brands the answer names
       me          boolean NOT NULL DEFAULT false,
@@ -90,22 +88,22 @@ export async function migrate() {
     ALTER TABLE prompts ADD COLUMN IF NOT EXISTS volume int;          -- Google monthly searches (keyword prompts)
     ALTER TABLE prompts ADD COLUMN IF NOT EXISTS cpc double precision;
     ALTER TABLE prompts ADD COLUMN IF NOT EXISTS kd int;
-    -- Branded prompts name you ("Graphed pricing"): kept for sentiment + fact check, left out of
+    -- Branded prompts name you ("Acme pricing"): kept for sentiment + fact check, left out of
     -- visibility and share of voice (they would name you by definition).
     ALTER TABLE prompts ADD COLUMN IF NOT EXISTS branded boolean NOT NULL DEFAULT false;
     ALTER TABLE prompts ADD COLUMN IF NOT EXISTS funnel text NOT NULL DEFAULT '';   -- top | middle | bottom
     -- Schedules (Nov 2026). Recurring runs are opt-in: a new brand starts with schedule 'off'.
     --   daily  = every active prompt every day     weekly = every prompt on one weekday (0 = Sunday)
     --   rotate = 1/7 of the prompts each day, so each prompt runs once a week and the charts move daily
-    -- daily_cap = credits a scheduled or agent-started run may spend for this brand per UTC day (0 = no limit).
+    -- daily_cap = dollars a scheduled or agent-started run may spend for this brand per UTC day (0 = no limit).
     ALTER TABLE brands ADD COLUMN IF NOT EXISTS schedule text;
     UPDATE brands SET schedule = CASE WHEN daily THEN 'daily' ELSE 'off' END WHERE schedule IS NULL;
     ALTER TABLE brands ALTER COLUMN schedule SET DEFAULT 'off';
     ALTER TABLE brands ALTER COLUMN schedule SET NOT NULL;
     ALTER TABLE brands ADD COLUMN IF NOT EXISTS weekday int NOT NULL DEFAULT 1;
-    ALTER TABLE brands ADD COLUMN IF NOT EXISTS daily_cap int NOT NULL DEFAULT 200;
+    ALTER TABLE brands ADD COLUMN IF NOT EXISTS daily_cap double precision NOT NULL DEFAULT 2;
     ALTER TABLE brands ALTER COLUMN daily SET DEFAULT false;
-    -- Claude (API answers with web search) costs ~1.6 credits each: off for new brands.
+    -- Claude costs ten times as much an answer as the others: off for new brands.
     ALTER TABLE brands ALTER COLUMN engines SET DEFAULT '{chatgpt,aio,aimode,gemini,copilot,perplexity}';
     -- Bearer tokens for the MCP endpoint (/mcp). Only the hash is stored.
     CREATE TABLE IF NOT EXISTS api_tokens (
@@ -117,19 +115,6 @@ export async function migrate() {
       last_used_at timestamptz
     );
     CREATE INDEX IF NOT EXISTS answers_brand_day ON answers(brand_id, day DESC);
-    -- Every cloro batch the worker started. A restarted job waits on these runs again instead of
-    -- submitting the same tasks twice.
-    CREATE TABLE IF NOT EXISTS batches (
-      id         bigserial PRIMARY KEY,
-      job_id     bigint NOT NULL,
-      run_id     text NOT NULL,
-      items      jsonb NOT NULL,                       -- [{ prompt_id, engine }] in submit order
-      tasks      int NOT NULL,
-      status     text NOT NULL DEFAULT 'started',      -- started | done | failed
-      created_at timestamptz NOT NULL DEFAULT now(),
-      finished_at timestamptz
-    );
-    CREATE INDEX IF NOT EXISTS batches_job ON batches(job_id, status);
     CREATE TABLE IF NOT EXISTS briefs (
       id         serial PRIMARY KEY,
       brand_id   int NOT NULL REFERENCES brands(id) ON DELETE CASCADE,
@@ -140,21 +125,20 @@ export async function migrate() {
     );
     CREATE TABLE IF NOT EXISTS lookups (
       key        text PRIMARY KEY,
-      tool       text NOT NULL,
-      input      jsonb NOT NULL,
+      what       text NOT NULL,
       result     jsonb,
-      credits    double precision NOT NULL DEFAULT 0,
+      usd        double precision NOT NULL DEFAULT 0,
       fetched_at timestamptz NOT NULL DEFAULT now()
     );
-    CREATE TABLE IF NOT EXISTS credit_log (
+    CREATE TABLE IF NOT EXISTS spending (
       id         bigserial PRIMARY KEY,
       brand_id   int,
       job_id     bigint,
-      tool       text NOT NULL,
-      credits    double precision NOT NULL,
+      what       text NOT NULL,
+      usd        double precision NOT NULL,
       at         timestamptz NOT NULL DEFAULT now()
     );
-    CREATE INDEX IF NOT EXISTS credit_log_at ON credit_log(at);
+    CREATE INDEX IF NOT EXISTS spending_at ON spending(at);
     CREATE TABLE IF NOT EXISTS jobs (
       id           bigserial PRIMARY KEY,
       brand_id     int REFERENCES brands(id) ON DELETE CASCADE,
@@ -165,7 +149,7 @@ export async function migrate() {
       progress     text NOT NULL DEFAULT '',
       result       jsonb,
       error        text,
-      credits      double precision NOT NULL DEFAULT 0,
+      usd          double precision NOT NULL DEFAULT 0,
       created_at   timestamptz NOT NULL DEFAULT now(),
       started_at   timestamptz,
       finished_at  timestamptz,
@@ -199,7 +183,7 @@ async function migrateGeo() {
     ALTER TABLE answers ADD COLUMN IF NOT EXISTS confused text;                        -- the answer mixes you up with another company
     ALTER TABLE answers ADD COLUMN IF NOT EXISTS code jsonb NOT NULL DEFAULT '[]';     -- coding agents: [{ pkg, registry, version, issue }]
     ALTER TABLE answers ADD COLUMN IF NOT EXISTS country text NOT NULL DEFAULT '';
-    ALTER TABLE answers ADD COLUMN IF NOT EXISTS model text NOT NULL DEFAULT '';           -- the model that answered (API id, or cloro's)
+    ALTER TABLE answers ADD COLUMN IF NOT EXISTS model text NOT NULL DEFAULT '';           -- the model that answered (when the engine says so)
 
     -- Devtool settings: { packages: [{ registry, name, latest }], docs_url, deprecated: [{ pattern, fix }], auto_test }
     ALTER TABLE brands ADD COLUMN IF NOT EXISTS devtool jsonb NOT NULL DEFAULT '{}';
@@ -207,7 +191,7 @@ async function migrateGeo() {
     ALTER TABLE brands ADD COLUMN IF NOT EXISTS countries text[] NOT NULL DEFAULT '{}';
     ALTER TABLE brands ADD COLUMN IF NOT EXISTS consistency jsonb;
     ALTER TABLE brands ADD COLUMN IF NOT EXISTS site_weekly boolean NOT NULL DEFAULT false;
-    ALTER TABLE brands ADD COLUMN IF NOT EXISTS site_rendered boolean NOT NULL DEFAULT false;  -- weekly check also reads rendered pages (paid)                    -- descriptions across profiles
+    ALTER TABLE brands ADD COLUMN IF NOT EXISTS site_rendered boolean NOT NULL DEFAULT false;  -- weekly check also reads rendered pages (paid)
 
     -- Site checks: one row per check run (robots, crawlers, nojs, llms, index, cited, pricing, docs).
     CREATE TABLE IF NOT EXISTS site_checks (
@@ -287,7 +271,7 @@ async function migrateGeo() {
       body        text NOT NULL DEFAULT '',
       created_at  timestamptz NOT NULL DEFAULT now()
     );
-    -- Coding agents: one task (install the SDK, call the API) run by Claude Code in a sandbox.
+    -- Coding agents: one task (install the SDK, call the API) run by a coding agent in a sandbox.
     CREATE TABLE IF NOT EXISTS agent_tests (
       id          serial PRIMARY KEY,
       brand_id    int NOT NULL REFERENCES brands(id) ON DELETE CASCADE,
@@ -312,8 +296,7 @@ async function migrateGeo() {
       stuck       text NOT NULL DEFAULT '',             -- where it failed, in plain words
       check_out   text NOT NULL DEFAULT '',
       answer      text NOT NULL DEFAULT '',
-      credits     double precision NOT NULL DEFAULT 0,
-      sandbox_id  text,
+      usd         double precision NOT NULL DEFAULT 0,
       at          timestamptz NOT NULL DEFAULT now(),
       finished_at timestamptz
     );
@@ -349,19 +332,18 @@ async function migrateGeo() {
     ALTER TABLE tasks ADD COLUMN IF NOT EXISTS value_usd double precision;      -- est. revenue a month the gap costs
     ALTER TABLE tasks ADD COLUMN IF NOT EXISTS published jsonb;                 -- { via, url, at }
     -- deal_value: what one customer is worth (USD); publish: { webhook, github: { repo, branch, dir } };
-    -- alerts: { slack, webhook, rerun }; agent_env: names of project secrets the agent sandbox gets.
+    -- alerts: { slack, webhook, rerun }; agent_env: names of the app secrets the agent sandbox gets.
     ALTER TABLE brands ADD COLUMN IF NOT EXISTS deal_value double precision;
     ALTER TABLE brands ADD COLUMN IF NOT EXISTS conv_rate double precision;         -- AI visitor → customer (default 2%)
     ALTER TABLE brands ADD COLUMN IF NOT EXISTS publish jsonb NOT NULL DEFAULT '{}';
     ALTER TABLE brands ADD COLUMN IF NOT EXISTS alerts jsonb NOT NULL DEFAULT '{}';
     ALTER TABLE brands ADD COLUMN IF NOT EXISTS agent_env text[] NOT NULL DEFAULT '{}';
-    ALTER TABLE brands ADD COLUMN IF NOT EXISTS watch jsonb NOT NULL DEFAULT '{}';
+    ALTER TABLE brands ADD COLUMN IF NOT EXISTS watch jsonb NOT NULL DEFAULT '{}';                -- competitor page hashes, last models
     -- The browser tracking key: public by design (it sits in the site snippet), so it can only add conversions,
     -- never server logs (those use ingest_token, which stays private).
     ALTER TABLE brands ADD COLUMN IF NOT EXISTS track_token text;
-    -- The exact address Million Verifier checked; a send needs email = email_verified and status ok.
+    -- The exact address that was checked; a send needs email = email_verified and status ok.
     ALTER TABLE outreach ADD COLUMN IF NOT EXISTS email_verified text NOT NULL DEFAULT '';
-    ALTER TABLE agent_runs ADD COLUMN IF NOT EXISTS dir text;                     -- the run folder in the sandbox (to resume)   -- competitor page hashes, last models
     -- Signups / demos / purchases with the AI assistant that sent them (site snippet or server webhook).
     CREATE TABLE IF NOT EXISTS conversions (
       id        bigserial PRIMARY KEY,

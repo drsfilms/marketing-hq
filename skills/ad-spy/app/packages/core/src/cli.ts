@@ -1,17 +1,17 @@
 // @ts-nocheck
-// Terminal access (`graphed exec --project <slug> -- node cli.mjs …`) and the daily job.
+// Terminal access on your own machine (with DATABASE_URL for the deployed data) and the daily job.
 //   node cli.mjs daily                 pull every active brand, then analyze every new ad (cron job)
 //   node cli.mjs pull <brand id|name>  pull one brand, then analyze
 //   node cli.mjs analyze               drain the analysis queue
-//   node cli.mjs status                brands, ad counts, queue, credits
+//   node cli.mjs status                brands, ad counts, queue, cost
 //   node cli.mjs find <name|domain>    look a brand up in all three ad libraries
 //   node cli.mjs research <url>        research the user's market + build the persona matrix (--from <stage> to redo)
 //   node cli.mjs gaps                  top positioning gaps
-//   node cli.mjs sql "<select …>" [--key out/x.json]   read-only SQL (for coding agents)
+//   node cli.mjs sql "<select …>"      read-only SQL (for coding agents; a deployed app has POST /api/sql)
 //   node cli.mjs export-market <file>  write the current market (research + matrix + tags) to a JSON file
-//   node cli.mjs import-market <key>   load that JSON from project storage, then map this instance's ads into it
+//   node cli.mjs import-market <file>  load that JSON file, then map this instance's ads into it
 //   node cli.mjs pages [--run] [--limit n] [--retry]  landing pages: link ads, show status; --run analyzes queued pages
-//   node cli.mjs pages-report          write the landing page market takeaways (Sonnet)
+//   node cli.mjs pages-report          write the landing page market takeaways
 //   node cli.mjs add <name> [--fb <pageId>] [--google <domain>] [--google-id <AR…>] [--linkedin <companyId>] [--max 150]
 import { q, one, pool } from "./db/sql";
 import { migrate } from "./db/migrate";
@@ -20,9 +20,8 @@ import { drain } from "./analyze";
 import { findBrand } from "./sources";
 import { createMarket, runMarket, tagAds } from "./research";
 import { currentMarket, matrix } from "./gaps";
-import { get, put } from "./storage";
-import { withTx } from "./db/sql";
-import { writeFileSync } from "node:fs";
+import { readSql } from "./api";
+import { readFileSync, writeFileSync } from "node:fs";
 import { syncPages, drainPages, requeuePages, writeReport } from "./landing";
 
 const [cmd, ...args] = process.argv.slice(2);
@@ -44,10 +43,10 @@ async function status() {
       count(a.id) FILTER (WHERE a.analysis_status = 'done')::int analyzed,
       count(a.id) FILTER (WHERE a.analysis_status IN ('queued','running'))::int queued,
       count(a.id) FILTER (WHERE a.analysis_status = 'error')::int errors,
-      round(coalesce(sum(a.credits),0)::numeric, 2)::float ai_credits
+      round(coalesce(sum(a.usd),0)::numeric, 4)::float ai_usd
     FROM brands b LEFT JOIN ads a ON a.brand_id = b.id GROUP BY b.id ORDER BY b.id`);
   console.table(rows);
-  console.table(await q("SELECT brand_id, platform, status, seen, new_ads, round(credits::numeric,2)::float credits, error, started_at FROM pulls ORDER BY id DESC LIMIT 10"));
+  console.table(await q("SELECT brand_id, platform, status, seen, new_ads, round(usd::numeric,4)::float usd, error, started_at FROM pulls ORDER BY id DESC LIMIT 10"));
 }
 
 try {
@@ -64,7 +63,7 @@ try {
     if (args.includes("--retry")) log(`requeued ${(await requeuePages()).length} failed pages`);
     if (args.includes("--run")) log(`analyzed ${await drainPages({ log, limit: Number(flag("limit")) || Infinity })} landing pages`);
     console.table(await q(`SELECT p.id, b.name brand, left(p.url, 70) url, p.status, p.page_type, p.score, p.message_match match,
-        (SELECT count(*) FROM ads a WHERE a.landing_page_id = p.id)::int ads, round(p.credits::numeric, 2)::float credits, left(p.error, 60) error
+        (SELECT count(*) FROM ads a WHERE a.landing_page_id = p.id)::int ads, round(p.usd::numeric, 4)::float usd, left(p.error, 60) error
       FROM landing_pages p JOIN brands b ON b.id = p.brand_id ORDER BY b.name, ads DESC`));
   } else if (cmd === "pages-report") {
     const id = await writeReport({ log });
@@ -79,16 +78,7 @@ try {
     console.log(`${m.name} · ${m.status}/${m.stage} · ${r.voicesTagged} voices tagged · ${r.adsMapped} ads mapped`);
     for (const g of r.gaps) console.log(`GAP ${g.gap.toFixed(2)}  ${g.persona} × ${g.theme}  (${g.voices} voices, ${g.ads} ads)  "${g.quote?.quote || ""}"`);
   } else if (cmd === "sql") {
-    // Read-only SQL for coding agents: node cli.mjs sql "<select …>" [--key out/result.json]
-    const text = args.filter((a, i) => !a.startsWith("--") && args[i - 1] !== "--key").join(" ");
-    if (!/^\s*(select|with)\b/i.test(text)) throw new Error("only SELECT / WITH queries");
-    const rows = await withTx(async (c) => {
-      await c.query("SET TRANSACTION READ ONLY");
-      return (await c.query(text)).rows;
-    });
-    const out = JSON.stringify(rows, null, 1);
-    if (flag("key")) { await put(flag("key"), Buffer.from(out), "application/json"); log(`${rows.length} rows → ${flag("key")}`); }
-    else console.log(out);
+    console.log(JSON.stringify(await readSql(args.join(" ")), null, 1));
   } else if (cmd === "export-market") {
     const m = await currentMarket();
     const dump = {
@@ -102,12 +92,12 @@ try {
     log(`exported market ${m.id}: ${dump.voices.length} voices, ${dump.voice_tags.length} tags`);
   } else if (cmd === "import-market") {
     // Ads are not copied: their ids differ per instance, so this instance's ads are re-mapped.
-    const d = JSON.parse((await get(args[0])).toString("utf8"));
+    const d = JSON.parse(readFileSync(args[0], "utf8"));
     const mk = d.market;
     const m = await one(
-      `INSERT INTO markets (url, name, profile, status, stage, progress, credits, finished_at)
+      `INSERT INTO markets (url, name, profile, status, stage, progress, usd, finished_at)
        VALUES ($1,$2,$3,'done','done',$4,$5,now()) RETURNING id`,
-      [mk.url, mk.name, JSON.stringify(mk.profile), JSON.stringify(mk.progress || {}), mk.credits || 0]);
+      [mk.url, mk.name, JSON.stringify(mk.profile), JSON.stringify(mk.progress || {}), mk.usd || 0]);
     const pm = new Map(); const tm = new Map(); const vm = new Map();
     for (const p of d.personas) pm.set(p.id, (await one("INSERT INTO personas (market_id, name, description, position) VALUES ($1,$2,$3,$4) RETURNING id", [m.id, p.name, p.description, p.position])).id);
     for (const t of d.themes) tm.set(t.id, (await one("INSERT INTO themes (market_id, kind, name, description, position) VALUES ($1,$2,$3,$4,$5) RETURNING id", [m.id, t.kind, t.name, t.description, t.position])).id);
@@ -148,6 +138,5 @@ try {
     console.log("commands: daily | pull <brand> | analyze | thumbs [--brand <id>] | pages [--run] | pages-report | status | find <name> | add <name> --fb … --google … --linkedin …");
   }
 } finally {
-  await new Promise((r) => setTimeout(r, 2500)); // let `graphed exec` stream the last log lines
   await pool.end?.();
 }

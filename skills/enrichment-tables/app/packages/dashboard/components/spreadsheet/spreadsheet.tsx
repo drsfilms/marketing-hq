@@ -4,7 +4,7 @@ import { Button } from "@/components/ui/button";
 import { useEffect, useState } from "react";
 import { Grid } from "./grid";
 import { Icon } from "./icons";
-import { fmtCr, TYPE } from "./model";
+import { fmtUsd, TYPE } from "./model";
 import { BulkBar, Dialog, Drawer, Menu, Popover, Toasts } from "./panels";
 import { SpreadsheetProvider, useSheet } from "./provider";
 
@@ -20,7 +20,7 @@ function Frame() {
   const { state, view, actions } = useSheet();
   const table = state.table;
   const columns = table?.columns || [];
-  const credits = columns.reduce((sum, column) => sum + (column.stats?.credits || 0), 0) + state.srcCredits;
+  const spent = columns.reduce((sum, column) => sum + (column.stats?.usd || 0), 0) + state.srcUsd;
   const running = columns.reduce((sum, column) => sum + (column.stats?.queued || 0) + (column.stats?.running || 0), 0);
   const finding = state.sources.filter((source) => source.status === "queued" || source.status === "running").length;
   const busy = [running ? `${running.toLocaleString()} running` : "", finding ? "finding leads" : ""].filter(Boolean).join(" · ");
@@ -45,7 +45,7 @@ function Frame() {
         </div>
         <div className="sb-foot">
           <Button type="button" variant="outline" size="sm" className="w-full" onClick={() => void actions.newTable()}><Icon name="plus" />New table</Button>
-          <div className="fine">Paid columns bill credits per row</div>
+          <div className="fine">Paid columns cost money per row</div>
         </div>
       </aside>
       <main>
@@ -54,7 +54,7 @@ function Frame() {
           <TableName />
           <span className="grow" />
           <span className={`badge badge-brand ${table && busy ? "" : "gone"}`} id="busy"><Icon name="loader" className="sm spin" />{busy}</span>
-          <span className={`badge ${table ? "" : "gone"}`} id="credits" title="Credits spent in this table (1 credit = 1¢)"><Icon name="coins" className="sm" />{fmtCr(credits)} credits</span>
+          <span className={`badge ${table ? "" : "gone"}`} id="spent" title="Spent on this table, in US dollars"><Icon name="coins" className="sm" />{fmtUsd(spent)} spent</span>
           <label className={`switch ${autoOn ? "on" : ""} ${table ? "" : "gone"}`} id="autosw" onClick={() => void actions.toggleAuto()} title="Run paid columns on new rows and when inputs change"><span className="tr" />Auto-update</label>
           <Button type="button" variant="outline" size="sm" className={table ? "" : "gone"} id="exportbtn" onClick={actions.exportCsv}><Icon name="download" />Export</Button>
           <Button type="button" variant="ghost" size="icon-sm" className={table ? "" : "gone"} id="morebtn" onClick={actions.tableMenu} title="More"><Icon name="more" /></Button>

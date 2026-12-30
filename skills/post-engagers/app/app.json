@@ -1,0 +1,20 @@
+{
+  "slug": "post-engagers",
+  "name": "Post Engagers",
+  "port": 3000,
+  "health": "/api/health",
+  "busy": "/api/busy",
+  "size": "basic",
+  "env": ["DATABASE_URL", "EMAIL_WATERFALL", "MAX_PROFILES_PER_JOB", "PROFILE_REFRESH_DAYS", "TRACK_MIN_AGE_HOURS"],
+  "required": ["DATABASE_URL"],
+  "jobs": [
+    {
+      "name": "track",
+      "command": "node cli.mjs track check",
+      "cron": "0 7 * * *",
+      "timezone": "America/Denver",
+      "timeoutSeconds": 1800,
+      "retries": 1
+    }
+  ]
+}

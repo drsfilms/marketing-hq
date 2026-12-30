@@ -1,4 +1,4 @@
-// AI SEO Tool on Graphed Cloud: HTTP API + the UI (public/index.html) + the job worker.
+// AI SEO Tool: HTTP API + the UI (public/index.html) + the job worker.
 import http from "node:http";
 import { readFile } from "node:fs/promises";
 import { pool, q, one, migrate } from "./lib/db.mjs";
@@ -9,6 +9,7 @@ import { ENGINES, suggestPrompts, summary as aiSummary, answers, trend as aiTren
 import { rankTable } from "./lib/rank.mjs";
 import { gscReport, sources, topQueries } from "./lib/gsc.mjs";
 import { allLists, createList, listRows, addKeywords, removeKeywords, refreshList, listCompetitors } from "./lib/lists.mjs";
+import { Budget } from "./lib/tools.mjs";
 import { mcpRoute, createToken, listTokens, revokeToken, TOOLS } from "./lib/mcp.mjs";
 
 const PORT = Number(process.env.PORT || 3000);
@@ -33,7 +34,9 @@ async function body(req) {
 const list = (v) => (Array.isArray(v) ? v : String(v || "").split(/[\n,]+/)).map((s) => String(s).trim()).filter(Boolean);
 
 route("GET", "/health", async () => ({ ok: true }));
-route("GET", "/api/meta", async () => ({ locations: LOCATIONS, languages: LANGUAGES, engines: ENGINES.map(({ id, name }) => ({ id, name })), rules: RULES }));
+// The Worker asks this before it lets the container sleep.
+route("GET", "/api/busy", async () => ({ busy: !!(await one("SELECT 1 FROM jobs WHERE status IN ('queued', 'running') LIMIT 1")) }));
+route("GET", "/api/meta", async () => ({ locations: LOCATIONS, languages: LANGUAGES, engines: ENGINES, rules: RULES }));
 
 // ---------- projects ----------
 route("GET", "/api/projects", async () => q(`SELECT p.*,
@@ -57,15 +60,15 @@ route("PATCH", "/api/projects/:id", async ({ id }, b) => {
     brand_terms: b.brandTerms != null ? list(b.brandTerms) : p.brand_terms,
     location: b.location != null ? locOf(b.location) : p.location,
     about: b.about != null ? String(b.about).slice(0, 2000) : p.about,
-    gsc: b.gsc !== undefined ? b.gsc : (p.gsc_schema ? { schema: p.gsc_schema, site: p.gsc_site } : null),
-    ga4: b.ga4 !== undefined ? b.ga4 : (p.ga4_schema ? { schema: p.ga4_schema, property: p.ga4_property } : null),
+    gsc_site: b.gscSite !== undefined ? b.gscSite || null : p.gsc_site,
+    ga4_property: b.ga4Property !== undefined ? b.ga4Property || null : p.ga4_property,
     rank_depth: b.rankDepth != null ? Number(b.rankDepth) : p.rank_depth,
     weekly_audit: b.weeklyAudit != null ? !!b.weeklyAudit : p.weekly_audit,
     weekly_ai: b.weeklyAi != null ? !!b.weeklyAi : p.weekly_ai,
   };
   f.language = b.language != null || b.location != null ? langOf(b.language != null ? b.language : p.language, f.location) : p.language;
-  return one(`UPDATE projects SET name=$2, competitors=$3, brand_terms=$4, location=$5, about=$6, gsc_schema=$7, gsc_site=$8, ga4_schema=$9, ga4_property=$10, rank_depth=$11, weekly_audit=$12, weekly_ai=$13, language=$14 WHERE id=$1 RETURNING *`,
-    [p.id, f.name, f.competitors, f.brand_terms, f.location, f.about, f.gsc && f.gsc.schema, f.gsc && f.gsc.site, f.ga4 && f.ga4.schema, f.ga4 && f.ga4.property, f.rank_depth, f.weekly_audit, f.weekly_ai, f.language]);
+  return one(`UPDATE projects SET name=$2, competitors=$3, brand_terms=$4, location=$5, about=$6, gsc_site=$7, ga4_property=$8, rank_depth=$9, weekly_audit=$10, weekly_ai=$11, language=$12 WHERE id=$1 RETURNING *`,
+    [p.id, f.name, f.competitors, f.brand_terms, f.location, f.about, f.gsc_site, f.ga4_property, f.rank_depth, f.weekly_audit, f.weekly_ai, f.language]);
 });
 route("DELETE", "/api/projects/:id", async ({ id }) => { await pool.query("DELETE FROM projects WHERE id = $1", [id]); return { ok: true }; });
 
@@ -91,7 +94,7 @@ route("GET", "/api/jobs", async (_, __, url) => {
   if (kind) { params.push(kind); where.push(`kind = $${params.length}`); }
   if (pid) { params.push(Number(pid)); where.push(`project_id = $${params.length}`); }
   params.push(Math.min(Number(url.searchParams.get("limit") || 30), 200));
-  return q(`SELECT id, project_id, kind, title, input, status, progress, error, credits, created_at, finished_at FROM jobs
+  return q(`SELECT id, project_id, kind, title, input, status, progress, error, usd, created_at, finished_at FROM jobs
     ${where.length ? "WHERE " + where.join(" AND ") : ""} ORDER BY id DESC LIMIT $${params.length}`, params);
 });
 route("GET", "/api/jobs/:id", async ({ id }) => need(await one("SELECT * FROM jobs WHERE id = $1", [id]), "job not found"));
@@ -116,8 +119,8 @@ route("DELETE", "/api/tracked/:id", async ({ id }) => { await pool.query("DELETE
 route("GET", "/api/tracked/:id/serp", async ({ id }) => one("SELECT day, position, url, top, competitors FROM ranks WHERE tracked_id = $1 ORDER BY day DESC LIMIT 1", [id]));
 route("POST", "/api/projects/:id/check-now", async ({ id }) => enqueue("rank", {}, Number(id)));
 
-// ---------- Search Console + GA4 (warehouse) ----------
-route("GET", "/api/warehouse/sources", async () => sources());
+// ---------- Search Console + GA4 ----------
+route("GET", "/api/google/sources", async () => sources());
 route("GET", "/api/projects/:id/gsc", async ({ id }, _, url) => gscReport(await project(Number(id)), { days: url.searchParams.get("days") }));
 
 // ---------- AI visibility ----------
@@ -126,7 +129,7 @@ route("POST", "/api/projects/:id/prompts", async ({ id }, b) => {
   for (const pr of list(b.prompts).slice(0, 200)) await pool.query("INSERT INTO prompts (project_id, prompt) VALUES ($1, $2) ON CONFLICT DO NOTHING", [id, pr]);
   return q("SELECT * FROM prompts WHERE project_id = $1 ORDER BY id", [id]);
 });
-route("POST", "/api/projects/:id/prompts/suggest", async ({ id }, b) => ({ prompts: await suggestPrompts(await project(Number(id)), b.keywords || "", { projectId: Number(id) }) }));
+route("POST", "/api/projects/:id/prompts/suggest", async ({ id }, b) => ({ prompts: await suggestPrompts(await project(Number(id)), b.keywords || "", { projectId: Number(id), budget: new Budget(0.1) }) }));
 route("DELETE", "/api/prompts/:id", async ({ id }) => { await pool.query("DELETE FROM prompts WHERE id = $1", [id]); return { ok: true }; });
 route("GET", "/api/projects/:id/ai", async ({ id }, _, url) => aiSummary(await project(Number(id)), url.searchParams.get("job") ? Number(url.searchParams.get("job")) : null));
 route("GET", "/api/projects/:id/ai/trend", async ({ id }) => aiTrend(Number(id)));
@@ -139,8 +142,8 @@ route("GET", "/api/lists/:id", async ({ id }) => ({ list: need(await one("SELECT
 route("DELETE", "/api/lists/:id", async ({ id }) => { await pool.query("DELETE FROM lists WHERE id = $1", [id]); return { ok: true }; });
 route("POST", "/api/lists/:id/keywords", async ({ id }, b) => ({ added: await addKeywords(Number(id), Array.isArray(b.keywords) ? b.keywords : list(b.keywords)) }));
 route("POST", "/api/lists/:id/remove", async ({ id }, b) => { await removeKeywords(Number(id), b.keywords || []); return { ok: true }; });
-route("POST", "/api/lists/:id/refresh", async ({ id }, b) => refreshList(Number(id), { loc: b.loc, lang: b.lang }));
-route("POST", "/api/lists/:id/competitors", async ({ id }, b) => listCompetitors(Number(id), { loc: b.loc, lang: b.lang }));
+route("POST", "/api/lists/:id/refresh", async ({ id }, b) => refreshList(Number(id), { loc: b.loc, lang: b.lang }, { budget: new Budget(2) }));
+route("POST", "/api/lists/:id/competitors", async ({ id }, b) => listCompetitors(Number(id), { loc: b.loc, lang: b.lang }, { budget: new Budget(0.1) }));
 
 // ---------- agent access (MCP tokens) ----------
 route("GET", "/api/tokens", async () => ({ tokens: await listTokens(), tools: TOOLS.map((t) => ({ name: t.name, description: t.description })) }));
@@ -171,24 +174,25 @@ route("GET", "/api/projects/:id/report", async ({ id }) => {
   };
 });
 
-// ---------- credits ----------
-route("GET", "/api/credits", async () => {
-  const [tot, tools, projects, days] = await Promise.all([
-    one(`SELECT coalesce(sum(credits) FILTER (WHERE at > now() - interval '1 day'),0)::float d1, coalesce(sum(credits) FILTER (WHERE at > now() - interval '7 days'),0)::float d7,
-         coalesce(sum(credits) FILTER (WHERE at > now() - interval '30 days'),0)::float d30, coalesce(sum(credits),0)::float total FROM credit_log`),
-    q(`SELECT tool, count(*)::int calls, sum(credits)::float credits FROM credit_log WHERE at > now() - interval '30 days' GROUP BY tool ORDER BY credits DESC`),
-    q(`SELECT coalesce(p.name, '(no project)') AS name, sum(c.credits)::float credits FROM credit_log c LEFT JOIN projects p ON p.id = c.project_id WHERE c.at > now() - interval '30 days' GROUP BY 1 ORDER BY credits DESC`),
-    q(`SELECT to_char(date_trunc('day', at), 'YYYY-MM-DD') AS day, sum(credits)::float credits FROM credit_log WHERE at > now() - interval '30 days' GROUP BY 1 ORDER BY 1`),
+// ---------- spending (US dollars) ----------
+route("GET", "/api/spending", async () => {
+  const since = "at > now() - interval '30 days'";
+  const [tot, lookups, projects, days, cached] = await Promise.all([
+    one(`SELECT coalesce(sum(usd) FILTER (WHERE at > now() - interval '1 day'),0)::float d1, coalesce(sum(usd) FILTER (WHERE at > now() - interval '7 days'),0)::float d7,
+         coalesce(sum(usd) FILTER (WHERE ${since}),0)::float d30, coalesce(sum(usd),0)::float total FROM spending`),
+    q(`SELECT what, count(*)::int calls, sum(usd)::float usd FROM spending WHERE ${since} GROUP BY what ORDER BY 3 DESC`),
+    q(`SELECT coalesce(p.name, '(no project)') AS name, sum(s.usd)::float usd FROM spending s LEFT JOIN projects p ON p.id = s.project_id WHERE s.${since} GROUP BY 1 ORDER BY 2 DESC`),
+    q(`SELECT to_char(date_trunc('day', at), 'YYYY-MM-DD') AS day, sum(usd)::float usd FROM spending WHERE ${since} GROUP BY 1 ORDER BY 1`),
+    one("SELECT count(*)::int n FROM lookups"),
   ]);
-  const cached = await one("SELECT count(*)::int n, coalesce(sum(credits),0)::float saved FROM lookups");
-  return { ...tot, tools, projects, days, cachedLookups: cached.n };
+  return { ...tot, lookups, projects, days, cachedLookups: cached.n };
 });
 
 // ---------- server ----------
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, "http://x");
   try {
-    // The gateway opens /mcp without a login (graphed.yaml public.paths). Match the raw path exactly: a path that
+    // The Worker opens /mcp without a login (app.json publicPaths). Match the raw path exactly: a path that
     // only reads as /mcp after normalizing gets no route. mcpRoute refuses every request without a valid token.
     if (req.url.split("?")[0] === "/mcp") return await mcpRoute(req, res, body);
     if (req.method === "GET" && (url.pathname === "/" || url.pathname === "/index.html")) {

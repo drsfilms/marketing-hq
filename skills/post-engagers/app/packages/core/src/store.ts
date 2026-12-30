@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
 import { pool, withTx, type SqlClient } from "./db/sql";
+import { defaultLimit } from "./tools";
 
-export const PROFILE_BATCH = 25;
+export const PROFILE_BATCH = 10;
 export { pool, withTx };
 
 export let instanceId = "";
@@ -53,6 +54,7 @@ export interface JobRow {
   total_comments: number | null;
   max_profiles: number;
   credits: string | number;
+  max_usd: string | number | null;
   created_at: string | Date;
   started_at: string | Date | null;
   finished_at: string | Date | null;
@@ -65,13 +67,23 @@ export interface JobRow {
   verified: number;
 }
 
+// Reactions and comments can come from different sources. When one writes a person's member id in another way, their
+// public profile URL still tells that it is the same person.
+async function knownUrn(c: SqlClient, r: EngagerRow): Promise<string> {
+  if (!r.profileUrl || /\/in\/ACoA/i.test(r.profileUrl)) return r.urn;
+  const { rows } = await c.query<{ urn: string }>(
+    "SELECT urn FROM people WHERE urn = $1 OR lower(profile_url) = lower($2) ORDER BY (urn = $1) DESC LIMIT 1", [r.urn, r.profileUrl]);
+  return rows[0]?.urn ?? r.urn;
+}
+
 // Upsert engagers for a job. Commenters overwrite reactor-only rows' comment fields, never the reverse.
 // Pass a client to join the caller's transaction. A comment already stored as its own segment is not appended again.
 // Segments are split on a newline, "---", and a newline, so a shorter prefix ("Great post") is not "Great post, thanks".
 export async function addEngagers(jobId: number, rows: EngagerRow[], kind: "reaction" | "comment", client: SqlClient | null = null): Promise<void> {
   if (!rows.length) return;
   const run = async (c: SqlClient) => {
-    for (const r of rows) {
+    for (const row of rows) {
+      const r = { ...row, urn: await knownUrn(c, row) };
       await c.query(
         `INSERT INTO people (urn, name, headline, profile_url, first_job_id) VALUES ($1,$2,$3,$4,$5)
          ON CONFLICT (urn) DO UPDATE SET
@@ -139,11 +151,11 @@ export async function saveScrapePage(jobId: number, page: {
   });
 }
 
-export async function insertManualJob(url: string, postId: string, maxProfiles: number): Promise<JobRow> {
+export async function insertManualJob(url: string, postId: string, maxProfiles: number, maxUsd: number | null = null): Promise<JobRow> {
   try {
     const { rows } = await pool.query<JobRow>(
-      "INSERT INTO jobs (post_url, post_id, max_profiles) VALUES ($1,$2,$3) RETURNING *",
-      [url, postId, maxProfiles],
+      "INSERT INTO jobs (post_url, post_id, max_profiles, max_usd) VALUES ($1,$2,$3,$4) RETURNING *",
+      [url, postId, maxProfiles, maxUsd ?? defaultLimit(maxProfiles)],
     );
     return rows[0];
   } catch (e) {
@@ -170,8 +182,8 @@ export async function queueTrackedJob(url: string, postId: string, maxProfiles: 
        RETURNING id
      ),
      ins AS (
-       INSERT INTO jobs (post_url, post_id, max_profiles, tracked_id, source)
-       SELECT $1, $2, $3, $4, 'tracker'
+       INSERT INTO jobs (post_url, post_id, max_profiles, tracked_id, source, max_usd)
+       SELECT $1, $2, $3, $4, 'tracker', $5
        WHERE NOT EXISTS (SELECT 1 FROM live)
          AND NOT EXISTS (SELECT 1 FROM jobs WHERE post_id = $2)
        ON CONFLICT (post_id) WHERE status <> 'failed'
@@ -179,7 +191,7 @@ export async function queueTrackedJob(url: string, postId: string, maxProfiles: 
        RETURNING (xmax = 0) AS inserted
      )
      SELECT COALESCE((SELECT inserted FROM ins), false) AS inserted`,
-    [url, postId, maxProfiles, trackedId],
+    [url, postId, maxProfiles, trackedId, defaultLimit(maxProfiles)],
   );
   return rows[0] && insertedFlag(rows[0].inserted) ? 1 : 0;
 }
@@ -187,11 +199,13 @@ export async function queueTrackedJob(url: string, postId: string, maxProfiles: 
 // Failed retry starts the saved stage over with a new attempt. Finished retry
 // refreshes profiles and emails for the capped set only (commenters first).
 // Everyone past the cap keeps the profile and email they already have.
-export async function retryJob(id: number): Promise<JobRow | null> {
+// maxUsd is what this retry may spend on top of what the job has cost so far.
+export async function retryJob(id: number, maxUsd: number | null = null): Promise<JobRow | null> {
   return withTx(async (c) => {
     const { rows: locked } = await c.query<JobRow>("SELECT * FROM jobs WHERE id = $1 FOR UPDATE", [id]);
     const j = locked[0];
     if (!j) return null;
+    const more = maxUsd ?? defaultLimit(j.max_profiles);
     if (j.status === "running") throw new HttpError(409, "Job is still running");
     if (j.status === "done") {
       const { rows: chosen } = await c.query<{ urn: string }>(
@@ -220,16 +234,16 @@ export async function retryJob(id: number): Promise<JobRow | null> {
       }
       const { rows } = await c.query<JobRow>(
         `UPDATE jobs SET status = 'queued', error = NULL, finished_at = NULL,
-           attempt = attempt + 1, stage = 'profiles'
+           attempt = attempt + 1, stage = 'profiles', max_usd = credits + $2
          WHERE id = $1 RETURNING *`,
-        [id],
+        [id, more],
       );
       return rows[0];
     }
     const { rows } = await c.query<JobRow>(
-      `UPDATE jobs SET status = 'queued', error = NULL, finished_at = NULL, attempt = attempt + 1
+      `UPDATE jobs SET status = 'queued', error = NULL, finished_at = NULL, attempt = attempt + 1, max_usd = credits + $2
        WHERE id = $1 RETURNING *`,
-      [id],
+      [id, more],
     );
     return rows[0];
   });

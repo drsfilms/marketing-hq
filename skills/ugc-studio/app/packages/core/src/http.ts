@@ -6,7 +6,6 @@ import { migrate } from "./db/migrate";
 import { handleApi, fileResponse, mediaResponse, seed, startWorker } from "./api";
 import { WORK, TX } from "./render";
 import { coreEnv } from "./config";
-import { isCloud } from "./storage";
 
 const port = Number(coreEnv().PORT || 3000);
 
@@ -18,14 +17,14 @@ const server = http.createServer(async (req, res) => {
   try {
     if (req.method === "GET" && url.pathname.startsWith("/files/")) {
       const key = decodeURIComponent(url.pathname.slice(7));
-      const out = await fileResponse(key, url.searchParams.get("dl"));
+      const out = await fileResponse(key, url.searchParams.get("dl"), String(req.headers.range || "") || null);
       const buf = Buffer.from(await out.arrayBuffer());
       res.writeHead(out.status, Object.fromEntries(out.headers));
       res.end(buf);
       return;
     }
     if (req.method === "GET" && url.pathname.startsWith("/media/")) {
-      const out = await mediaResponse(url.pathname);
+      const out = await mediaResponse(url.pathname, String(req.headers.range || "") || null);
       if (out) {
         const buf = Buffer.from(await out.arrayBuffer());
         res.writeHead(out.status, Object.fromEntries(out.headers));
@@ -75,7 +74,7 @@ const server = http.createServer(async (req, res) => {
 server.listen(port, "0.0.0.0", () => {
   const addr = server.address();
   TX.port = typeof addr === "object" && addr ? addr.port : port;
-  console.log(`ugc-studio on :${TX.port} (storage ${isCloud() ? "cloud" : "local"})`);
+  console.log(`ugc-studio on :${TX.port}`);
 });
 seed().catch((e: any) => console.error("seed:", e && e.message));
 if (coreEnv().NO_WORKER !== "1") startWorker();

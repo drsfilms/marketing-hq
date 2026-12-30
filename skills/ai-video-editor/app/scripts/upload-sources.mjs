@@ -1,17 +1,17 @@
 #!/usr/bin/env node
 // Upload raw source files (cameras, mics, screen) into a video project from this machine, with the
-// project's agent token. Each file goes straight to project storage in 16 MiB parts (4 at a time),
-// then the app transcribes it (about 0.144 credits per second of audio).
+// project's agent token. Each file goes to the app in 16 MiB parts (4 at a time), then the app transcribes it. That
+// costs money: about $0.06 to $0.10 for an hour of sound, up to $0.22 when a backup service has to do it.
 //
 //   node scripts/upload-sources.mjs --site <app url> --token <ave_…> "<file>=<label>" ["<file>=<label>" …]   (or AVE_SITE / AVE_TOKEN)
 //   e.g. node scripts/upload-sources.mjs --site https://… --token $AVE_TOKEN "~/Desktop/sam.wav=Sam mic" "~/Desktop/wide.mp4=Wide camera"
 //
-// Resume an upload that stopped (parts already in storage are skipped):
+// Resume an upload that stopped (parts that have arrived are skipped):
 //   node scripts/upload-sources.mjs --token $AVE_TOKEN "<file>=#<source id>"
 //
 // A part that fails is tried 8 times (a fresh signed URL each time). A file that still fails is reported
 // with its resume command, and the next file goes on.
-import { createReadStream, statSync } from "node:fs";
+import { openAsBlob, statSync } from "node:fs";
 import { basename, extname, resolve } from "node:path";
 import { homedir } from "node:os";
 
@@ -49,6 +49,7 @@ for (const a of args) {
       have = new Set(r.uploaded.filter((p) => p.size === Math.min(r.part_size, size - (p.n - 1) * r.part_size)).map((p) => p.n));
       console.log(`${s.label}: resuming, ${have.size}/${s.parts} parts already uploaded`);
     } else s = await call("add_source", { file_name: basename(path), size, label: tag, content_type: TYPES[extname(path).toLowerCase()] });
+    const file = await openAsBlob(path);
     const urls = { ...s.urls };
     const todo = Array.from({ length: s.parts }, (_, i) => i + 1).filter((n) => !have.has(n));
     let sent = [...have].reduce((t, n) => t + Math.min(s.part_size, size - (n - 1) * s.part_size), 0);
@@ -57,7 +58,7 @@ for (const a of args) {
       for (let attempt = 1; ; attempt++) {
         try {
           if (!urls[n]) Object.assign(urls, (await call("source_parts", { source_id: s.source_id, parts: todo.filter((k) => k >= n).slice(0, 50) })).urls);
-          const r = await fetch(urls[n], { method: "PUT", body: createReadStream(path, { start, end }), duplex: "half", headers: { "Content-Length": String(end - start + 1) },
+          const r = await fetch(urls[n], { method: "PUT", body: file.slice(start, end + 1),
             signal: AbortSignal.timeout(300_000) });
           if (!r.ok) throw new Error(`part ${n}: HTTP ${r.status}`);
           break;

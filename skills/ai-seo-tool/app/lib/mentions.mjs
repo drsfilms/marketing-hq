@@ -1,7 +1,8 @@
 // AI mentions: DataForSEO's database of Google AI Overview and ChatGPT answers that mention a
-// domain or a keyword. No prompts are run; this reads what the engines already answered.
-import { call, dfsResult } from "./tools.mjs";
-import { cleanDomain, langOf } from "./seo.mjs";
+// domain or a keyword. No prompts are run; this reads what the engines already answered. These reports have no backup.
+import * as seo from "@app/client/seo";
+import { find } from "./tools.mjs";
+import { cleanDomain, marketOf } from "./seo.mjs";
 
 const host = (d) => String(d || "").replace(/^www\./, "");
 const group = (arr) => (arr || []).map((g) => ({ key: g.key, mentions: g.mentions || 0, volume: g.ai_search_volume || 0 }));
@@ -12,21 +13,24 @@ export async function mentionsReport(input, ctx, progress = () => {}) {
   const isDomain = /^[^\s]+\.[a-z]{2,}$/i.test(raw.replace(/^https?:\/\//, "").replace(/\/.*$/, ""));
   const entity = isDomain ? { domain: cleanDomain(raw) } : { keyword: raw.toLowerCase() };
   const label = isDomain ? entity.domain : entity.keyword;
-  const L = { locationCode: Number(input.loc) || 2840, languageCode: langOf(input.lang, input.loc) };
-  const limit = Math.min(Number(input.limit) || 100, 500);
+  const market = marketOf(input);
+  const limit = Math.min(Number(input.limit) || 50, 500);
   const platforms = (input.platforms && input.platforms.length ? input.platforms : ["google", "chat_gpt"]).filter((p) => ["google", "chat_gpt"].includes(p));
   progress(`AI answers that mention ${label}`);
-  const safe = (p) => p.catch((e) => { console.error("mentions", e.message); return null; });
+  let failure;
+  const part = (what, routes) => find(ctx, what, routes, { ttlDays: 14 }).catch((e) => { console.error(what, e.message); failure = e; return null; });
   const [agg, top, ...searches] = await Promise.all([
-    safe(call("dataforseo:ai_optimization.llm_mentions.aggregated_metrics.live", { target: [entity], ...L }, { ctx, ttlDays: 14 })),
-    safe(call("dataforseo:ai_optimization.llm_mentions.top_pages.live", { target: [entity], ...L, limit: 50 }, { ctx, ttlDays: 14 })),
-    ...platforms.map((platform) => safe(call("dataforseo:ai_optimization.llm_mentions.search.live", { target: [entity], platform, ...L, limit, order_by: ["ai_search_volume,desc"] }, { ctx, ttlDays: 14 }))),
+    part("ai mention totals", seo.aiMentionTotals({ target: label, ...market })),
+    part("ai mention pages", seo.aiMentionPages({ target: label, ...market, limit: 20 })),
+    ...platforms.map((platform) => part("ai mentions", seo.aiMentions({ target: label, platform, ...market, limit }))),
   ]);
-  const a = (dfsResult(agg) || {}).total || {};
+  // No answer at all is a failed run, not "nobody mentions you".
+  if (failure && ![agg, top, ...searches].some(Boolean)) throw new Error(`AI mentions are not available now: ${failure.message}`);
+  const a = (agg || {}).total || {};
   const questions = [];
   let found = 0;
   searches.forEach((s, i) => {
-    const r = dfsResult(s) || {};
+    const r = s || {};
     found += r.total_count || 0;
     for (const it of r.items || []) {
       const sources = (it.sources || []).map((x) => ({ domain: host(x.domain), url: x.url, title: x.title || x.source_name || "" }));
@@ -49,7 +53,7 @@ export async function mentionsReport(input, ctx, progress = () => {}) {
     platforms: platformsOut,
     citedDomains: [...dom.values()].sort((x, y) => y.mentions - x.mentions).slice(0, 60).map((d) => ({ ...d, you: isDomain && (d.domain === entity.domain || d.domain.endsWith("." + entity.domain)) })),
     brands: group(a.brand_entities_title).slice(0, 40),
-    topPages: (((dfsResult(top) || {}).items) || []).map((p) => ({ url: p.key, mentions: (p.platform || []).reduce((s, x) => s + (x.mentions || 0), 0), volume: (p.platform || []).reduce((s, x) => s + (x.ai_search_volume || 0), 0),
+    topPages: ((top || {}).items || []).map((p) => ({ url: p.key, mentions: (p.platform || []).reduce((s, x) => s + (x.mentions || 0), 0), volume: (p.platform || []).reduce((s, x) => s + (x.ai_search_volume || 0), 0),
       google: ((p.platform || []).find((x) => x.key === "google") || {}).mentions || 0, chatgpt: ((p.platform || []).find((x) => x.key === "chat_gpt") || {}).mentions || 0 })),
     questions,
   };

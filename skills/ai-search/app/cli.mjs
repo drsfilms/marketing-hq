@@ -1,37 +1,31 @@
-// Terminal access (inside the deployed image):
-//   graphed exec --project ai-search --account <act> -- node cli.mjs <command>
+// Terminal access: node cli.mjs <command>, with DATABASE_URL set to the app's database (or its local one).
 //     brands                              list brands
 //     add <domain> [name] [--competitors "Name, rival.com; Other, other.com"] [--topics "a, b"] [--no-keywords]
-//                                         new brand + setup (inline, ≈ 30 credits with keyword research)
+//                                         new brand + setup (inline, ≈ $0.30 with keyword research)
 //     prompts <brandId>                   prompts with visibility (last 7 days)
 //     run <brandId> [--prompts 1,2] [--engines chatgpt,aio] [--force] [--retry-failed]   run now (inline)
-//     estimate <brandId>                  credits of a full run + what is left of today's limit
-//     schedule <brandId> off|daily|weekly|rotate [dailyCapCredits]
+//     estimate <brandId>                  dollars of a full run + what is left of today's limit
+//     schedule <brandId> off|daily|weekly|rotate [dailyLimitInDollars]
 //     token [name]                        make an MCP token (printed one time)
 //     keywords <brandId> [--add] [--seeds a,b] [--audiences x,y] [--count 25] [--min-volume 10]
-//                                         DataForSEO "best X for Y" research → prompts with volume
+//                                         "best X for Y" research → prompts with volume
 //     reanalyze <brandId> [days]          re-read saved answers after competitor / fact changes
 //     overview <brandId> [days]           KPIs, engines, brands
 //     citations <brandId> [days]          top cited domains + outreach list
 //     traffic <brandId> [days]            GA4 AI referrals + Search Console
-//     status                              recent jobs + credits (30 days)
+//     status                              recent jobs + spending (30 days)
 //     sql "<select …>"                    read-only query
 //   playbook (see `node cli.mjs help`): site, plan, tasks, draft, recheck, profiles, trace, outreach-build, mine,
 //     variants, compare, dev-prompts, releases, agent-test, logs, bots, threads, outreach-check, code-sources,
 //     research-ideas, docs-audit, watch, sync-replies, publish, send, conversions, alerts
-//   --out <key>  also save the output to project storage (exec output often drops), then:
-//     graphed storage download <key> . --project ai-search
 import { migrate, pool, q, one } from "./lib/db.mjs";
 import { enqueue, runJob, brand } from "./lib/jobs.mjs";
 import { overview, promptTable, citations } from "./lib/metrics.mjs";
-import { aiTraffic, searchConsole } from "./lib/warehouse.mjs";
+import { aiTraffic, searchConsole } from "./lib/google.mjs";
 import { cleanDomain } from "./lib/analyze.mjs";
 
 const [cmd, ...args] = process.argv.slice(2);
 const flag = (k) => { const i = args.indexOf(`--${k}`); return i >= 0 ? args[i + 1] : null; };
-const outKey = flag("out");
-let captured = "";
-if (outKey) { const w = process.stdout.write.bind(process.stdout); process.stdout.write = (c, ...r) => { captured += c; return w(c, ...r); }; }
 const print = (x) => console.log(typeof x === "string" ? x : JSON.stringify(x, null, 2));
 // Run a job here and now (not on the worker), so the terminal shows the result.
 async function inline(kind, input, brandId) {
@@ -71,8 +65,8 @@ try {
     console.log(`token (shown one time): ${t.token}`);
   } else if (cmd === "schedule") {
     const [bid, sched, cap] = args;
-    if (!["off", "daily", "weekly", "rotate"].includes(sched)) throw new Error("schedule <brandId> off|daily|weekly|rotate [dailyCapCredits]");
-    print(await one("UPDATE brands SET schedule = $2, daily = ($2 <> 'off'), daily_cap = coalesce($3::int, daily_cap) WHERE id = $1 RETURNING id, name, schedule, weekday, daily_cap", [Number(bid), sched, cap != null ? Number(cap) : null]));
+    if (!["off", "daily", "weekly", "rotate"].includes(sched)) throw new Error("schedule <brandId> off|daily|weekly|rotate [dailyLimitInDollars]");
+    print(await one("UPDATE brands SET schedule = $2, daily = ($2 <> 'off'), daily_cap = coalesce($3::float, daily_cap) WHERE id = $1 RETURNING id, name, schedule, weekday, daily_cap", [Number(bid), sched, cap != null ? Number(cap) : null]));
   } else if (cmd === "estimate") {
     const { runEstimate } = await import("./lib/budget.mjs");
     print(await runEstimate(await brand(Number(args[0]))));
@@ -94,7 +88,7 @@ try {
   } else if (cmd === "overview") { const o = await overview(await brand(Number(args[0])), { days: Number(args[1] || 7) }); print({ kpis: o.kpis, prev: o.prev, engines: o.engines.map((e) => ({ engine: e.id, answers: e.answers, visibility: e.visibility, cited: e.cited })), brands: o.brands, discovered: o.discovered.slice(0, 10) }); }
   else if (cmd === "citations") { const c = await citations(await brand(Number(args[0])), { days: Number(args[1] || 7) }); print({ answers: c.answers, types: c.types, top: c.domains.slice(0, 20), outreach: c.outreach.slice(0, 15), yourPages: c.yourPages.slice(0, 15) }); }
   else if (cmd === "traffic") { const b = await brand(Number(args[0])); const d = Number(args[1] || 28); const g = await aiTraffic(b, { days: d }); const s = await searchConsole(b, { days: d }); print({ ga4: g.connected ? { totals: g.totals, assistants: g.assistants, landing: g.landing.slice(0, 10) } : g, gsc: s.connected ? { totals: s.totals, questions: s.questions.slice(0, 15) } : s }); }
-  else if (cmd === "status") { console.table(await q("SELECT id, brand_id, kind, status, progress, round(credits::numeric, 2) AS credits, created_at FROM jobs ORDER BY id DESC LIMIT 15")); print(await one("SELECT round(coalesce(sum(credits),0)::numeric, 2) AS credits_30d FROM credit_log WHERE at > now() - interval '30 days'")); }
+  else if (cmd === "status") { console.table(await q("SELECT id, brand_id, kind, status, progress, round(usd::numeric, 3) AS usd, created_at FROM jobs ORDER BY id DESC LIMIT 15")); print(await one("SELECT round(coalesce(sum(usd),0)::numeric, 3) AS usd_30d FROM spending WHERE at > now() - interval '30 days'")); }
   else if (cmd === "sql") { if (!/^\s*(select|with)\b/i.test(args[0] || "")) throw new Error("read-only: SELECT or WITH only"); console.table(await q(args[0])); }
   // ---------- playbook ----------
   else if (["site", "plan", "profiles", "trace", "outreach-build", "dev-prompts", "releases", "threads", "outreach-check", "code-sources", "research-ideas", "docs-audit", "watch", "sync-replies"].includes(cmd)) {
@@ -118,9 +112,8 @@ try {
   else if (cmd === "alerts") console.table(await q("SELECT id, kind, left(title, 80) AS title, at, sent_at FROM alerts WHERE brand_id = $1 ORDER BY id DESC LIMIT 30", [Number(args[0])]));
   else if (cmd === "logs") { const { ingest } = await import("./lib/logs.mjs"); print(await ingest(Number(args[0]), (await import("node:fs")).readFileSync(args[1], "utf8"))); }
   else if (cmd === "bots") { const { botReport } = await import("./lib/logs.mjs"); const r = await botReport(await brand(Number(args[0])), { days: Number(args[1] || 30) }); print({ bots: r.bots, errors: r.errors.slice(0, 20), top: r.paths.slice(0, 20) }); }
-  else console.log("playbook: site <id> [--limit 150] | plan <id> | tasks <id> [n] | draft <taskId> | recheck <taskId> | profiles <id> | trace <id> | outreach-build <id> | mine <id> calls|tickets|chats|reviews|reddit [--file f] | variants <id> --prompts 1,2 [--dims lang,qtype,persona,budget,use_case] [--countries GB,DE] | compare <id> --prompt <pid> | --their <url> [--yours <url>] | dev-prompts <id> [--count 15] | releases <id> | agent-test <id> <testId> [claude|codex|cursor|gpt|gemini] | logs <id> <file> | bots <id> [days] | threads <id> | outreach-check <id> | code-sources <id> | research-ideas <id> | docs-audit <id> | watch <id> | sync-replies <id> | publish <taskId> webhook|github | send <outreachId> | conversions <id> [days] | alerts <id>");
+  else console.log("playbook: site <id> [--limit 150] | plan <id> | tasks <id> [n] | draft <taskId> | recheck <taskId> | profiles <id> | trace <id> | outreach-build <id> | mine <id> calls|tickets|chats|reviews|reddit [--file f] | variants <id> --prompts 1,2 [--dims lang,qtype,persona,budget,use_case] [--countries GB,DE] | compare <id> --prompt <pid> | --their <url> [--yours <url>] | dev-prompts <id> [--count 15] | releases <id> | agent-test <id> <testId> [claude|codex|cursor] | logs <id> <file> | bots <id> [days] | threads <id> | outreach-check <id> | code-sources <id> | research-ideas <id> | docs-audit <id> | watch <id> | sync-replies <id> | publish <taskId> webhook|github | send <outreachId> | conversions <id> [days] | alerts <id>");
   if (!cmd || cmd === "help") console.log("commands: brands | add <domain> [name] | estimate <id> | schedule <id> off|daily|weekly|rotate [cap] | token [name] | prompts <id> | run <id> [--prompts 1,2] [--engines a,b] [--force] | overview <id> [days] | citations <id> [days] | traffic <id> [days] | status | sql \"<select>\"");
 } finally {
   await pool.end();
-  if (outKey) await (await import("./lib/storage.mjs")).putObject(outKey, captured, "text/plain");
 }

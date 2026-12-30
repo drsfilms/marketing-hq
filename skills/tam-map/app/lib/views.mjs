@@ -79,7 +79,7 @@ export async function overview(ws) {
   const nonUS = await db.count(`SELECT COUNT(*)::int AS n FROM accounts WHERE ws_id = ? AND lat IS NULL`, id);
   const signals7 = await db.count(`SELECT COUNT(*)::int AS n FROM signals WHERE ws_id = ? AND created_at > now() - interval '7 days'`, id);
   return { total, tiers, segments, matrix, bubbles, scatter, industries, timeline, status, latest, movers, unmapped: nonUS, signals7,
-    credits: await db.spent(`ws_id = ?`, id), credits30: await db.spent(`ws_id = ? AND at > now() - interval '30 days'`, id), signalTypes: SIGNAL_TYPES };
+    usd: await db.spent(`ws_id = ?`, id), usd30: await db.spent(`ws_id = ? AND at > now() - interval '30 days'`, id), signalTypes: SIGNAL_TYPES };
 }
 
 export const csvCell = (v) => { const s = v == null ? "" : typeof v === "object" ? JSON.stringify(v) : String(v); return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
@@ -88,7 +88,7 @@ export async function accountsCsv(ws, q) {
   const cols = ["rank", "name", "domain", "tier", "fit", "heat_label", "heat", "priority", "quadrant", "status", "industry", "employees", "revenue", "city", "state", "country", "growth12", "buyers", "last_signal_at"];
   return [cols.join(","), ...rows.map((r) => [...cols.map((c) => csvCell(r[c])), csvCell(r.top_signal?.signal_point)].join(","))].join("\n").replace(/^([^\n]*)/, "$1,top_signal");
 }
-// Decision makers: one row per contact, best accounts first. okOnly = Million Verifier "ok" emails only.
+// Decision makers: one row per contact, best accounts first. okOnly = only emails that were checked and work.
 export async function buyersCsv(ws, q = {}) {
   const where = ["a.ws_id = ?"], args = [ws.id];
   if (q.tier) { where.push("a.tier = ANY(?::text[])"); args.push(String(q.tier).split(",")); }

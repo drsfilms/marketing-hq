@@ -1,0 +1,15 @@
+{
+  "slug": "ai-seo-tool",
+  "name": "AI SEO Tool",
+  "port": 3000,
+  "health": "/health",
+  "busy": "/api/busy",
+  "size": "basic",
+  "env": ["DATABASE_URL", "GOOGLE_CREDENTIALS"],
+  "required": ["DATABASE_URL"],
+  "publicPaths": ["^/mcp$"],
+  "jobs": [
+    { "name": "ranks", "command": "node cron.mjs daily", "cron": "0 6 * * *", "timezone": "America/New_York", "timeoutSeconds": 300, "retries": 1 },
+    { "name": "weekly", "command": "node cron.mjs weekly", "cron": "0 7 * * 1", "timezone": "America/New_York", "timeoutSeconds": 300, "retries": 1 }
+  ]
+}

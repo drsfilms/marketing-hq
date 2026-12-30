@@ -113,7 +113,7 @@ async function route() {
   const old = $("#view"), v = old.cloneNode(false);
   old.replaceWith(v);
   const page = {
-    home: pageHome, credits: pageCredits, agent: pageAgent,
+    home: pageHome, spending: pageSpending, agent: pageAgent,
     "b:overview": pageOverview, "b:prompts": pagePrompts, "b:competitors": pageCompetitors, "b:citations": pageCitations,
     "b:sentiment": pageSentiment, "b:traffic": pageTraffic, "b:opportunities": pageOpps, "b:settings": pageSettings,
     "b:plan": pagePlan, "b:breakdown": pageBreakdown, "b:apis": pageApis, "b:changes": pageChanges, "b:outreach": pageOutreach,
@@ -172,26 +172,27 @@ function watchJob(id, label, onDone) {
     if (t !== S.token) return;
     const j = await api(`/api/jobs/${id}`).catch(() => null);
     const bar = $("#jobbar"); if (!bar || !j) return;
-    if (j.status === "done") { bar.remove(); toast(`${label}: done · ${cr(j.credits)} credits`); if (onDone) onDone(j); return; }
-    if (j.status === "error" || j.status === "cancelled") { bar.outerHTML = `<div class="alert">${ic("alert")}<span>${esc(label)}: ${esc(j.status === "cancelled" ? "stopped · " + cr(j.credits) + " credits spent" : j.error)}</span></div>`; return; }
-    bar.innerHTML = `${ic("loader", "spin")}<span><b>${esc(label)}</b>${j.progress ? " · " + esc(j.progress) : j.status === "queued" ? " · queued" : ""}</span><span class="grow"></span><span class="est">${Math.round((Date.now() - t0) / 1000)}s · ${cr(j.credits)} credits so far</span><button class="btn btn-ghost btn-xs" data-stop>${ic("stop", "sm")}Stop</button>`;
+    if (j.status === "done") { bar.remove(); toast(`${label}: done · ${usd(j.usd)}`); if (onDone) onDone(j); return; }
+    if (j.status === "error" || j.status === "cancelled") { bar.outerHTML = `<div class="alert">${ic("alert")}<span>${esc(label)}: ${esc(j.status === "cancelled" ? "stopped · " + usd(j.usd) + " spent" : j.error)}</span></div>`; return; }
+    bar.innerHTML = `${ic("loader", "spin")}<span><b>${esc(label)}</b>${j.progress ? " · " + esc(j.progress) : j.status === "queued" ? " · queued" : ""}</span><span class="grow"></span><span class="est">${Math.round((Date.now() - t0) / 1000)}s · ${usd(j.usd)} so far</span><button class="btn btn-ghost btn-xs" data-stop>${ic("stop", "sm")}Stop</button>`;
     const sb = bar.querySelector("[data-stop]");
     if (sb) sb.onclick = async () => { if (await ask({ title: `Stop ${label.toLowerCase()}?`, desc: "Answers already saved stay. A later run picks up where this one stopped.", ok: "Stop", danger: true })) { await api(`/api/jobs/${id}/cancel`, { body: {} }).catch(fail); toast("Stopping…"); } };
     setTimeout(poll, 2000);
   };
   poll();
 }
-// Credits for one answer on an engine (+ the Haiku read), from /api/meta. The server's /estimate is the source of truth.
-const answerCr = (b, e) => ((S.meta.engines.find((x) => x.id === e) || {}).credits ?? 0.5) + (S.meta.readCredits || 0.3) + (e === "chatgpt" && b.fanout ? 2 : 0);
-const runEstimate = (b, prompts) => Math.round(prompts * b.engines.reduce((s, e) => s + answerCr(b, e), 0));
+// One answer on an engine and reading it, in dollars, from /api/meta. The server's /estimate is the source of truth: here a
+// coding-agent engine counts for every prompt.
+const answerUsd = (e) => ((S.meta.engines.find((x) => x.id === e) || {}).usd ?? 0.01) + S.meta.readUsd;
+const runEstimate = (b, prompts) => prompts * b.engines.reduce((s, e) => s + answerUsd(e), 0);
 const SCHED = { off: "Off", daily: "Every day", weekly: "Once a week", rotate: "Rotate: 1/7 of prompts each day" };
 const DOW = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
-// Every paid run asks first: the credits, and that a forced run buys answers already saved today again.
+// Every paid run asks first: the price, and that a forced run buys answers already saved today again.
 async function confirmRun(b, promptIds, label) {
   const e = await api(`/api/brands/${b.id}/estimate?prompts=${promptIds.length}`).catch(() => null);
-  const cost = e ? e.credits : runEstimate(b, promptIds.length);
+  const cost = e ? e.usd : runEstimate(b, promptIds.length);
   const over = e && e.left_today != null && cost > e.left_today;
-  const ok = await ask({ title: `Run ${plural(promptIds.length, "prompt")} now?`, desc: `${plural(promptIds.length, "prompt")} × the brand's engines: about ${n(Math.round(cost))} credits ($${(cost / 100).toFixed(2)}). This asks them again even if they ran today, and replaces today's answers.${over ? ` It is more than what is left of today's limit (${n(e.left_today)} of ${n(e.daily_cap)}); a run started here is not held to the limit.` : ""}`, ok: `Run · ≈ ${n(Math.round(cost))} credits`, danger: !!over });
+  const ok = await ask({ title: `Run ${plural(promptIds.length, "prompt")} now?`, desc: `${plural(promptIds.length, "prompt")} × the brand's engines: about ${usd(cost)}. This asks them again even if they ran today, and replaces today's answers.${over ? ` It is more than what is left of today's limit (${usd(e.left_today)} of ${usd(e.daily_cap)}); a run started here is not held to the limit.` : ""}`, ok: `Run · ≈ ${n(Math.round(cost))} credits`, danger: !!over });
   if (ok) startJob("run", { promptIds, force: true }, b.id, label, () => route());
 }
 function runButton(b) {
@@ -201,9 +202,9 @@ function wireRun(b, after) {
   const el = $("#b_run"); if (!el) return;
   el.onclick = async () => {
     const e = await api(`/api/brands/${b.id}/estimate`).catch(() => null);
-    const cost = e ? e.credits : runEstimate(b, b.prompts || 0);
+    const cost = e ? e.usd : runEstimate(b, b.prompts || 0);
     const over = e && e.left_today != null && cost > e.left_today;
-    const ok = await ask({ title: "Run every prompt now?", desc: `${plural(e ? e.prompts : b.prompts || 0, "active prompt")} × ${plural(b.engines.length, "engine")}. About ${n(Math.round(cost))} credits ($${(cost / 100).toFixed(2)}). Answers already saved today are skipped; failed ones are tried again. It keeps running if you leave the page; stop it from the bar at the top.${over ? ` This is over what is left of today's limit (${n(e.left_today)} of ${n(e.daily_cap)}): a run you start here is not held to the limit.` : ""}`, ok: `Run · ≈ ${n(Math.round(cost))} credits`, danger: !!over });
+    const ok = await ask({ title: "Run every prompt now?", desc: `${plural(e ? e.prompts : b.prompts || 0, "active prompt")} × ${plural(b.engines.length, "engine")}. About ${usd(cost)}. Answers already saved today are skipped; failed ones are tried again. It keeps running if you leave the page; stop it from the bar at the top.${over ? ` This is over what is left of today's limit (${usd(e.left_today)} of ${usd(e.daily_cap)}): a run you start here is not held to the limit.` : ""}`, ok: `Run · ≈ ${n(Math.round(cost))} credits`, danger: !!over });
     if (ok) startJob("run", {}, b.id, "Running prompts", after || (() => route()));
   };
 }
@@ -217,7 +218,7 @@ async function pageHome(v) {
     { k: "name", t: "Brand", w: 220, f: (x) => `<b>${esc(x.name)}</b>` }, { k: "domain", t: "Domain", w: 200 }, { k: "prompts", t: "Prompts", w: 90, num: 1 },
     { k: "engines", t: "Engines", w: 90, num: 1, v: (x) => x.engines.length }, { k: "last_day", t: "Last run", w: 120, f: (x) => x.last_day ? esc(shortDate(x.last_day)) : '<span class="s">never</span>' },
     { k: "schedule", t: "Schedule", w: 120, f: (x) => `<span class="${x.schedule === "off" ? "muted" : ""}">${esc((SCHED[x.schedule] || x.schedule).replace(/:.*/, ""))}</span>` },
-    { k: "gsc_site", t: "Warehouse", w: 200, f: (x) => `${x.gsc_site ? '<span class="tag">GSC</span>' : ""}${x.ga4_property ? '<span class="tag">GA4</span>' : ""}` || '<span class="s">—</span>' },
+    { k: "gsc_site", t: "Google", w: 200, f: (x) => `${x.gsc_site ? '<span class="tag">GSC</span>' : ""}${x.ga4_property ? '<span class="tag">GA4</span>' : ""}` || '<span class="s">—</span>' },
   ] });
 }
 
@@ -238,7 +239,7 @@ async function pageOverview(v, qs, t) {
   if (!o.lastRun) {
     v.innerHTML = `<div class="ph"><div><h1>${esc(b.name)}</h1><p class="about">${esc(b.about || b.domain)}</p></div></div>
       <div class="card"><div class="card-h">No answers yet</div><div class="card-b"><p class="desc">${plural(b.prompts || 0, "prompt")} ready on ${plural(b.engines.length, "engine")}. The first run takes a few minutes to an hour (ChatGPT answers take about a minute each, many run at once). Nothing runs on its own until you pick a schedule in <a class="lnk" href="#/b/${b.id}/settings">Settings</a>.</p>
-      <div style="display:flex;gap:8px;margin-top:12px"><button class="btn btn-primary" id="b_first">${ic("play")}Run the first check · ≈ ${runEstimate(b, b.prompts || 0)} credits</button><a class="btn btn-outline" href="#/b/${b.id}/prompts">Review prompts</a></div></div></div>`;
+      <div style="display:flex;gap:8px;margin-top:12px"><button class="btn btn-primary" id="b_first">${ic("play")}Run the first check · ≈ ${usd(runEstimate(b, b.prompts || 0))}</button><a class="btn btn-outline" href="#/b/${b.id}/prompts">Review prompts</a></div></div></div>`;
     $("#b_first").onclick = () => startJob("run", {}, b.id, "First run", () => route());
     return;
   }
@@ -290,7 +291,7 @@ async function pagePrompts(v, qs, t) {
       { t: "Delete", icon: "trash", fn: async (sel) => { if (await ask({ title: `Delete ${plural(sel.length, "prompt")}?`, desc: "Their saved answers are deleted too.", ok: "Delete", danger: true })) { await api("/api/prompts/bulk", { body: { ids: sel.map((x) => x.id), action: "delete" } }); route(); } } },
     ],
     cols: [
-      { k: "prompt", t: "Prompt", w: 400, f: (x) => `<span title="${esc(x.prompt)}" style="${x.active ? "" : "opacity:.45"}">${esc(x.prompt)}</span>${x.source === "gsc" ? '<span class="tag" title="From Search Console">GSC</span>' : x.source === "keywords" ? '<span class="tag" title="Keyword research (DataForSEO)">KW</span>' : ""}${x.branded ? '<span class="tag you" title="Names your brand: counts for sentiment + facts, not for visibility">BRAND</span>' : ""}${x.audience === "dev" ? '<span class="tag" title="Developer prompt: also asked to the coding-agent engines">DEV</span>' : ""}${x.lang ? `<span class="tag" title="Wording">${esc(x.lang)}</span>` : ""}${x.country ? `<span class="tag" title="Asked from this country">${esc(x.country)}</span>` : ""}${["calls", "tickets", "chats", "reddit", "reviews"].includes(x.source) ? `<span class="tag" title="${esc(x.quote || "")}">${esc(x.source.toUpperCase())}</span>` : ""}${x.active ? "" : '<span class="tag">paused</span>'}` },
+      { k: "prompt", t: "Prompt", w: 400, f: (x) => `<span title="${esc(x.prompt)}" style="${x.active ? "" : "opacity:.45"}">${esc(x.prompt)}</span>${x.source === "gsc" ? '<span class="tag" title="From Search Console">GSC</span>' : x.source === "keywords" ? '<span class="tag" title="Keyword research">KW</span>' : ""}${x.branded ? '<span class="tag you" title="Names your brand: counts for sentiment + facts, not for visibility">BRAND</span>' : ""}${x.audience === "dev" ? '<span class="tag" title="Developer prompt: also asked to the coding-agent engines">DEV</span>' : ""}${x.lang ? `<span class="tag" title="Wording">${esc(x.lang)}</span>` : ""}${x.country ? `<span class="tag" title="Asked from this country">${esc(x.country)}</span>` : ""}${["calls", "tickets", "chats", "reddit", "reviews"].includes(x.source) ? `<span class="tag" title="${esc(x.quote || "")}">${esc(x.source.toUpperCase())}</span>` : ""}${x.active ? "" : '<span class="tag">paused</span>'}` },
       { k: "topic", t: "Topic", w: 150, f: (x) => `<span class="muted">${esc(x.topic)}</span>` },
       { k: "volume", t: "Volume", w: 84, num: 1, tip: "Google searches per month (DataForSEO)", f: (x) => (x.volume == null ? '<span class="s">—</span>' : n(x.volume)) },
       { k: "visibility", t: "Visibility", w: 92, num: 1, tip: "Share of answers in the window that name you", v: (x) => (x.answers ? x.visibility : null), f: (x) => x.answers ? `<b class="${x.visibility >= 50 ? "up" : x.visibility === 0 ? "down" : ""}">${pc(x.visibility)}</b>` : '<span class="s">—</span>' },
@@ -312,14 +313,14 @@ async function pagePrompts(v, qs, t) {
     if (r && r.prompts.trim()) { const x = await api(`/api/brands/${b.id}/prompts`, { body: r }).catch(fail); if (x) { toast(`${plural(x.added, "prompt")} added`); route(); } }
   };
   $("#b_kw").onclick = async () => {
-    const r = await ask({ title: "Research keywords", desc: "Finds real \"best X for Y\" searches with Google volume (DataForSEO), then Haiku keeps the ones your buyers type. You pick which to track. About 15–25 credits.", ok: "Research",
-      body: `<label class="label">Category terms <span class="opt">optional, comma separated; Haiku adds its own</span></label><input id="kw_s" placeholder="e.g. lead generation, b2b leads"><label class="label">Who you sell to <span class="opt">optional: industries or roles, for the "for Y" part</span></label><input id="kw_a" placeholder="e.g. cleaning businesses, roofers, dentists"><label class="label">How many to suggest</label><select id="kw_n"><option>15</option><option selected>25</option><option>40</option></select><label class="label">Min monthly searches</label><select id="kw_v"><option value="0">any (keeps niche combos)</option><option value="10" selected>10</option><option value="50">50</option><option value="200">200</option></select>`,
+    const r = await ask({ title: "Research keywords", desc: `Finds real "best X for Y" searches with Google volume and keeps the ones your buyers type. You pick which to track. This costs ${about("keywords")}.`, ok: "Research",
+      body: `<label class="label">Category terms <span class="opt">optional, comma separated; more are added</span></label><input id="kw_s" placeholder="e.g. lead generation, b2b leads"><label class="label">Who you sell to <span class="opt">optional: industries or roles, for the "for Y" part</span></label><input id="kw_a" placeholder="e.g. cleaning businesses, roofers, dentists"><label class="label">How many to suggest</label><select id="kw_n"><option>15</option><option selected>25</option><option>40</option></select><label class="label">Min monthly searches</label><select id="kw_v"><option value="0">any (keeps niche combos)</option><option value="10" selected>10</option><option value="50">50</option><option value="200">200</option></select>`,
       read: (d) => ({ seeds: $("#kw_s", d).value.split(",").map((s) => s.trim()).filter(Boolean), audiences: $("#kw_a", d).value.split(",").map((s) => s.trim()).filter(Boolean), count: Number($("#kw_n", d).value), minVolume: Number($("#kw_v", d).value) }) });
     if (r) startJob("keywords", r, b.id, "Researching keywords", (j) => pickKeywords(b, j.result));
   };
   $("#b_mine").onclick = () => mineDialog(b);
   $("#b_gen").onclick = async () => {
-    const r = await ask({ title: "Write prompts with AI", desc: "Haiku writes new buyer prompts for a topic, unlike the ones you have. Under 1 credit.", ok: "Write",
+    const r = await ask({ title: "Write prompts with AI", desc: `Writes new buyer prompts for a topic, unlike the ones you have. This costs ${about("prompts")}.`, ok: "Write",
       body: `<label class="label">Topic</label><input id="gp_t" list="gp_tl" placeholder="e.g. Alternatives"><datalist id="gp_tl">${topics.map((x) => `<option value="${esc(x.name)}">`).join("")}</datalist><label class="label">Buyer <span class="opt">optional</span></label><input id="gp_p" placeholder="e.g. head of growth at a DTC brand"><label class="label">How many</label><select id="gp_n"><option>5</option><option selected>10</option><option>20</option></select>`,
       read: (d) => ({ topic: $("#gp_t", d).value.trim(), persona: $("#gp_p", d).value.trim(), count: Number($("#gp_n", d).value) }) });
     if (r && r.topic) startJob("prompts", r, b.id, `Writing prompts for ${r.topic}`, (j) => { toast(`${plural(j.result.added, "prompt")} added`); route(); });
@@ -332,7 +333,7 @@ async function pickKeywords(b, r) {
   const list = r.candidates.filter((c) => !c.tracked);
   if (!list.length) { toast("No new keywords found. Try other category terms or a lower minimum volume.", 5000); return; }
   list.sort((x, y) => (y.pick - x.pick) || ((y.volume || 0) - (x.volume || 0)));
-  const sel = await ask({ title: `${r.picked} keywords picked from ${r.candidates.length}`, desc: `Seeds: ${r.seeds.join(", ")}. Ticked = Haiku's picks for your buyers. Sorted by picks, then volume.`, ok: "Track selected",
+  const sel = await ask({ title: `${r.picked} keywords picked from ${r.candidates.length}`, desc: `Seeds: ${r.seeds.join(", ")}. Ticked = picked for your buyers. Sorted by picks, then volume.`, ok: "Track selected",
     body: `<div style="max-height:55vh;overflow:auto;margin-top:8px">${list.map((c, i) => `<label class="check" style="margin-top:8px;align-items:flex-start"><input type="checkbox" data-kw="${i}" ${c.pick ? "checked" : ""}><span style="flex:1">${esc(c.keyword)}<small>${n(c.volume)}/mo${c.cpc ? ` · $${Number(c.cpc).toFixed(2)} CPC` : ""}${c.topic ? ` · ${esc(c.topic)}` : ""}${c.source === "best-x-for-y" ? " · best-X-for-Y idea" : ""}</small></span></label>`).join("")}</div>`,
     read: (d) => [...d.querySelectorAll("[data-kw]")].filter((x) => x.checked).map((x) => list[x.dataset.kw]) });
   if (!sel || !sel.length) return;
@@ -430,7 +431,7 @@ async function pageCitations(v, qs, t) {
       { k: "url", t: "Page", w: 460, f: (x) => `${link(x.url, x.title || pathOf(x.url))}<span class="muted" style="margin-left:6px;font-size:12px">${esc(x.domain)}</span>` },
       { k: "type", t: "Type", w: 120, f: (x) => tyB(x.type) }, { k: "answers", t: "Answers", w: 100, num: 1 }, { k: "prompts", t: "Prompts", w: 90, num: 1 },
       { k: "engines", t: "Engines", w: 120, nosort: 1, f: engCell },
-      ...(k === "you" ? [] : [{ k: "act", t: "", w: 130, nosort: 1, f: (x) => `<button class="btn btn-outline btn-xs" data-why="${esc(x.url)}" title="Why the engines trust this page over yours (≈ 4 credits)">${ic("eye", "sm")}Why them</button>` }]),
+      ...(k === "you" ? [] : [{ k: "act", t: "", w: 130, nosort: 1, f: (x) => `<button class="btn btn-outline btn-xs" data-why="${esc(x.url)}" title="Why the engines trust this page over yours (${about("compare")})">${ic("eye", "sm")}Why them</button>` }]),
     ] });
   });
   v.addEventListener("click", (e) => { const w = e.target.closest("[data-why]"); if (!w) return; e.stopPropagation(); whyThem(b, { theirUrl: w.dataset.why }); }, true);
@@ -448,7 +449,7 @@ async function pageSentiment(v, qs, t) {
     <div class="rh"><h2>What the answers say about you</h2></div><div data-w class="mt"></div>`;
   wireFilters(v);
   $("#tactions").innerHTML = r.facts.length ? `<button class="btn btn-outline btn-sm" id="s_trace">${ic("search")}Trace wrong claims to their source</button>` : "";
-  if (r.facts.length) $("#s_trace").onclick = async () => { if (await ask({ title: "Trace wrong claims", desc: "Reads the pages each wrong answer cites and finds the one that says it (≈ 0.4 credits per page, up to 80 pages). Third-party pages that say it go to Outreach as corrections.", ok: "Trace" })) startJob("trace", { days: 30 }, b.id, "Tracing wrong claims", () => go(`#/b/${b.id}/outreach`)); };
+  if (r.facts.length) $("#s_trace").onclick = async () => { if (await ask({ title: "Trace wrong claims", desc: `Reads the pages each wrong answer cites and finds the one that says it (up to 80 pages, ${about("trace")}). Third-party pages that say it go to Outreach as corrections.`, ok: "Trace" })) startJob("trace", { days: 30 }, b.id, "Tracing wrong claims", () => go(`#/b/${b.id}/outreach`)); };
   v.insertAdjacentHTML("beforeend", `<div class="rh"><h2>Where the wrong claims come from</h2><p>Pages an engine cited for a wrong answer, and whether the page says it.</p></div><div data-tr class="mt"></div>`);
   api(`/api/brands/${b.id}/traces`).then((tr) => { if (t !== S.token) return; grid($("[data-tr]", v), { csv: `${b.domain}-claim-sources`, key: (x) => x.id, rows: tr, height: 360, empty: "Nothing traced yet.", sort: { k: "verdict", dir: 1 }, cols: [
     { k: "verdict", t: "Page", w: 100, f: (x) => `<span class="pill ${x.verdict === "states" ? "down" : ""}">${esc(x.verdict)}</span>` },
@@ -471,14 +472,14 @@ async function pageSentiment(v, qs, t) {
   ] });
 }
 
-// ---------- AI traffic: GA4 + Search Console from the warehouse ----------
+// ---------- AI traffic: GA4 + Search Console ----------
 async function pageTraffic(v, qs, t) {
   const b = await needBrand();
   const days = qs.get("days") || 28;
   const r = await api(`/api/brands/${b.id}/traffic?days=${days}`);
   if (t !== S.token) return;
   const g = r.ga4, s = r.gsc;
-  const conn = (x, what) => x.connected ? "" : `<div class="card"><div class="card-b">${nothing(`${what} is not connected. ${x.error ? esc(x.error) + " " : ""}Pick it in <a class="lnk" href="#/b/${b.id}/settings">settings</a> (sources come from the Graphed warehouse).`)}</div></div>`;
+  const conn = (x, what) => x.connected ? "" : `<div class="card"><div class="card-b">${nothing(`${what} is not connected. ${x.error ? esc(x.error) + " " : ""}Pick it in <a class="lnk" href="#/b/${b.id}/settings">settings</a>.`)}</div></div>`;
   let gaHtml = conn(g, "GA4");
   if (g.connected) {
     const labels = g.daily.map((d) => d.day);
@@ -499,7 +500,7 @@ async function pageTraffic(v, qs, t) {
       <div class="card"><div class="card-h">Impressions vs clicks <span class="muted">each scaled to its own max · a widening gap means people get the answer on Google</span>${legend(series, "#sc_ch")}</div><div class="card-b" id="sc_ch">${lineChart(labels, series, { max: 100 })}</div></div>
       <div class="rh"><h2>Question-style searches</h2><p>Long and question-form queries from Search Console are what people also ask AI. Select and track them as prompts.</p></div><div data-q class="mt"></div>`;
   }
-  v.innerHTML = `<div class="ph"><div><h1>AI traffic</h1><p>What the assistants send you, from GA4 and Search Console in the Graphed warehouse (free). Pages AI cites are joined with the sessions AI sends to the same page.</p></div><span class="grow"></span>${filters(qs, [], { engine: false, topic: false, dayOpts: [28, 7, 90, 180] })}</div>
+  v.innerHTML = `<div class="ph"><div><h1>AI traffic</h1><p>What the assistants send you, from GA4 and Search Console (free). Pages AI cites are joined with the sessions AI sends to the same page.</p></div><span class="grow"></span>${filters(qs, [], { engine: false, topic: false, dayOpts: [28, 7, 90, 180] })}</div>
     <div class="rh"><h2>GA4: sessions from AI assistants</h2><p>${g.connected ? esc(g.property) : ""}</p></div>${gaHtml}
     <div class="rh"><h2>Your pages: cited × AI visits × Google</h2><p>Each of your pages that AI answers cite or AI assistants send visits to, with the times it was cited (tracked answers), AI-assistant sessions (GA4) and Google clicks and impressions (Search Console).</p></div><div data-pg class="mt"></div>
     <div class="rh"><h2>Search Console</h2><p>${s.connected ? esc(s.site) : ""}</p></div>${scHtml}
@@ -543,11 +544,11 @@ async function pageOpps(v, qs, t) {
   const r = await api(`/api/brands/${b.id}/opportunities?days=${qs.get("days") || 14}`);
   if (t !== S.token) return;
   const briefed = new Map(r.briefs.map((x) => [x.prompt_id, x.id]));
-  v.innerHTML = `<div class="ph"><div><h1>Opportunities</h1><p>Prompts where the engines name your competitors and name you in under a third of answers. Each row lists the pages those answers cite. Press Brief for a page plan and an outreach list (Sonnet, about 3 credits).</p></div><span class="grow"></span>${filters(qs, [], { engine: false, topic: false, dayOpts: [14, 7, 30, 90] })}</div><div data-g></div>
+  v.innerHTML = `<div class="ph"><div><h1>Opportunities</h1><p>Prompts where the engines name your competitors and name you in under a third of answers. Each row lists the pages those answers cite. Press Brief for a page plan and an outreach list (${about("brief")}).</p></div><span class="grow"></span>${filters(qs, [], { engine: false, topic: false, dayOpts: [14, 7, 30, 90] })}</div><div data-g></div>
     ${r.briefs.length ? `<div class="rh"><h2>Briefs</h2></div><div class="card mt"><div class="card-b flush"><div class="list">${r.briefs.map((x) => `<div class="li" style="cursor:pointer" data-brief="${x.id}"><span class="t">${esc(x.title)}</span><span class="num">${esc(ago(x.created_at))}</span></div>`).join("")}</div></div></div>` : ""}`;
   wireFilters(v);
   $("#tactions").innerHTML = `<button class="btn btn-outline btn-sm" id="op_ri">${ic("ai")}Research ideas</button>`;
-  $("#op_ri").onclick = async () => { if (await ask({ title: "Original research AI will cite", desc: "Sonnet proposes 5 studies or benchmarks from your prompts, open questions and the research pages AI already cites, with the full outline of the first; one runs on this app's own AI-answer data (the dataset is attached). About 4 credits.", ok: "Write ideas" })) startJob("research_ideas", {}, b.id, "Writing research ideas", (j) => { route(); openBrief(j.result.briefId); }); };
+  $("#op_ri").onclick = async () => { if (await ask({ title: "Original research AI will cite", desc: `Proposes 5 studies or benchmarks from your prompts, open questions and the research pages AI already cites, with the full outline of the first; one runs on this app's own AI-answer data (the dataset is attached). This costs ${about("research_ideas")}.`, ok: "Write ideas" })) startJob("research_ideas", {}, b.id, "Writing research ideas", (j) => { route(); openBrief(j.result.briefId); }); };
   grid($("[data-g]", v), { csv: `${b.domain}-opportunities`, key: (x) => x.id, rows: r.opportunities, sort: { k: "visibility", dir: 1 }, empty: "No gaps: you are named wherever a competitor is (or no run yet).", onRow: (x) => openAnswers(b, x.id), cols: [
     { k: "prompt", t: "Prompt", w: 380, f: (x) => `<span title="${esc(x.prompt)}">${esc(x.prompt)}</span>` },
     { k: "visibility", t: "You", w: 70, num: 1, f: (x) => `<b class="down">${pc(x.visibility)}</b>` },
@@ -571,55 +572,54 @@ async function openBrief(id) {
 // ---------- settings ----------
 async function pageSettings(v, qs, t) {
   const b = await needBrand();
-  const src = await api("/api/warehouse/sources").catch(() => ({ gsc: [], ga4: [] }));
+  const src = await api("/api/google/sources").catch((e) => ({ connected: true, gsc: [], ga4: [], errors: [e.message] }));
   if (t !== S.token) return;
-  const gv = b.gsc_schema ? `${b.gsc_schema}|${b.gsc_site}` : "", av = b.ga4_schema ? `${b.ga4_schema}|${b.ga4_property}` : "";
+  // The saved choice stays in the list also when Google did not send it this time.
+  const pickOf = (id, rows, value) => `<select id="${id}"><option value="">Not connected</option>${(value && !rows.some((x) => x.v === value) ? [{ v: value, t: value }, ...rows] : rows).map((x) => `<option value="${esc(x.v)}" ${value === x.v ? "selected" : ""}>${esc(x.t)}</option>`).join("")}</select>`;
   const sec = (h, d, body) => `<section class="setsec"><div><h3>${h}</h3><div class="desc">${d}</div></div><div class="fields">${body}</div></section>`;
   const ta = (id, val, h = 96, ph = "") => `<textarea id="${id}" style="font-family:var(--font);font-size:14px;min-height:${h}px" placeholder="${esc(ph)}">${esc(val)}</textarea>`;
   v.innerHTML = `<div class="ph"><div><h1>Settings</h1><p>${esc(b.domain)}</p></div></div>
     ${sec("Brand", "How the brand is matched in answers: its name, domain, and other names people use.", `<label class="label">Name</label><input id="s_name" value="${esc(b.name)}"><label class="label">Domain</label><input value="${esc(b.domain)}" disabled><label class="label">Other names <span class="opt">comma separated</span></label><input id="s_al" value="${esc(b.aliases.join(", "))}"><label class="label">About</label>${ta("s_about", b.about)}`)}
     ${sec("Ground truth", "Facts every engine should get right. Each answer that names you is checked against them; contradictions show on Sentiment + facts.", ta("s_facts", b.facts, 180, "- Pricing starts at $99/month\n- Integrates with Shopify and GA4"))}
     ${sec("Competitors", "One per line: name, domain. Mentions and cited pages count for each.", ta("s_comp", b.competitors.map((c) => [c.name, c.domain, ...(c.aliases || [])].filter(Boolean).join(", ")).join("\n"), 140, "Triple Whale, triplewhale.com"))}
-    ${sec("Engines", "ChatGPT, Google AI Overview, AI Mode, Gemini and Copilot are the logged-out consumer apps (cloro via Graphed Tools). Perplexity, Claude, the OpenAI API and the Gemini API are API answers with web search: compare them on API vs apps. Coding-agent engines answer only developer prompts.", `<div class="checks" style="height:auto;flex-direction:column;align-items:flex-start;gap:8px">${S.meta.engines.map((e) => `<label class="check"><input type="checkbox" data-eng="${e.id}" ${b.engines.includes(e.id) ? "checked" : ""}><span>${esc(e.name)}<small>${e.group === "agent" ? "coding agent, no web, developer prompts only" : e.via === "api" ? "API + web search" : "consumer app via cloro"} · ≈ ${n1(answerCr(b, e.id))} credits per answer</small></span></label>`).join("")}</div>
-      <label class="label">Country</label><input id="s_cc" value="${esc(b.country)}" style="width:90px" maxlength="2">
-      <label class="check"><input type="checkbox" id="s_fan" ${b.fanout ? "checked" : ""}><span>ChatGPT query fan-out<small>Shows the searches ChatGPT ran. +2 credits per ChatGPT answer.</small></span></label>`)}
-    ${sec("Graphed warehouse", "Search Console and GA4 synced into this Graphed account. Reading them costs no credits.", `<label class="label">Search Console site</label><select id="s_gsc"><option value="">Not connected</option>${src.gsc.map((x) => `<option value="${esc(x.schema + "|" + x.site)}" ${gv === x.schema + "|" + x.site ? "selected" : ""}>${esc(x.site)} · ${esc(x.schema)}</option>`).join("")}</select><label class="label">GA4 property</label><select id="s_ga4"><option value="">Not connected</option>${src.ga4.map((x) => `<option value="${esc(x.schema + "|" + x.property)}" ${av === x.schema + "|" + x.property ? "selected" : ""}>${esc(x.name)} · ${esc(x.schema)}</option>`).join("")}</select>`)}
-    ${sec("Schedule", `When the prompts run on their own (the daily job's time is set at deploy). A full run of ${plural(b.prompts || 0, "prompt")} is about ${n(runEstimate(b, b.prompts || 0))} credits. Rotate asks a seventh of the prompts each day, so every prompt runs once a week and the charts still move daily. Scheduled and agent runs stop at the daily limit; the rest waits for the next run.`, `<label class="label">Schedule</label><select id="s_sched">${Object.entries(SCHED).map(([k, t]) => `<option value="${k}" ${b.schedule === k ? "selected" : ""}>${t}</option>`).join("")}</select>
+    ${sec("Engines", "ChatGPT, Google AI Overview, AI Mode, Gemini, Copilot and Perplexity are the logged-out consumer apps. Claude, the OpenAI API and the Gemini API are API answers with web search: compare them on API vs apps. Coding-agent engines answer only developer prompts.", `<div class="checks" style="height:auto;flex-direction:column;align-items:flex-start;gap:8px">${S.meta.engines.map((e) => `<label class="check"><input type="checkbox" data-eng="${e.id}" ${b.engines.includes(e.id) ? "checked" : ""}><span>${esc(e.name)}<small>${e.group === "agent" ? "coding agent, no web, developer prompts only" : e.group === "api" ? "API + web search" : "consumer app"} · ≈ ${usd(answerUsd(e.id))} per answer</small></span></label>`).join("")}</div>
+      <label class="label">Country</label><input id="s_cc" value="${esc(b.country)}" style="width:90px" maxlength="2">`)}
+    ${sec("Google", "Search Console and GA4, read directly from Google. Free.", `${src.connected ? "" : `<div class="desc">Not connected: the app has no Google login yet (GOOGLE_CREDENTIALS, see AGENTS.md).</div>`}${(src.errors || []).map((e) => `<div class="desc">${esc(e)}</div>`).join("")}<label class="label">Search Console site</label>${pickOf("s_gsc", src.gsc.map((x) => ({ v: x.site, t: x.site })), b.gsc_site || "")}<label class="label">GA4 property</label>${pickOf("s_ga4", src.ga4.map((x) => ({ v: String(x.property), t: `${x.name}${x.account ? ` · ${x.account}` : ""}` })), b.ga4_property || "")}`)}
+    ${sec("Schedule", `When the prompts run on their own (the daily job's time is set at deploy). A full run of ${plural(b.prompts || 0, "prompt")} is about ${usd(runEstimate(b, b.prompts || 0))}. Rotate asks a seventh of the prompts each day, so every prompt runs once a week and the charts still move daily. Scheduled and agent runs stop at the daily limit; the rest waits for the next run.`, `<label class="label">Schedule</label><select id="s_sched">${Object.entries(SCHED).map(([k, t]) => `<option value="${k}" ${b.schedule === k ? "selected" : ""}>${t}</option>`).join("")}</select>
       <div id="s_wd_wrap" style="${b.schedule === "weekly" ? "" : "display:none"}"><label class="label">Day</label><select id="s_wd">${DOW.map((d, i) => `<option value="${i}" ${Number(b.weekday) === i ? "selected" : ""}>${d}</option>`).join("")}</select></div>
-      <label class="label">Daily credit limit <span class="opt">0 = no limit · 100 credits = $1</span></label><input id="s_cap" type="number" min="0" step="10" value="${esc(b.daily_cap)}" style="width:140px">
+      <label class="label">Daily limit <span class="opt">US dollars · 0 = no limit</span></label><input id="s_cap" type="number" min="0" step="0.5" value="${esc(b.daily_cap)}" style="width:140px">
       <div class="desc" id="s_cost"></div>`)}
     ${sec("Countries", "Answers change by country. A prompt can carry its own country (Prompts → Variants → countries); these are the countries offered there.", `<label class="label">Countries <span class="opt">2-letter codes, comma separated</span></label><input id="s_ctry" value="${esc((b.countries || []).join(", "))}" placeholder="US, GB, DE, IN">`)}
-    ${sec("Site check", "Robots.txt per AI bot, CDN / Cloudflare blocks, words without JavaScript, llms.txt, pricing in the HTML, sitemap URLs, dead cited URLs. Free (no credits), unless rendered pages are on.", `<label class="check"><input type="checkbox" id="s_site" ${b.site_weekly ? "checked" : ""}><span>Run every Monday<small>The action plan updates after each check.</small></span></label><label class="check"><input type="checkbox" id="s_srend" ${b.site_rendered ? "checked" : ""}><span>Also compare rendered pages<small>Shows what needs JavaScript. About 0.7 credits a check (Serper).</small></span></label>`)}
+    ${sec("Site check", "Robots.txt per AI bot, CDN / Cloudflare blocks, words without JavaScript, llms.txt, pricing in the HTML, sitemap URLs, dead cited URLs. Free, unless rendered pages are on.", `<label class="check"><input type="checkbox" id="s_site" ${b.site_weekly ? "checked" : ""}><span>Run every Monday<small>The action plan updates after each check.</small></span></label><label class="check"><input type="checkbox" id="s_srend" ${b.site_rendered ? "checked" : ""}><span>Also compare rendered pages<small>Shows what needs JavaScript. ${about("site")} a check.</small></span></label>`)}
     ${sec("Developers", "For products developers install. Packages are checked against npm / PyPI; deprecated patterns are flagged in what coding agents write. Turn on the coding-agent engines in Engines.", `<label class="label">Packages <span class="opt">one per line, npm:name or pypi:name</span></label>${ta("s_pk", ((b.devtool || {}).packages || []).map((p) => `${p.registry}:${p.name}`).join("\n"), 70, "npm:@acme/sdk\npypi:acme")}
       <label class="label">Docs URL</label><input id="s_docs" value="${esc((b.devtool || {}).docs_url || "")}" placeholder="https://docs.example.com">
       <label class="label">Deprecated calls <span class="opt">one per line: regex => fix</span></label>${ta("s_dep", ((b.devtool || {}).deprecated || []).map((d) => `${d.pattern}${d.fix ? " => " + d.fix : ""}`).join("\n"), 70, "acme\\.init\\( => new Acme({ apiKey })")}
       <label class="check"><input type="checkbox" id="s_watch" ${(b.devtool || {}).watch ? "checked" : ""}><span>Watch releases<small>Checks npm / PyPI every day (free).</small></span></label>
-      <label class="check"><input type="checkbox" id="s_auto" ${(b.devtool || {}).auto_test ? "checked" : ""}><span>Test again after each release<small>A new major or minor version queues the agent tests and the developer prompts (costs credits).</small></span></label>
-      <label class="label">Test keys for agent tests <span class="opt">names of project secrets, comma separated, also declared at deploy (deploy.sh --secrets); the sandbox gets them as environment variables</span></label><input id="s_aenv" value="${esc((b.agent_env || []).join(", "))}" placeholder="ACME_TEST_API_KEY">`)}
+      <label class="check"><input type="checkbox" id="s_auto" ${(b.devtool || {}).auto_test ? "checked" : ""}><span>Test again after each release<small>A new major or minor version queues the agent tests and the developer prompts (${about("agent_test")} a test).</small></span></label>
+      <label class="label">Test keys for agent tests <span class="opt">names of app secrets, comma separated: add each to env in app.json and save it with app.mjs secret. The sandbox gets them as environment variables</span></label><input id="s_aenv" value="${esc((b.agent_env || []).join(", "))}" placeholder="ACME_TEST_API_KEY">`)}
     ${sec("Money", "What one customer is worth and how many AI visitors become customers. With a deal value set, each prompt task in the action plan shows the revenue a month it costs. Leave the rate empty for 2%.", `<label class="label">Deal value <span class="opt">USD per customer</span></label><input id="s_deal" type="number" min="0" value="${esc(b.deal_value ?? "")}" style="width:160px" placeholder="e.g. 6000"><label class="label">AI visitor → customer rate <span class="opt">0-1, e.g. 0.02</span></label><input id="s_conv" type="number" min="0" max="1" step="0.005" value="${esc(b.conv_rate ?? "")}" style="width:160px" placeholder="0.02">`)}
-    ${sec("Publishing", "Where an approved fix goes when you press Publish, and where outreach is sent. Nothing goes out on its own. GitHub needs the project secret GITHUB_TOKEN, Instantly needs INSTANTLY_API_KEY: set the secret, then deploy again with it declared (the skill's deploy.sh --secrets NAME). The Instantly campaign's email should use {{subject}} and {{body}}.", `<label class="label">Publish webhook <span class="opt">https, gets the fix as JSON (Zapier, Make, n8n, your CMS)</span></label><input id="s_pwh" value="${esc((b.publish || {}).webhook || "")}" placeholder="https://hooks.zapier.com/…">
+    ${sec("Publishing", "Where an approved fix goes when you press Publish, and where outreach is sent. Nothing goes out on its own. GitHub needs the app secret GITHUB_TOKEN, Instantly needs INSTANTLY_API_KEY: save it with app.mjs secret. The Instantly campaign's email should use {{subject}} and {{body}}.", `<label class="label">Publish webhook <span class="opt">https, gets the fix as JSON (Zapier, Make, n8n, your CMS)</span></label><input id="s_pwh" value="${esc((b.publish || {}).webhook || "")}" placeholder="https://hooks.zapier.com/…">
       <label class="label">GitHub repo <span class="opt">owner/name: a pull request per fix</span></label><input id="s_ghr" value="${esc(((b.publish || {}).github || {}).repo || "")}" placeholder="acme/website"><div style="display:flex;gap:8px"><div><label class="label">Base branch</label><input id="s_ghb" value="${esc(((b.publish || {}).github || {}).branch || "main")}"></div><div style="flex:1"><label class="label">Folder</label><input id="s_ghd" value="${esc(((b.publish || {}).github || {}).dir || "ai-search-fixes")}"></div></div>
       <label class="label">Instantly campaign id <span class="opt">for outreach Send</span></label><input id="s_inst" value="${esc((b.publish || {}).instantly_campaign || "")}">`)}
-    ${sec("Alerts", "A daily watch: an engine's model changed, visibility moved, prompts won or lost, new brands in answers, a competitor's homepage or pricing page changed. Free, except reruns.", `<label class="check"><input type="checkbox" id="s_aon" ${(b.alerts || {}).on ? "checked" : ""}><span>Watch every day</span></label><label class="label">Slack incoming webhook</label><input id="s_asl" value="${esc((b.alerts || {}).slack || "")}" placeholder="https://hooks.slack.com/services/…"><label class="label">Alert webhook <span class="opt">optional</span></label><input id="s_awh" value="${esc((b.alerts || {}).webhook || "")}"><label class="check"><input type="checkbox" id="s_arr" ${(b.alerts || {}).rerun ? "checked" : ""}><span>Rerun on a change<small>A model change reruns that engine; a competitor page change reruns the prompts that name it. Inside the daily credit limit.</small></span></label>`)}
+    ${sec("Alerts", "A daily watch: an engine's model changed, visibility moved, prompts won or lost, new brands in answers, a competitor's homepage or pricing page changed. Free, except reruns.", `<label class="check"><input type="checkbox" id="s_aon" ${(b.alerts || {}).on ? "checked" : ""}><span>Watch every day</span></label><label class="label">Slack incoming webhook</label><input id="s_asl" value="${esc((b.alerts || {}).slack || "")}" placeholder="https://hooks.slack.com/services/…"><label class="label">Alert webhook <span class="opt">optional</span></label><input id="s_awh" value="${esc((b.alerts || {}).webhook || "")}"><label class="check"><input type="checkbox" id="s_arr" ${(b.alerts || {}).rerun ? "checked" : ""}><span>Rerun on a change<small>A model change reruns that engine; a competitor page change reruns the prompts that name it. Inside the daily limit.</small></span></label>`)}
     ${sec("Delete brand", "Removes prompts, answers and briefs. You cannot undo this.", `<button class="btn btn-outline" style="color:var(--destructive);border-color:#fecaca" id="s_del">${ic("trash")}Delete ${esc(b.name)}</button>`)}
     <div class="setbar"><button class="btn btn-primary" id="s_save">Save changes</button><span class="muted" id="s_state" style="font-size:13px"></span></div>`;
   v.querySelectorAll("input,select,textarea").forEach((x) => x.addEventListener("input", () => { $("#s_state").textContent = "Unsaved changes"; }));
   const costLine = () => {
-    // From the form as it is now (engines, fan-out), not the saved settings.
-    const cur = { ...b, engines: [...v.querySelectorAll("[data-eng]")].filter((c) => c.checked).map((c) => c.dataset.eng), fanout: $("#s_fan").checked };
+    // From the form as it is now (engines), not the saved settings.
+    const cur = { ...b, engines: [...v.querySelectorAll("[data-eng]")].filter((c) => c.checked).map((c) => c.dataset.eng) };
     const per = runEstimate(cur, b.prompts || 0), s = $("#s_sched").value, cap = Number($("#s_cap").value) || 0;
     const day = { off: 0, daily: per, weekly: per / 7, rotate: per / 7 }[s];
     $("#s_wd_wrap").style.display = s === "weekly" ? "" : "none";
-    $("#s_cost").textContent = s === "off" ? "No scheduled runs." : `About ${n(Math.round(day))} credits a day on average ($${(day * 30 / 100).toFixed(0)} a month)${cap && (s === "daily" ? per : s === "rotate" ? per / 7 : per) > cap ? `. A run is bigger than the daily limit of ${n(cap)}: it stops at the limit.` : "."}`;
+    $("#s_cost").textContent = s === "off" ? "No scheduled runs." : `About ${usd(day)} a day on average (${usd(day * 30)} a month)${cap && (s === "daily" ? per : s === "rotate" ? per / 7 : per) > cap ? `. A run is bigger than the daily limit of ${usd(cap)}: it stops at the limit.` : "."}`;
   };
-  ["#s_sched", "#s_cap", "#s_fan"].forEach((id) => $(id).addEventListener("input", costLine));
+  ["#s_sched", "#s_cap"].forEach((id) => $(id).addEventListener("input", costLine));
   v.querySelectorAll("[data-eng]").forEach((c) => c.addEventListener("change", costLine));
   costLine();
   $("#s_save").onclick = async () => {
-    const sp = (x) => { const [schema, ...rest] = x.split("|"); return x ? { schema, site: rest.join("|"), property: rest.join("|") } : null; };
     try {
       await api(`/api/brands/${b.id}`, { method: "PATCH", body: { name: $("#s_name").value, aliases: $("#s_al").value, about: $("#s_about").value, facts: $("#s_facts").value, competitors: $("#s_comp").value,
-        engines: [...v.querySelectorAll("[data-eng]")].filter((c) => c.checked).map((c) => c.dataset.eng), country: $("#s_cc").value || "US", fanout: $("#s_fan").checked, schedule: $("#s_sched").value, weekday: Number($("#s_wd").value), dailyCap: Number($("#s_cap").value) || 0, gsc: sp($("#s_gsc").value), ga4: sp($("#s_ga4").value),
+        engines: [...v.querySelectorAll("[data-eng]")].filter((c) => c.checked).map((c) => c.dataset.eng), country: $("#s_cc").value || "US", schedule: $("#s_sched").value, weekday: Number($("#s_wd").value), dailyCap: Number($("#s_cap").value) || 0, gscSite: $("#s_gsc").value, ga4Property: $("#s_ga4").value,
         countries: $("#s_ctry").value, siteWeekly: $("#s_site").checked, siteRendered: $("#s_srend").checked, devtool: { packages: $("#s_pk").value, docs_url: $("#s_docs").value.trim(), deprecated: $("#s_dep").value, watch: $("#s_watch").checked, auto_test: $("#s_auto").checked },
         dealValue: $("#s_deal").value, convRate: $("#s_conv").value, agentEnv: $("#s_aenv").value,
         publish: { webhook: $("#s_pwh").value.trim(), github: { repo: $("#s_ghr").value.trim(), branch: $("#s_ghb").value.trim(), dir: $("#s_ghd").value.trim() }, instantly_campaign: $("#s_inst").value.trim() },
@@ -636,7 +636,7 @@ async function pageAgent(v, qs, t) {
   const r = await api("/api/tokens");
   if (t !== S.token) return;
   const url = location.origin + "/mcp";
-  v.innerHTML = `<div class="ph"><div><h1>Agent access</h1><p>Connect Claude Code, Cursor or any MCP client. The agent can read every report here (visibility, prompts, answers, citations, sentiment, AI traffic) and add brands, prompts and runs. Runs it starts stop at each brand's daily credit limit.</p></div><span class="grow"></span><button class="btn btn-primary" id="a_new">${ic("plus")}Create token</button></div>
+  v.innerHTML = `<div class="ph"><div><h1>Agent access</h1><p>Connect Claude Code, Cursor or any MCP client. The agent can read every report here (visibility, prompts, answers, citations, sentiment, AI traffic) and add brands, prompts and runs. Runs it starts stop at each brand's daily limit.</p></div><span class="grow"></span><button class="btn btn-primary" id="a_new">${ic("plus")}Create token</button></div>
     <div class="card"><div class="card-h">MCP endpoint</div><div class="card-b"><div class="codeline"><code>${esc(url)}</code><button class="btn btn-ghost btn-xs" data-copy="${esc(url)}">${ic("copy", "sm")}Copy</button></div><div class="desc">Streamable HTTP. Send <code>Authorization: Bearer &lt;token&gt;</code>. A request without a valid token is refused.</div></div></div>
     <div class="grid2 mt"><div data-tk></div><div data-tl></div></div>`;
   hydrate(v);
@@ -666,25 +666,24 @@ async function pageAgent(v, qs, t) {
   };
 }
 
-// ---------- credits ----------
-async function pageCredits(v) {
-  head("Credits");
-  const r = await api("/api/credits");
-  const byDay = new Map(r.byDay.map((d) => [d.day, d.credits]));
+// ---------- spending ----------
+async function pageSpending(v) {
+  head("Spending");
+  const r = await api("/api/spending");
+  const byDay = new Map(r.byDay.map((d) => [d.day, d.usd]));
   const days = []; for (let i = 29; i >= 0; i--) { const d = new Date(Date.now() - i * 864e5).toISOString().slice(0, 10); days.push([d, byDay.get(d) || 0]); }
-  const m = Math.max(...days.map((d) => d[1]), 1);
-  const name = (t) => ({ "cloro:async": "cloro · AI answers (batch)", "cloro:monitor": "cloro · AI answers", "serper:scrape": "Serper · page read" }[t] || t.replace(/^llm:/, "AI · ").replace(/:online$/, " + web search"));
-  v.innerHTML = `<div class="ph"><div><h1>Credits</h1><p>Graphed credits this app spent (1 credit = 1¢).</p></div></div>
-    <div class="stats">${stat("Last 30 days", cr(r.d30), money(r.d30 / 100))}</div>
-    <div class="card"><div class="card-h">Credits per day <span class="muted">last 30 days</span></div><div class="card-b"><div class="bars">${days.map(([d, c], i) => `<div class="b ${c ? "" : "zero"}" title="${esc(shortDate(d))}: ${cr(c)} credits"><span>${c ? Math.round(c) : ""}</span><i style="height:${c ? Math.max(2, (c / m) * 78) : 1.5}%"></i><span class="x">${i % 5 === 4 || i === 29 ? esc(shortDate(d)) : ""}</span></div>`).join("")}</div></div></div>
+  const m = Math.max(...days.map((d) => d[1]), 0.01);
+  v.innerHTML = `<div class="ph"><div><h1>Spending</h1><p>What this app paid for lookups and language models, in US dollars.</p></div></div>
+    <div class="stats">${stat("Last 30 days", usd(r.d30), "lookups + language models")}</div>
+    <div class="card"><div class="card-h">Dollars per day <span class="muted">last 30 days</span></div><div class="card-b"><div class="bars">${days.map(([d, c], i) => `<div class="b ${c ? "" : "zero"}" title="${esc(shortDate(d))}: ${usd(c)}"><span>${c >= 0.01 ? c.toFixed(2) : ""}</span><i style="height:${c ? Math.max(2, (c / m) * 78) : 1.5}%"></i><span class="x">${i % 5 === 4 || i === 29 ? esc(shortDate(d)) : ""}</span></div>`).join("")}</div></div></div>
     <div class="grid2 mt"><div data-t></div><div data-p></div></div>`;
-  grid($("[data-t]", v), { key: (x) => x.tool, search: false, title: "By tool", rows: r.byTool, sort: { k: "credits", dir: -1 }, cols: [{ k: "tool", t: "Tool", w: 300, f: (x) => esc(name(x.tool)) }, { k: "calls", t: "Calls", w: 80, num: 1 }, { k: "credits", t: "Credits", w: 90, num: 1, f: (x) => cr(x.credits) }] });
-  grid($("[data-p]", v), { key: (x) => x.name, search: false, title: "By brand", rows: r.byBrand, sort: { k: "credits", dir: -1 }, cols: [{ k: "name", t: "Brand", w: 240 }, { k: "credits", t: "Credits", w: 100, num: 1, f: (x) => cr(x.credits) }] });
+  grid($("[data-t]", v), { key: (x) => x.what, search: false, title: "By call", rows: r.byWhat, sort: { k: "usd", dir: -1 }, cols: [{ k: "what", t: "Call", w: 300, f: (x) => esc(x.what) }, { k: "calls", t: "Calls", w: 80, num: 1 }, { k: "usd", t: "Spent", w: 90, num: 1, f: (x) => usd(x.usd) }] });
+  grid($("[data-p]", v), { key: (x) => x.name, search: false, title: "By brand", rows: r.byBrand, sort: { k: "usd", dir: -1 }, cols: [{ k: "name", t: "Brand", w: 240 }, { k: "usd", t: "Spent", w: 100, num: 1, f: (x) => usd(x.usd) }] });
 }
 
 // ---------- new brand ----------
 async function newBrand() {
-  const r = await ask({ title: "New brand", desc: "Graphed reads the homepage, writes the about + facts, picks competitors and topics, researches about 20 \"best X for Y\" keywords with Google volume (DataForSEO), writes about 10 buyer prompts, and finds Search Console + GA4 in the warehouse. About 30 credits.", ok: "Create brand · ≈ 30 credits",
+  const r = await ask({ title: "New brand", desc: `Reads the homepage, writes the about + facts, picks competitors and topics, researches about 20 "best X for Y" keywords with Google volume, writes about 10 buyer prompts, and finds its Search Console site + GA4 property. This costs ${about("setup")}.`, ok: `Create brand · ≈ ${usd(S.meta.jobUsd.setup)}`,
     body: `<label class="label">Domain</label><input id="nb_dom" placeholder="example.com"><label class="label">Name <span class="opt">optional</span></label><input id="nb_name" placeholder="Example"><label class="label">Competitors <span class="opt">optional, one per line: name, domain</span></label><textarea id="nb_comp" style="min-height:80px;font-family:var(--font);font-size:14px" placeholder="Rival, rival.com"></textarea><label class="label">Topics <span class="opt">optional, comma separated</span></label><input id="nb_top" placeholder="pricing, alternatives, integrations">`,
     read: (d) => ({ domain: $("#nb_dom", d).value, name: $("#nb_name", d).value.trim() || undefined, competitors: $("#nb_comp", d).value, topics: $("#nb_top", d).value }) });
   if (!r || !r.domain) return;
@@ -698,7 +697,7 @@ async function newBrand() {
   try {
     S.meta = await api("/api/meta");
     await loadBrands();
-    api("/api/credits").then((c) => { $("#cr30").textContent = cr(c.d30); }).catch(() => {});
+    api("/api/spending").then((c) => { $("#usd30").textContent = usd(c.d30); }).catch(() => {});
   } catch (e) { fail(e); }
   if (!location.hash) location.hash = S.brands.length ? `#/b/${S.brands[0].id}` : "#/";
   route();

@@ -1,6 +1,5 @@
-// Setup steps a person or their coding agent runs: the memory from a website, and a test in Slack
-// (a direct message to the person plus a real first request, end to end). Used by the status page
-// (server.mjs) and the terminal (cli.mjs memory | hello).
+// Setup steps a person or their coding agent starts (/api/setup/memory, /api/setup/hello): the memory from a website,
+// and a test in Slack (a direct message to the person plus a real first request, end to end).
 import crypto from "node:crypto";
 
 export const safeKey = (s) => String(s).replace(/[^A-Za-z0-9._-]/g, "_");
@@ -24,8 +23,8 @@ export function memoryPrompt(site) {
     `Set up your memory. The company's website is ${site}.`,
     "",
     "1. Read the website: the home page, and the product, pricing and about pages if they exist.",
-    "2. Run `graphed sources list`. For each connected source, run `graphed warehouse schema <schema>` and note the main tables.",
-    "3. Rewrite ~/brain/CLAUDE.md. Keep its headings and fill them in: the company (what it sells, to whom, the main marketing channels), the data (the account id, each source with its schema and main tables), and tool notes. Delete the line that says `setup: not written yet`. Keep it under 80 short lines.",
+    "2. Run `tools`. If it lists search-sites and analytics-properties, run both and note which Search Console sites and Google Analytics properties are connected.",
+    "3. Rewrite ~/brain/CLAUDE.md. Keep its headings and fill them in: the company (what it sells, to whom, the main marketing channels), the data (the connected sites and properties), and tool notes. Delete the line that says `setup: not written yet`. Keep it under 80 short lines.",
     "4. Reply with a short summary of what you wrote and which data you found. No card.",
   ].join("\n");
 }
@@ -33,30 +32,21 @@ export function memoryPrompt(site) {
 export const helloPrompt = (name) =>
   [
     `This is the setup test, ${name} is checking that you work. Answer in this thread in at most 4 short lines:`,
-    "say hi, say in one line which data sources you can see (run `graphed sources list`), and give two example",
+    "say hi, say in one line which data sources you can see (run `tools` and look for Search Console and Google Analytics), and give two example",
     "questions they could ask you. No card.",
   ].join(" ");
 
 const newRunId = () => `run_${Date.now().toString(36)}${crypto.randomBytes(3).toString("hex")}`;
 
-/** Queue a run outside Slack (the status page or the terminal). Returns the run id. */
-export async function queueRun(d, { prompt, userName, threadKey = null }) {
-  const id = newRunId();
-  const key = threadKey || `web-${id}`;
-  await d.q(`insert into runs (id, token, thread_key, user_name, prompt) values ($1,$2,$3,$4,$5)`, [id, crypto.randomBytes(24).toString("hex"), key, userName, prompt]);
-  await d.q(`insert into threads (key) values ($1) on conflict do nothing`, [key]);
-  return id;
-}
-
 /**
  * The Slack test: find the person (Slack member id, or email with the users:read.email scope),
  * send them a direct message from the bot, and queue a real request in that DM thread as if they
- * had asked it. The dispatcher runs it like any Slack request. Returns { runId, channel, user, name }
+ * had asked it. The app runs it like any Slack request. Returns { runId, channel, user, name }
  * or throws an Error with a sentence a person can act on.
  */
-export async function startHello(d, slack, { who, handle = "graphed" }) {
+export async function startHello(d, slack, { who, name, handle }) {
   const target = String(who || "").trim();
-  if (!slack.slackReady()) throw new Error("Slack is not connected yet: save the two tokens first (setup page, or the project secrets and a deploy).");
+  if (!slack.slackReady()) throw new Error("Slack is not connected yet: finish the setup steps on the status page first.");
   let user = null;
   if (/^[UW][A-Z0-9]{6,}$/.test(target)) user = target;
   else if (/^[^@\s]+@[^@\s]+\.[a-z]{2,}$/i.test(target)) {
@@ -76,7 +66,7 @@ export async function startHello(d, slack, { who, handle = "graphed" }) {
   const first = info.name.split(/\s+/)[0] || info.name;
   const welcome = await slack.call("chat.postMessage", {
     channel,
-    text: `Hi ${first}, I'm @${handle}, your AI teammate on Graphed. I'm connected. This thread is my setup test: I'm answering a first question now. After this, mention me in a channel or message me here.`,
+    text: `Hi ${first}, I'm ${name} (@${handle}), your AI teammate. I'm connected. This thread is my setup test: I'm answering a first question now. After this, mention me in a channel or message me here.`,
     unfurl_links: false,
   });
   if (!welcome.ok) throw new Error(`Slack did not take the message (${welcome.error}).`);

@@ -2,11 +2,7 @@
 .git
 .data
 .env*
-.graphed
-.graphed.json
-debug
+.cloudflare
 *.log
 test.mjs
 test-env.mjs
-registry
-README.md
