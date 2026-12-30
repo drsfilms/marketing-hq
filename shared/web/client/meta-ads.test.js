@@ -173,7 +173,11 @@ test("writes are sent once, with unknown outcome on a loss, and the human reason
     await assert.rejects(write(), { sent: null, retry: false, providerStatus: 503 });
     answer = () => refusal(4);
     await assert.rejects(write(), { sent: false, retry: false, message: /Ad set is full/ });
-    assert.equal(calls.length - before, 3);
+    for (const unclear of [() => refusal(100, 408), () => refusal(2)]) {
+      answer = unclear;
+      await assert.rejects(write(), { sent: null, retry: false });
+    }
+    assert.equal(calls.length - before, 5);
   }
   assert.deepEqual(calls[0].body, { status: "PAUSED" });
   assert.equal(calls.at(-1).method, "DELETE");

@@ -86,7 +86,9 @@ async function request(method, path, params, body) {
         retry, code: e?.code != null ? String(e.code) : !res ? "UNREACHABLE" : undefined,
         providerStatus: status, fatal: !retry && (status === 401 || status === 403 || e?.code === 190),
       });
-      if (!read) error.sent = status < 500 && (status >= 400 || e) ? false : null;
+      // A timeout or an error Meta calls temporary does not prove that nothing happened.
+      const refused = status < 500 && (status >= 400 || e) && ![408, 409, 499].includes(status) && !e?.is_transient && ![1, 2].includes(Number(e?.code));
+      if (!read) error.sent = refused ? false : null;
       throw error;
     }
     await sleep(Math.max(pause + 3 * 2 ** n, Number(res?.headers.get("retry-after")) || 0));

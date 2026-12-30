@@ -126,11 +126,11 @@ test("mutations are never retried after a lost response, server error or refusal
     const before = calls.length;
     answer = () => { throw new Error("lost"); };
     await assert.rejects(send(), { sent: null, retry: false });
-    for (const status of [503, 429, 400]) {
+    for (const status of [503, 429, 400, 408, 409, 499]) {
       answer = () => Response.json({ error: { message: "failed" } }, { status });
-      await assert.rejects(send(), { sent: status === 503 ? null : false, retry: false, providerStatus: status });
+      await assert.rejects(send(), { sent: [429, 400].includes(status) ? false : null, retry: false, providerStatus: status });
     }
-    assert.equal(calls.length - before, 4);
+    assert.equal(calls.length - before, 7);
   }
 });
 

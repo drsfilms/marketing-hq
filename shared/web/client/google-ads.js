@@ -409,7 +409,8 @@ async function api(path, body, { tries = 4 } = {}) {
     if (res?.ok && data && !data.error) return data;
     const error = res ? failure(res.status, cleanError(data?.error, key, developer))
       : new CallError("Google Ads unreachable", { retry: true, code: "UNREACHABLE" });
-    if (write) throw Object.assign(error, { retry: false, sent: res && res.status >= 400 && res.status < 500 ? false : null });
+    // 408, 409 and 499 do not prove that nothing happened.
+    if (write) throw Object.assign(error, { retry: false, sent: res && res.status >= 400 && res.status < 500 && ![408, 409, 499].includes(res.status) ? false : null });
     if (!error.retry || n >= tries) throw error;
     const wait = Number(res?.headers.get("retry-after")) || 3 * 2 ** (n - 1);
     await new Promise((resolve) => setTimeout(resolve, wait * timing.second));
