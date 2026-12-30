@@ -104,7 +104,7 @@ US dollars. Tool prices come from Monid's `/v1/inspect` on 2026-12-29; the agent
 |---|---|
 | A simple question (3 to 6 model calls, Claude Sonnet 5.6) | 0.10 to 0.30, estimated from the model's prices |
 | A long task | up to the request's limit (3 by default) |
-| A web search, a web page, a Reddit or YouTube search | 0.002, under 0.001, free |
+| A web search, a web page, a Reddit or YouTube search | 0.0004 (backup 0.002), under 0.001, free |
 | A person's work email, an email check | 0.02, 0.005 |
 | Keyword ideas, the keywords a site ranks for, its backlinks | 0.06, 0.15, 0.07 |
 | Sandbox time | 0.13 an hour, only while it runs; it stops 5 minutes after the last request of the thread |

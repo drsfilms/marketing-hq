@@ -163,7 +163,7 @@ export const PRESETS: Preset[] = [
   },
   // ---------- Web ----------
   {
-    id: "google_search", name: "Google search", category: "Web", rate: 0.002,
+    id: "google_search", name: "Google search", category: "Web", rate: 0.0004,
     desc: "Top Google results for a query. Use {{Columns}} inside the query.",
     inputs: [{ key: "q", label: "Query", default: "{{Company}} linkedin", required: true }, { key: "num", label: "Results", default: "10" }],
     pick: ["results.0.url"],
@@ -171,7 +171,7 @@ export const PRESETS: Preset[] = [
     routes: (i) => steps.webSearch({ q: i.q!, num: upTo(i.num, 10, 100) }), shape: results,
   },
   {
-    id: "google_news", name: "Google News", category: "Web", rate: 0.002,
+    id: "google_news", name: "Google News", category: "Web", rate: 0.0002,
     desc: "Recent news for a company or person.",
     inputs: [{ key: "q", label: "Query", default: "{{Company}}", required: true }],
     pick: ["results.0.title"], outputs: [{ name: "Latest headline", path: "results.0.title" }, { name: "Latest link", path: "results.0.url" }, { name: "Latest date", path: "results.0.date" }],

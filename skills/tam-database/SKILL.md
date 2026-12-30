@@ -132,7 +132,7 @@ US dollars, list prices on 2026-12-29. `$ADMIN enrich prices` compares them with
 | Technologies on a website | Jobspipe | 0.0098 | DataForSEO, at most 0.0138 |
 | Employees, LinkedIn page, founding year | Data Legion | 0.01 | Apollo, 0.026 |
 | Revenue and funding | Apollo; for a Shopify store its own prices and visits | 0.026; 0.0006 | |
-| Instagram followers; a web search; a question answered from the web | everyinfra; DataForSEO; Exa | 0.0006; 0.002; 0.005 | another source, at most 0.0022; 0.0023; 0.0058 |
+| Instagram followers; a web search; a question answered from the web | everyinfra; crawl4ai; Exa | 0.0006; 0.0004; 0.005 | another source, at most 0.0022; 0.0028; 0.0058 |
 | Find people by title | Fuse | 0.0019 a person | outbound.dev |
 | Work email, only when found; check an email | Anymail Finder | 0.0195; 0.0039 | Data Legion; Hunter |
 | Opening line for one account | AI Gateway: Claude Opus | 0.01 to 0.02 | Claude Sonnet, then Gemini |

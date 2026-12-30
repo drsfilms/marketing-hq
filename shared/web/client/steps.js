@@ -68,13 +68,13 @@ const serp = (o, type) => {
   return (block.items || []).flatMap((i) => (i.type === "top_stories" ? i.items || [] : [i])).filter((i) => !type || !i.type || i.type === type);
 };
 
-/** Google results → [{ title, url, snippet, domain, position }] */
+/** Google results → [{ title, url, snippet, domain, position }]. $0.00043 for 10, backup $0.002. */
 export function webSearch({ q, num: n = 10, country = "us", language = "en" }) {
   const pages = Math.max(1, Math.ceil(n / 10));
   const row = (r, i) => ({ title: r.title, url: first(r, "url", "link"), snippet: first(r, "description", "snippet"), domain: domainOf(first(r, "url", "link")), position: first(r, "rank_group", "rank", "position") || i + 1 });
   return [
-    { provider: "dataforseo", endpoint: "/serp/google-organic", body: { keyword: q, location_code: seo(country), language_code: language, depth: pages * 10 }, maxCost: cost(0.002 * pages), pick: (o) => direct(list(serp(o, "organic"), row, "url")).slice(0, n) },
     { provider: "crawl4ai", endpoint: "/web/serp", body: { q, num: pages * 10, country, language }, maxCost: cost(0.00043 * pages), pick: (o) => list(first(o, "rows", "results", "organic") || o?.rows, row, "url").slice(0, n) },
+    { provider: "dataforseo", endpoint: "/serp/google-organic", body: { keyword: q, location_code: seo(country), language_code: language, depth: pages * 10 }, maxCost: cost(0.002 * pages), pick: (o) => direct(list(serp(o, "organic"), row, "url")).slice(0, n) },
   ];
 }
 
@@ -83,9 +83,9 @@ export function news({ q, num: n = 10, country = "us", language = "en" }) {
   const pages = Math.max(1, Math.ceil(n / 10));
   const row = (r) => ({ title: r.title, url: first(r, "url", "link"), source: first(r, "source.name", "source", "domain"), date: first(r, "timestamp", "time", "published_at", "published", "date"), snippet: first(r, "snippet", "summary", "description") });
   return [
-    { provider: "dataforseo", endpoint: "/serp/google-news", body: { keyword: q, location_code: seo(country), language_code: language, depth: pages * 10 }, maxCost: cost(0.002 * pages), pick: (o) => direct(list(serp(o), row, "url")).slice(0, n) },
     { provider: "crawl4ai", endpoint: "/google/news", body: { query: q, limit: n, lang: language, country: country.toUpperCase() }, maxCost: cost(0.00012), pick: (o) => list(o?.rows, row, "url").slice(0, n) },
     { provider: "litescrape", endpoint: "/google/news", query: { q, hl: language, gl: country, limit: n }, maxCost: cost(0.00015), pick: (o) => list(first(o, "articles", "news_results") || o?.articles, row, "url").slice(0, n) },
+    { provider: "dataforseo", endpoint: "/serp/google-news", body: { keyword: q, location_code: seo(country), language_code: language, depth: pages * 10 }, maxCost: cost(0.002 * pages), pick: (o) => direct(list(serp(o), row, "url")).slice(0, n) },
   ];
 }
 
@@ -228,15 +228,19 @@ const apolloCompany = (o) => {
     growth6: percent(c.organization_headcount_six_month_growth), growth12: percent(c.organization_headcount_twelve_month_growth), growth24: percent(c.organization_headcount_twenty_four_month_growth), raw: c,
   });
 };
+// DataLegion writes everything in small letters and puts some texts in { cleaned }.
+const plainText = (v) => (v && typeof v === "object" ? first(v, "display", "cleaned", "raw") : v);
+const capital = (v) => { const t = plainText(v); return typeof t === "string" && t === t.toLowerCase() ? t.replace(/(^|[\s-])(?!(?:of|and|the|de|la|du|van|von)\b)\p{L}/gu, (x) => x.toUpperCase()).replace(/^\p{L}/u, (x) => x.toUpperCase()) : t; };
+const sentences = (v) => { const t = plainText(v); return typeof t === "string" && t === t.toLowerCase() ? t.replace(/(^|[.!?]\s+)\p{L}/gu, (x) => x.toUpperCase()) : t; };
 const datalegionCompany = (o) => {
   if (!Array.isArray(o?.matches)) unreadable(o, "matches");
   const c = o.matches[0]?.company;
   if (!c) return null;
   const place = first(c, "headquarters", "location", "locations.0", "offices.0") || {};
   return clean({
-    name: first(c, "name.display", "name.cleaned", "name.raw", "display_name", "name"), domain: domainOf(first(c, "domain", "website", "domains.0.domain", "domains.0")), website: c.website,
-    linkedin: first(c, "linkedin_url", "social.linkedin", "profiles.linkedin"), industry: first(c, "industry", "industries.0"), description: first(c, "description", "headline"), size: first(c, "size", "company_size"),
-    employees: num(first(c, "employee_count", "employees")), founded: num(first(c, "founded", "founded_year")), city: first(place, "city", "locality"), state: first(place, "state", "region"), country: place.country, raw: c,
+    name: capital(first(c, "name", "display_name")), domain: domainOf(first(c, "domain", "website", "domains.0.domain", "domains.0")), website: c.website,
+    linkedin: first(c, "linkedin_url", "social.linkedin", "profiles.linkedin"), industry: first(c, "industry", "industries.0"), description: sentences(first(c, "description", "headline")), size: first(c, "size", "company_size"),
+    employees: num(first(c, "employee_count", "employees")), founded: num(first(c, "founded", "founded_year")), city: capital(first(place, "city", "locality")), state: capital(first(place, "state", "region")), country: capital(place.country), raw: c,
   });
 };
 
@@ -379,11 +383,11 @@ export const fundedCompanies = ({ since, countries = [], page = 1 }) => [
 /** A LinkedIn company page → { name, description, tagline, industry, employees, size, followers, founded, headquarters, website, url } */
 export function linkedinCompany(url) {
   const pick = (o) => {
-    const c = first(o, "data", "company") || (Array.isArray(o) ? o[0] : o);
+    const c = first(o, "data", "company", "results.0", "results") || (Array.isArray(o) ? o[0] : o);
     if (!c?.name) unreadable(o, "name");
     const hq = first(c, "headquarters", "location");
     return clean({
-      name: c.name, description: c.description, tagline: first(c, "tagline", "slogan"), industry: first(c, "industry", "industries.0"), employees: num(first(c, "employeeCount", "employee_count")),
+      name: c.name, description: c.description, tagline: first(c, "tagline", "slogan"), industry: first(c, "industry", "industries.0.name", "industries.0"), employees: num(first(c, "employeeCount", "employee_count")),
       size: first(c, "size", "employee_count_range"), followers: num(first(c, "followers", "followerCount", "follower_count")), founded: num(first(c, "founded", "founded_year")),
       headquarters: typeof hq === "object" ? Object.values(hq).filter((x) => typeof x === "string").join(", ") : hq, website: c.website, url: first(c, "url") || url,
     });
@@ -401,8 +405,8 @@ export function techStack(domain) {
   const leaves = (x) => (typeof x === "string" ? [x] : x && typeof x === "object" ? Object.values(x).flatMap(leaves) : []);
   return [
     { provider: "jobspipe", endpoint: "/stack/scan", body: { domain: d }, maxCost: cost(0.0098), pick: (o) => {
-      const rows = first(o, "technologies", "data.technologies", "data");
-      if (rows === undefined && !JSON.stringify(o || "").includes("technologies")) unreadable(o, "technologies");
+      const rows = first(o, "detected", "technologies", "data.technologies", "data");
+      if (rows === undefined && !o?.detected && !JSON.stringify(o || "").includes("technologies")) unreadable(o, "technologies");
       return list(rows || [], (t) => ({ name: typeof t === "string" ? t : first(t, "name", "slug") }), "name").map((t) => t.name);
     } },
     { provider: "dataforseo", endpoint: "/domain/domain-technologies", body: { target: d }, maxCost: cost(0.012), pick: (o) => {
@@ -447,7 +451,7 @@ export function siteTraffic(domain) {
       return clean({ keywords: num(m.count), traffic: Math.round(num(m.etv) || 0), trafficValue: Math.round(num(m.estimated_paid_traffic_cost) || 0), top3: (m.pos_1 || 0) + (m.pos_2_3 || 0), top10: (m.pos_1 || 0) + (m.pos_2_3 || 0) + (m.pos_4_10 || 0) });
     } },
     { provider: "everyinfra", endpoint: "/similarweb/search", body: { keyword: d, limit: 1 }, maxCost: cost(0.001389), pick: (o) => {
-      const r = Array.isArray(o) ? o[0] : first(o, "results.0", "data.0", "items.0", "data") || o;
+      const r = Array.isArray(o) ? o[0] : first(o, "results.0", "data.0", "items.0", "results", "data") || o;
       if (!r || !has({ a: r.monthly_visits, b: r.global_rank })) unreadable(o, "monthly_visits");
       return clean({ visits: num(r.monthly_visits), rank: num(r.global_rank) });
     } },
@@ -466,7 +470,7 @@ function clayJobs(o) {
 /** Visits a month, from every channel → { visits, organic }. `organic: true` is the backup's: visits from Google alone. */
 export const siteVisits = (domain) => [
   { provider: "everyinfra", endpoint: "/similarweb/site_traffic", body: { keyword: domainOf(domain) }, maxCost: cost(0.000639), pick: (o) => {
-    const r = Array.isArray(o) ? o[0] : first(o, "results.0", "data.0", "items.0", "data") || o;
+    const r = Array.isArray(o) ? o[0] : first(o, "results.0", "data.0", "items.0", "results", "data") || o;
     if (!r || !("monthly_visit_count" in r)) unreadable(o, "monthly_visit_count");
     return r.monthly_visit_count === null ? null : { visits: num(r.monthly_visit_count) };
   } },
@@ -476,11 +480,11 @@ export const siteVisits = (domain) => [
 /** An Instagram account → { username, name, followers, following, posts, verified, private, business, category, website } */
 export function instagramProfile(handle) {
   const pick = (o) => {
-    const u = first(o, "data.user", "user", "data", "profile") || (Array.isArray(o) ? o[0] : o);
+    const u = first(o, "data.user", "user", "data", "profile", "results") || (Array.isArray(o) ? o[0] : o);
     const followers = first(u, "edge_followed_by.count", "follower_count", "followers_count", "followersCount", "followers");
     if (followers === undefined) unreadable(o, "followers");
     return clean({
-      username: first(u, "username") || handle, name: first(u, "full_name", "fullName"), followers: num(followers), following: num(first(u, "edge_follow.count", "following_count", "followsCount", "following")),
+      username: first(u, "username") || handle, name: first(u, "full_name", "fullName", "display_name"), followers: num(followers), following: num(first(u, "edge_follow.count", "following_count", "followsCount", "following")),
       posts: num(first(u, "edge_owner_to_timeline_media.count", "media_count", "post_count", "postsCount", "posts_count")), verified: first(u, "is_verified", "verified"), private: first(u, "is_private", "private"),
       business: first(u, "is_business_account", "is_business"), category: first(u, "category_name", "category", "business_category_name"), website: first(u, "external_url", "externalUrl", "website"),
     });
@@ -565,9 +569,13 @@ export function findPeople({ domains = [], titles = [], levels = [], countries =
     sites.length && `working at ${sites.join(" or ")}`, countries.length && `in ${countries.join(" or ")}`, sizes.length && `at companies with ${sizes.join(" or ")} employees`,
     startedWithin && `who started this job in the last ${startedWithin} months`,
   ].filter(Boolean).join(" ");
+  // A title is matched as a whole there, so "Head of Marketing" misses "Head of Marketing EMEA". Nobody found is free,
+  // and then the same words are looked for inside the titles.
+  const { job_title: exact, ...rest } = filters;
+  const whole = exact && { pick: (o) => { const found = people(o); if (!found.length) throw nothing("nobody has exactly this title"); return found; }, weakMiss: true };
   const ask = (body, label) => ({ provider: "fuseai", endpoint: "/people/search", label, body: { ...body, size }, maxCost: cost(0.001875 * size), pick: people });
   return [
-    ...(about || !has(filters) ? [] : [ask({ filters }, "filters")]),
+    ...(about || !has(filters) ? [] : [{ ...ask({ filters }, "filters"), ...whole }, ...(exact ? [ask({ filters: { ...rest, keywords: exact.slice(0, 50) } }, "inside titles")] : [])]),
     ask({ query: sentence.slice(0, 2000) }, "words"),
     ...(sites.length === 1 && !startedWithin ? [{
       provider: "outbound.dev", endpoint: "/companies/people", body: { company: { domain: sites[0] }, limit: Math.min(size, 25), ...(levels.length && { filters: { job_title_levels: levels } }) },

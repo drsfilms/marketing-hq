@@ -4,6 +4,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { ask, Budget, BEST, FAST, lookup } from "@app/client";
 import { company as companyRoutes, news as newsRoutes } from "@app/client/steps";
 import * as db from "./db.mjs";
+import { domainOf, low } from "./util.mjs";
 export { FAST, BEST };
 
 // What one job may spend. The day's reading has its own limit in the settings (budget.read_per_day).
@@ -36,7 +37,7 @@ async function look(routes, { ref, what, run_id }) {
   } catch (e) { await failed(what, e, run_id); throw e; }
 }
 
-// News of the last six weeks: { title, url, source, date, snippet }. $0.002, backups $0.00012 and $0.00015.
+// News of the last six weeks: { title, url, source, date, snippet }. $0.00012, backups $0.00015 and $0.002.
 const DAYS = { hour: 1 / 24, minute: 0, day: 1, week: 7, month: 30.5, year: 365 };
 export function isFresh(date, days = 45) {
   const ago = /(\d+)\s*(minute|hour|day|week|month|year)s?\s+ago/i.exec(date || "");
@@ -54,8 +55,11 @@ const text = (v) => (typeof v === "string" && v.trim() ? v.trim() : undefined);
 const reverse = (email) => ({ provider: "reversecontact", endpoint: "/v2/enrich/persons", body: { email }, maxCost: 0.0115, timeout: 90, pick: (o) => {
   const p = o?.data?.person || o?.person;
   if (!p) throw Object.assign(new Error("no person in the answer"), { code: "SHAPE" });
-  const now = p.currentPosition || {};
-  return { title: text(p.currentPositionTitle) || text(now.title), linkedin: text(p.linkedinUrl), company: text(p.currentCompanyName) || text(now.companyName) };
+  // Someone can hold several jobs at once: the one the address belongs to counts, not the newest.
+  const site = domainOf(email).split(".")[0], key = (v) => low(v).replace(/[^\p{L}\p{N}]/gu, "");
+  const here = site && (p.experience || []).find((x) => !x.startEndDate?.end && key(x.companyName) && (key(x.companyName).includes(key(site)) || key(site).includes(key(x.companyName))));
+  const now = here || { title: p.currentPositionTitle || p.currentPosition?.title, companyName: p.currentCompanyName || p.currentPosition?.companyName };
+  return { title: text(now.title), linkedin: text(p.linkedinUrl), company: text(now.companyName) };
 } });
 const apollo = (email) => ({ provider: "apollo", endpoint: "/people/match", query: { email }, maxCost: 0.03, pick: (o) => {
   if (!o || !("person" in o)) throw Object.assign(new Error("no person in the answer"), { code: "SHAPE" });
