@@ -52,7 +52,7 @@ $RUN call $URL/api/jobs/<id>                       # status, progress, result an
 | Keywords, rankings, competitors, difficulty, top pages | `dataforseo` | `ahrefs` and others where they have the same report |
 | Backlinks, referring domains, anchors, link gap, history | `dataforseo` | `ahrefs` |
 | AI mentions | `dataforseo` | none; the page says so |
-| AI visibility answers | the public ChatGPT, Perplexity and Gemini apps through `cloro`; Claude with web search | other sources of the same assistant |
+| AI visibility answers | the public ChatGPT, Perplexity and Gemini apps through `anyapi` and `cloro`; Claude with web search | other sources of the same assistant |
 | Fit checks, summaries | Claude through AI Gateway | another model |
 | Clicks, impressions, queries, sessions, key events | Google's own Search Console and GA4 APIs, free | none needed |
 
@@ -123,7 +123,7 @@ own limit: twice the estimate plus $0.25, which leaves room for some dearer back
 | AI mentions | 0.54 |
 | Rank tracker | 0.00015 per keyword per day per 10 results of depth |
 | Site audit | crawl free, Lighthouse 0.02 for the top 4 pages |
-| AI visibility, per answer | ChatGPT 0.0015, Perplexity and Gemini 0.0016, Claude 0.02, AI Overview 0.00015 |
+| AI visibility, per answer | ChatGPT 0.0015, Gemini 0.0016, Perplexity 0.0025, Claude 0.02, AI Overview 0.00015 |
 | Local rank grid | 0.004 for 5x5 |
 | Search Console + GA4, opening saved runs | free |
 

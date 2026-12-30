@@ -23,7 +23,7 @@ server (`/mcp`) and the job worker.
 | `aimode` | Google AI Mode | `litescrape` | `cloro`, then `dataforseo` | 0.00015 |
 | `gemini` | Gemini app | `cloro` | `dataforseo` | 0.0016 |
 | `copilot` | Copilot (Bing) | `cloro` | `serpapi` | 0.002 |
-| `perplexity` | Perplexity app | `cloro` | Perplexity's API through `dataforseo` | 0.0016 |
+| `perplexity` | Perplexity app | `anyapi` | Perplexity's API through `dataforseo` | 0.0025 |
 | `claude` | Claude with web search | `dataforseo` | Claude through AI Gateway | 0.02 (off for new brands) |
 | `gpt_api` | OpenAI's API with web search | AI Gateway | `dataforseo` | 0.012 |
 | `gemini_api` | Google's API with web search | `dataforseo` | another Gemini model there | 0.02 |

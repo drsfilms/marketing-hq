@@ -170,7 +170,7 @@ await ok("a model request goes to AI Gateway with the key, streams back, is book
     assert.equal(asked.length, 0);
     const first = await ask(base);
     assert.equal(await first.text(), sse, "the answer comes back unchanged");
-    assert.match(asked[0].u, /^https:\/\/gateway\.ai\.cloudflare\.com\/v1\/test-account\/default\/anthropic\/v1\/messages$/);
+    assert.equal(asked[0].u, "https://api.cloudflare.com/client/v4/accounts/test-account/ai/v1/messages");
     assert.equal(asked[0].headers["anthropic-version"], "2023-06-01");
     assert.equal(asked[0].headers["x-api-key"], undefined, "the sandbox's stand-in key goes nowhere");
     await sleep(30);

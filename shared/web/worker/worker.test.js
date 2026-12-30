@@ -69,11 +69,8 @@ test("each key goes to its own host and path only", () => {
   assert.equal(key("https://api.venice.ai/api/v1/image/multi-edit"), "v");
   assert.equal(key("https://api.venice.ai/api/v1/image/../api_keys"), undefined);
   assert.equal(key("https://api.venice.ai/api/v1/api_keys"), undefined);
-  assert.equal(key("https://gateway.ai.cloudflare.com/v1/acc/default/anthropic/v1/messages"), "a");
-  assert.equal(key("https://gateway.ai.cloudflare.com/v1/other/default/anthropic/v1/messages"), undefined);
-  assert.equal(key("https://gateway.ai.cloudflare.com/v1/acc/default/workers-ai/x"), undefined);
-  const to = withKey(new URL("https://gateway.ai.cloudflare.com/v1/acc/default/openai/responses"), { authorization: "Bearer none", "x-api-key": "none", accept: "x" }, env);
-  assert.deepEqual([...to], [["accept", "x"], ["cf-aig-authorization", "Bearer a"]]);
+  const to = withKey(new URL("https://api.cloudflare.com/client/v4/accounts/acc/ai/v1/responses"), { authorization: "Bearer none", accept: "x" }, env);
+  assert.deepEqual([...to], [["accept", "x"], ["authorization", "Bearer a"]]);
 });
 
 test("the container never gets the keys", () => {
@@ -136,7 +133,7 @@ test("two first visits start one container, keys are intercepted before it start
   const w = world();
   const [a] = await Promise.all([visit(w), visit(w)]);
   assert.equal(await a.text(), "page /p");
-  assert.deepEqual(w.log, ["intercept api.monid.ai", "intercept api.cloudflare.com", "intercept gateway.ai.cloudflare.com", "intercept api.venice.ai", "start"]);
+  assert.deepEqual(w.log, ["intercept api.monid.ai", "intercept api.cloudflare.com", "intercept api.venice.ai", "start"]);
   assert.equal(w.last.headers.get("x-forwarded-host"), "x.example.com");
   assert.equal(w.last.headers.get("expect"), null); // the container's port refuses it
   assert.equal(w.started.instance, "basic");

@@ -43,8 +43,9 @@ test("relay passes a stream on unchanged and books what it cost", async () => {
   const budget = new Budget(1), seen = [];
   const r = await relay({ api: "messages", body: JSON.stringify({ model: "claude-sonnet-5-6", stream: true }), headers: { "anthropic-version": "2023-06-01", "x-api-key": "none" } }, { budget, onCost: (...a) => seen.push(a) });
   assert.equal(await r.text(), await sse(...events).text());
-  assert.equal(calls[0].url, "https://gateway.ai.cloudflare.com/v1/acc/default/anthropic/v1/messages");
-  assert.deepEqual(Object.keys(calls[0].headers).sort(), ["anthropic-version", "content-type"]);
+  assert.equal(calls[0].url, "https://api.cloudflare.com/client/v4/accounts/acc/ai/v1/messages");
+  assert.deepEqual(Object.keys(calls[0].headers).sort(), ["anthropic-version", "cf-aig-gateway-id", "content-type"]);
+  assert.deepEqual(JSON.parse(calls[0].body), { model: "anthropic/claude-sonnet-5.6", stream: true });
   assert.equal(seen[0][1], "anthropic/claude-sonnet-5.6");
   assert.ok(Math.abs(budget.usd - (2000 * 2 + 500 * 10) / 1e6) < 1e-9);
 });
@@ -53,7 +54,7 @@ test("relay counts cached input of the Responses API once", async () => {
   answer = () => sse({ type: "response.completed", response: { usage: { input_tokens: 10_000, input_tokens_details: { cached_tokens: 9000 }, output_tokens: 100 } } });
   const budget = new Budget(1);
   await (await relay({ api: "responses", body: '{"model":"gpt-6.2-sol"}' }, { budget })).text();
-  assert.equal(calls[0].url, "https://gateway.ai.cloudflare.com/v1/acc/default/openai/responses");
+  assert.equal(calls[0].url, "https://api.cloudflare.com/client/v4/accounts/acc/ai/v1/responses");
   assert.ok(Math.abs(budget.usd - (1900 * 2 + 100 * 10) / 1e6) < 1e-9);
 });
 

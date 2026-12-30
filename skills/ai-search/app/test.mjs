@@ -31,7 +31,7 @@ const direct = (model_name) => [{ model_name, items: [{ type: "message", section
 const ANSWERS = {
   "anyapi /chatgpt.search": () => ({ data: { answerMarkdown: real.chatgpt.text, citations: links("chatgpt"), searchQueries: ["best ecommerce dashboard"] } }),
   "cloro /gemini/ask": () => ({ result: { markdown: real.gemini.text, sources: real.gemini.sources } }),
-  "cloro /perplexity/ask": () => ({ result: { markdown: SAID, sources: CITED } }),
+  "anyapi /perplexity.search": () => ({ data: { answerMarkdown: SAID, citations: CITED } }),
   "litescrape /google/ai-mode": () => ({ markdown: real.aimode.text, references: links("aimode") }),
   "litescrape /google/ai-overview": () => ({ ai_overview: { markdown: real.aio.text, references: links("aio") } }),
   "dataforseo /ai/claude-response": () => direct("claude-haiku-5-5"), "dataforseo /ai/gemini-response": () => direct("gemini-3.8-flash"),
@@ -632,7 +632,7 @@ ok((await scheduled()).length === 0, "schedule does not double-queue");
     const ask = (name, path, body = {}) => answerAgent(name, path, { "anthropic-version": "2023-06-01" }, JSON.stringify({ model: "claude-sonnet-5-6", messages: [], ...body }));
     const inner = globalThis.fetch;
     let sent, usage = { input_tokens: 1000, output_tokens: 100 };
-    globalThis.fetch = async (url, init) => (String(url).endsWith("anthropic/v1/messages") ? (sent = init, Response.json({ type: "message", usage })) : inner(url, init));
+    globalThis.fetch = async (url, init) => (String(url).endsWith("/ai/v1/messages") ? (sent = init, Response.json({ type: "message", usage })) : inner(url, init));
     let seen, second;
     newBox(async () => {
       if (seen) return { ok: true, turns: 1, seconds: 1, steps: [], answer: "DONE" };

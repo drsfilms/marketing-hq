@@ -100,9 +100,10 @@ const cloro = { success: true, result: { text: "Try Acme.", sources: [{ url: "ht
 const live = [{ items: [], markdown: "Try Acme.", sources: [{ url: "https://a.com/", title: "A" }] }];
 const message = [{ items: [{ type: "reasoning", sections: [{ text: "hmm" }] }, { type: "message", sections: [{ type: "text", text: "Try Acme.", annotations: [{ url: "https://a.com/", title: "A" }] }] }] }];
 const blocks = { search_metadata: {}, text_blocks: [{ snippet: "Try Acme." }], references: [{ link: "https://a.com/", title: "A" }] };
+const any = { found: true, data: { answer: "Try Acme.", citations: [{ url: "https://a.com/", title: "A" }] } };
 const answers = {
-  chatgpt: [{ found: true, data: { answer: "Try Acme.", citations: [{ url: "https://a.com/", title: "A" }] } }, cloro, live],
-  perplexity: [cloro, message],
+  chatgpt: [any, cloro, live],
+  perplexity: [any, message],
   gemini: [cloro, live],
   claude: [message, { content: [{ type: "server_tool_use" }, { type: "text", text: "Try Acme.", citations: [{ url: "https://a.com/", title: "A" }] }] }],
   copilot: [cloro, blocks],

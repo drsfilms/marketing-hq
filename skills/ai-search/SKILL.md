@@ -129,7 +129,7 @@ own limit: twice the estimate plus $0.25, which leaves room for some dearer back
 |---|---|
 | New brand (with keyword research) | 0.30 |
 | Keyword research | 0.28 |
-| One answer | ChatGPT 0.0015, Gemini and Perplexity 0.0016, Copilot 0.002, AI Overview and AI Mode 0.00015, Claude 0.02, OpenAI API 0.012, Gemini API 0.02, a coding agent 0.03; reading it 0.001 |
+| One answer | ChatGPT 0.0015, Gemini 0.0016, Perplexity 0.0025, Copilot 0.002, AI Overview and AI Mode 0.00015, Claude 0.02, OpenAI API 0.012, Gemini API 0.02, a coding agent 0.03; reading it 0.001 |
 | One prompt on the 6 default engines | 0.013 |
 | One prompt on all 7 public engines (Claude on) | 0.034 |
 | Buyer questions from calls, tickets or Reddit | 0.05 per batch |

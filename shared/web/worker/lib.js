@@ -83,8 +83,7 @@ export async function inTime(answer, late, ctx, ms = 2500) {
 }
 
 /** The hosts whose requests leave through the Worker so it can add a key the container never sees. */
-const PROVIDERS = "gateway.ai.cloudflare.com"; // AI Gateway's Anthropic and OpenAI addresses, for coding agents
-export const KEYED_HOSTS = ["api.monid.ai", "api.cloudflare.com", PROVIDERS, "api.venice.ai"];
+export const KEYED_HOSTS = ["api.monid.ai", "api.cloudflare.com", "api.venice.ai"];
 export function credential(url, env) {
   if (url.protocol !== "https:") return undefined;
   if (url.hostname === "api.monid.ai") return env.MONID_API_KEY;
@@ -93,20 +92,13 @@ export function credential(url, env) {
   // Only the AI Gateway paths: this token must not reach the rest of the Cloudflare API.
   const ai = `/client/v4/accounts/${env.CLOUDFLARE_ACCOUNT_ID}/ai/`;
   if (url.hostname === "api.cloudflare.com" && env.CLOUDFLARE_ACCOUNT_ID && (url.pathname.startsWith(`${ai}v1/`) || url.pathname === `${ai}run`)) return env.AI_GATEWAY_TOKEN;
-  if (url.hostname === PROVIDERS && env.CLOUDFLARE_ACCOUNT_ID && new RegExp(`^/v1/${env.CLOUDFLARE_ACCOUNT_ID}/[\\w-]+/(anthropic|openai)/`).test(url.pathname)) return env.AI_GATEWAY_TOKEN;
   return undefined;
 }
 
 /** The headers of a request to a keyed host, with the key in them. */
 export function withKey(url, from, env) {
   const headers = new Headers(from), key = credential(url, env)?.trim();
-  if (!key) return headers;
-  if (url.hostname !== PROVIDERS) headers.set("authorization", `Bearer ${key}`);
-  else {
-    // A provider key in the request would be used instead of the account's credits.
-    for (const name of ["authorization", "x-api-key"]) headers.delete(name);
-    headers.set("cf-aig-authorization", `Bearer ${key}`);
-  }
+  if (key) headers.set("authorization", `Bearer ${key}`);
   return headers;
 }
 

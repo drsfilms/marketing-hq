@@ -30,7 +30,7 @@ const ANSWERS = {
   "litescrape /web/fetch": () => ({ url: "https://acme.com/", title: "Acme", content: "We sell AI agents for marketing teams." }),
   "crawl4ai /web/serp": () => ({ rows: [{ position: 1, title: "Else", url: "https://else.com/" }] }), "serpapi /google/search": "google_search",
   "anyapi /chatgpt.search": () => ({ data: { answer: answer.result.text, citations: [{ url: "https://zapier.com/blog/x", title: "Zapier" }] } }),
-  "cloro /perplexity/ask": () => answer, "cloro /gemini/ask": () => answer,
+  "anyapi /perplexity.search": () => ({ data: { answer: answer.result.text, citations: answer.result.sources } }), "cloro /gemini/ask": () => answer,
   "dataforseo /ai/claude-response": () => [{ items: [{ type: "message", sections: [{ text: answer.result.text, annotations: [{ url: "https://zapier.com/blog/x" }] }] }] }],
 };
 const model = (m) => {

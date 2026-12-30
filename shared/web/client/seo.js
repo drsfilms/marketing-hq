@@ -303,6 +303,10 @@ const cloro = (endpoint, prompt, country, include = {}) => ({
     return said(first(r || {}, "markdown", "text"), cites(cited.length ? cited : r?.sources), r?.searchQueries);
   },
 });
+const any = (endpoint, body) => ({
+  provider: "anyapi", endpoint, body, maxCost: body.max_cost_usd, timeout: 240,
+  pick: (o) => said(first(o, "data.answerMarkdown", "data.answer"), o?.data?.citations, o?.data?.searchQueries),
+});
 // DataForSEO's direct model answers: { items: [{ type: "message", sections: [{ text, annotations: [{ title, url }] }] }] }
 const direct = (engine, prompt, more) => ({
   provider: "dataforseo", endpoint: `/ai/${engine}-response`, body: { user_prompt: prompt.slice(0, 4000), max_output_tokens: 1024, ...more }, maxCost: 0.1, timeout: 240,
@@ -348,7 +352,7 @@ const gptSearches = (prompt, country) => ({
 
 /** The assistants `askAssistant` knows. */
 export const ASSISTANTS = [
-  { id: "chatgpt", name: "ChatGPT", usd: 0.0015 }, { id: "perplexity", name: "Perplexity", usd: 0.0016 }, { id: "gemini", name: "Gemini", usd: 0.0016 },
+  { id: "chatgpt", name: "ChatGPT", usd: 0.0015 }, { id: "perplexity", name: "Perplexity", usd: 0.0025 }, { id: "gemini", name: "Gemini", usd: 0.0016 },
   { id: "claude", name: "Claude", usd: 0.02 }, { id: "aio", name: "Google AI Overview", usd: 0.00015 }, { id: "aimode", name: "Google AI Mode", usd: 0.00015 }, { id: "copilot", name: "Copilot", usd: 0.002 },
 ];
 
@@ -362,11 +366,11 @@ export function askAssistant(id, prompt, m = {}) {
   const google = { q: prompt.slice(0, 2048), gl: market(country).gl, hl: language };
   switch (id) {
     case "chatgpt": return [
-      { provider: "anyapi", endpoint: "/chatgpt.search", body: { prompt, country: google.gl.toUpperCase(), max_cost_usd: 0.005 }, maxCost: 0.005, timeout: 240, pick: (o) => said(first(o, "data.answerMarkdown", "data.answer"), o?.data?.citations, o?.data?.searchQueries) },
+      any("/chatgpt.search", { prompt, country: google.gl.toUpperCase(), max_cost_usd: 0.005 }),
       cloro("/chatgpt/ask", prompt, country, { searchQueries: true }),
       page("/ai/chatgpt-search", prompt, m, { force_web_search: true }),
     ];
-    case "perplexity": return [cloro("/perplexity/ask", prompt, country), direct("perplexity", prompt, { model_name: "sonar" })];
+    case "perplexity": return [any("/perplexity.search", { prompt: prompt.slice(0, 2000), max_cost_usd: 0.005 }), direct("perplexity", prompt, { model_name: "sonar" })];
     case "gemini": return [cloro("/gemini/ask", prompt, country), page("/ai/gemini-search", prompt, m)];
     case "claude": return [direct("claude", prompt, { model_name: "claude-haiku-5-5", web_search: true }), claudeSearches(prompt, country)];
     case "copilot": return [

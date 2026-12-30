@@ -63,24 +63,25 @@ export async function close(name) {
   await call(name, "close");
 }
 
-const PROVIDER = { messages: "anthropic/v1/messages", responses: "openai/responses" };
 const modelName = (api, model) => (api === "responses" ? `openai/${model}` : `anthropic/${String(model).replace(/-\d{8}$/, "").replace(/-(\d+)-(\d+)$/, "-$1.$2")}`);
 
 /**
  * Passes a coding agent's own model request on to AI Gateway and its answer back as it comes, unchanged.
+ * Only the model gets the name the gateway knows it by.
  * `api` is "messages" (Claude Code) or "responses" (Codex), `body` the request as text, `headers` the agent's.
  * Refuses once `budget` is used up. `onCost(usd, model)` is called when an answer has ended.
  */
 export async function relay({ api, body, headers = {} }, { budget, onCost } = {}) {
   const refuse = (status, message) => Response.json({ type: "error", error: { type: "invalid_request_error", message } }, { status });
-  let model;
-  try { model = JSON.parse(body).model; } catch { return refuse(400, "not JSON"); }
+  let request;
+  try { request = JSON.parse(body); } catch { return refuse(400, "not JSON"); }
+  const model = modelName(api, request.model);
   if (budget && !budget.fits(1e-6)) return refuse(403, overBudget(budget).message);
   const { CLOUDFLARE_ACCOUNT_ID: account, AI_GATEWAY_ID: gateway = "default", CLOUDFLARE_API_TOKEN: key } = process.env;
-  const from = new Headers(headers), to = { "content-type": "application/json" };
+  const from = new Headers(headers), to = { "content-type": "application/json", "cf-aig-gateway-id": gateway };
   for (const [name, value] of from) if (name.startsWith("anthropic-") || name.startsWith("openai-")) to[name] = value;
-  if (key) to["cf-aig-authorization"] = `Bearer ${key.trim()}`; // on Cloudflare the Worker adds it
-  const r = await fetch(`https://gateway.ai.cloudflare.com/v1/${account}/${gateway}/${PROVIDER[api]}`, { method: "POST", headers: to, body });
+  if (key) to.authorization = `Bearer ${key.trim()}`; // on Cloudflare the Worker adds it
+  const r = await fetch(`https://api.cloudflare.com/client/v4/accounts/${account}/ai/v1/${api}`, { method: "POST", headers: to, body: JSON.stringify({ ...request, model }) });
   const type = r.headers.get("content-type") || "application/json", keep = { "content-type": type };
   for (const name of ["retry-after", "request-id"]) if (r.headers.get(name)) keep[name] = r.headers.get(name);
   if (!r.ok || !r.body) return new Response(r.body, { status: r.status, headers: keep });
@@ -106,9 +107,9 @@ export async function relay({ api, body, headers = {} }, { budget, onCost } = {}
     if (!type.includes("event-stream")) look(rest);
     // An answer that was cut off has not said how long it is. An event is about 25 bytes for each byte of text.
     if (cut) usage.output_tokens = Math.max(usage.output_tokens || 0, Math.ceil(length / 100));
-    const name = modelName(api, model), usd = priceOf(name, usage);
+    const usd = priceOf(model, usage);
     if (budget) budget.usd += usd;
-    onCost?.(usd, name);
+    onCost?.(usd, model);
   };
   const reader = r.body.getReader();
   return new Response(new ReadableStream({
