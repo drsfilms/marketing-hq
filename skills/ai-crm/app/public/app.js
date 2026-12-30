@@ -51,7 +51,10 @@ const guard = (fn) => async (...a) => { try { return await fn(...a); } catch (e)
 
 // ---------- format ----------
 const money = (n) => (n == null || n === "" ? "—" : `$${Math.round(Number(n)).toLocaleString("en-US")}`);
-const cents = (credits) => { const d = (Number(credits) || 0) / 100; return d >= 100 ? `$${Math.round(d).toLocaleString("en-US")}` : `$${d.toFixed(2)}`; };
+// US dollars as they are, also when they are small: $0.0042, $0.31, $12.40, $1,200.
+const cents = (usd) => { const d = Number(usd) || 0; return d >= 100 ? money(d) : d === 0 || d >= 0.01 ? `$${d.toFixed(2)}` : `$${d.toFixed(4)}`; };
+// An address from outside becomes a link only when it is a web address.
+const link = (url, text) => (/^https?:\/\//i.test(url || "") ? `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(text)}</a>` : esc(text));
 // A date with no time of day (a due date, a close date) must not shift a day in the viewer's time zone.
 const dfmt = (d, o = { month: "short", day: "numeric" }) => (d ? new Date(d).toLocaleDateString("en-US", /^\d{4}-\d{2}-\d{2}(T00:00:00(\.000)?Z)?$/.test(String(d)) ? { ...o, timeZone: "UTC" } : o) : "—");
 const tfmt = (d) => new Date(d).toLocaleString("en-US", { weekday: "short", hour: "numeric", minute: "2-digit" });
@@ -78,12 +81,12 @@ function shellHtml() {
   const asks = st.counts.asks;
   return `
   <aside class="rail glass">
-    <div class="brand"><img src="/icon.png" alt=""><div><b>AI CRM</b><span>${esc(st.company.name || "Your company")}</span></div></div>
+    <div class="brand"><img src="/icon.svg" alt=""><div><b>AI CRM</b><span>${esc(st.company.name || "Your company")}</span></div></div>
     <nav class="nav">${NAV.map(([k, t]) => `<a href="#/${k}" class="${S.page === k ? "on" : ""}">${I[k]}<span class="t">${t}</span>${k === "brief" && asks ? `<span class="count">${asks}</span>` : ""}</a>`).join("")}</nav>
     <div class="pod"><div class="label">Your CRM employee</div>
       <div class="state"><i class="led ${job ? "ember pulse" : st.setup.connected ? "good" : ""}"></i><span>${job ? "Working" : st.setup.connected ? (st.schedule ? "On watch" : "Idle, schedule off") : "Not connected"}</span></div>
       <div class="note">${esc(job ? `${job.kind}: ${job.note || "starting"}` : st.jobs[0] ? `Last: ${st.jobs[0].kind} ${st.jobs[0].status === "error" ? "failed" : ""} ${ago(st.jobs[0].finished_at || st.jobs[0].created_at)}` : "No runs yet.")}</div>
-      ${st.budget.monthly_usd ? `<div class="row" style="margin-top:8px;gap:6px"><div class="grow" style="height:6px;border-radius:6px;background:rgba(22,10,2,.1);box-shadow:inset 0 1px 2px rgba(22,10,2,.25);overflow:hidden"><div style="height:100%;width:${Math.min(100, (st.budget.spent_month / st.budget.monthly_credits) * 100)}%;background:linear-gradient(180deg,#ffab52,#ff7700);border-radius:6px"></div></div><span class="mono" style="font-size:10.5px;color:var(--ink-3)">${cents(st.budget.spent_month)} / ${money(st.budget.monthly_usd)}</span></div>` : ""}
+      ${st.budget.monthly_usd ? `<div class="row" style="margin-top:8px;gap:6px"><div class="grow" style="height:6px;border-radius:6px;background:rgba(22,10,2,.1);box-shadow:inset 0 1px 2px rgba(22,10,2,.25);overflow:hidden"><div style="height:100%;width:${Math.min(100, (st.budget.spent_month / st.budget.monthly_usd) * 100)}%;background:linear-gradient(180deg,#ffab52,#ff7700);border-radius:6px"></div></div><span class="mono" style="font-size:10.5px;color:var(--ink-3)">${cents(st.budget.spent_month)} / ${money(st.budget.monthly_usd)}</span></div>` : ""}
     </div>
     <div class="me"><i class="led good"></i><span class="clip">${esc(S.boot.me.email)}</span></div>
   </aside>
@@ -133,13 +136,16 @@ function paint() {
 const SCROLLERS = "#page, #page .worklist, #page .lane, #page .runbox, #page .tablewrap";
 const scrolls = () => [...document.querySelectorAll(SCROLLERS)].map((e) => [e.scrollTop, e.scrollLeft]);
 const scrollBack = (keep) => document.querySelectorAll(SCROLLERS).forEach((e, i) => { if (keep[i]) { e.scrollTop = keep[i][0]; e.scrollLeft = keep[i][1]; } });
-async function refresh() {
+// What a person typed and did not save yet stays when a job ends and the page is drawn again.
+const typed = () => { const at = document.activeElement?.id, kept = [...document.querySelectorAll("#page input[id], #page textarea[id]")].filter((e) => !["checkbox", "file"].includes(e.type) && e.value !== e.defaultValue).map((e) => [e.id, e.value]);
+  return () => { for (const [id, v] of kept) { const e = document.getElementById(id); if (e) e.value = v; } if (at) document.getElementById(at)?.focus({ preventScroll: true }); }; };
+async function refresh({ keepTyped = false } = {}) {
   const pg = `${S.page}/${S.sub}`;
   // Something changed: every cached answer is old (it still paints first), and reads already on the way are read again.
   GEN++; INFLIGHT.clear(); for (const c of RC.values()) c.at = 0;
   await Promise.all([reboot(), PAGES[S.page].load?.(get)]);
   if (pg !== `${S.page}/${S.sub}`) return; // the person went to another page while this loaded
-  const keep = scrolls(); rail(); paint(); scrollBack(keep);
+  const keep = scrolls(), back = keepTyped && typed(); rail(); paint(); if (back) back(); scrollBack(keep);
   if (S.open) await openRec(S.open.type, S.open.id, true);
 }
 
@@ -200,7 +206,7 @@ ACT.answer = guard(async (el) => { await api("answer_ask", { id: Number(el.datas
 ACT.answerText = guard(async (el) => { const v = await promptBox("Your answer"); if (!v) return; await api("answer_ask", { id: Number(el.dataset.id), answer: v }); toast("Answer saved"); await refresh(); });
 ACT.dismissAsk = guard(async (el) => { await api("dismiss_ask", { id: Number(el.dataset.id) }); await refresh(); });
 ACT.job = guard(async (el) => { const r = await api("run_job", { kind: el.dataset.kind, ...(el.dataset.months ? { months: Number(el.dataset.months) } : {}) }); toast(`Started (${el.dataset.kind})`); watch(r.job_id); });
-async function watch(id, done) { for (let i = 0; i < 600; i++) { await new Promise((r) => setTimeout(r, 1500)); const j = await api("job_status", { id }).catch(() => null); if (!j) return; const n = $(".pod .note"); if (n && j.note) n.textContent = `${j.kind}: ${j.note}`; if (["done", "error"].includes(j.status)) { toast(j.status === "error" ? j.error : j.note || "Done", j.status === "error"); await refresh(); done?.(j); return; } } }
+async function watch(id, done) { for (let i = 0; i < 600; i++) { await new Promise((r) => setTimeout(r, 1500)); const j = await api("job_status", { id }).catch(() => null); if (!j) return; const n = $(".pod .note"); if (n && j.note) n.textContent = `${j.kind}: ${j.note}`; if (["done", "error"].includes(j.status)) { toast(j.status === "error" ? j.error : j.note || "Done", j.status === "error"); await refresh({ keepTyped: true }); done?.(j); return; } } }
 
 // ---------- Pipeline ----------
 PAGES.pipeline = {
@@ -298,7 +304,7 @@ function drawDrawer(keep) {
   const sub = t === "deals" ? `${rec.company} · ${rec.status === "open" ? rec.stage : rec.status}` : t === "people" ? [rec.title, r.company?.name].filter(Boolean).join(" · ") : [rec.domain, rec.industry].filter(Boolean).join(" · ");
   const fields = SHOW[t].map((f) => { const p = proof[f], locked = r.locks.includes(f), v = fieldVal(t, f, rec);
     return `<div class="k">${LABEL[f]}</div><div class="fv" data-a="edit" data-f="${f}"><span class="v ${v ? "" : "none"}" title="${esc(v)}">${esc(v || "empty")}</span>${p || locked ? `<button class="pf ${locked ? "lock" : isPerson(p) ? "person" : ""}" data-a="proof" data-f="${f}" title="Why this value"><i></i></button>` : ""}</div>`; }).join("");
-  const prep = (b) => `<div class="body"><b>${esc(b.headline || "")}</b>\n\n${esc(b.where_we_are || "")}${(b.people || []).length ? `\n\nPeople\n${b.people.map((p) => `• ${esc(p.name)}: ${esc(p.note)}`).join("\n")}` : ""}${(b.open_objections || []).length ? `\n\nOpen objections\n${b.open_objections.map((x) => `• ${esc(x)}`).join("\n")}` : ""}${(b.news || []).length ? `\n\nNews\n${b.news.map((n) => `• ${esc(n.title)} — ${esc(n.why_it_matters || "")}`).join("\n")}` : ""}${(b.ask_them || []).length ? `\n\nAsk them\n${b.ask_them.map((x) => `• ${esc(x)}`).join("\n")}` : ""}${b.watch_out ? `\n\nWatch out: ${esc(b.watch_out)}` : ""}</div>`;
+  const prep = (b) => `<div class="body"><b>${esc(b.headline || "")}</b>\n\n${esc(b.where_we_are || "")}${(b.people || []).length ? `\n\nPeople\n${b.people.map((p) => `• ${esc(p.name)}: ${esc(p.note)}`).join("\n")}` : ""}${(b.open_objections || []).length ? `\n\nOpen objections\n${b.open_objections.map((x) => `• ${esc(x)}`).join("\n")}` : ""}${(b.news || []).length ? `\n\nNews\n${b.news.map((n) => `• ${link(n.link, n.title)} — ${esc(n.why_it_matters || "")}`).join("\n")}` : ""}${(b.ask_them || []).length ? `\n\nAsk them\n${b.ask_them.map((x) => `• ${esc(x)}`).join("\n")}` : ""}${b.watch_out ? `\n\nWatch out: ${esc(b.watch_out)}` : ""}</div>`;
   const ev = (a, i) => `<div class="ev ${a.kind === "email" ? a.direction : a.kind}"><div class="eh" data-a="ev" data-i="${i}"><b>${esc({ email: a.direction === "out" ? "We wrote" : "They wrote", meeting: new Date(a.at) > new Date() ? "Meeting (coming)" : "Meeting", transcript: "Meeting notes", prep: "Prep", note: "Note", call: "Call", form: "Form" }[a.kind] || a.kind)}</b><span class="clip grow">${esc(a.subject || "")}</span><span class="when">${new Date(a.at) > new Date() ? tfmt(a.at) : dfmt(a.at)}</span></div>
     ${a.kind === "prep" && a.meta?.brief ? prep(a.meta.brief) : a.body ? `<div class="body" ${i > 1 && a.kind !== "prep" ? "hidden" : ""}>${esc(a.body)}${a.len > 1600 ? "\n…" : ""}</div>` : ""}</div>`;
   $("#drawer").innerHTML = `<div class="scrim${keep ? " still" : ""}" data-a="close"></div><aside class="drawer glass${keep ? " still" : ""}">
@@ -307,13 +313,13 @@ function drawDrawer(keep) {
       ${r.company?.data?.summary ? `<div style="margin-top:8px">${esc(r.company.data.summary)}</div>` : ""}</div>
     <div class="db">
       ${r.asks.map((a) => `<div class="banner"><div class="grow"><b style="font-weight:600">${esc(a.question)}</b></div>${(a.options || []).map((o) => `<button class="btn s" data-a="answer" data-id="${a.id}" data-v="${esc(o)}">${esc(o)}</button>`).join("")}<button class="btn s" data-a="answerText" data-id="${a.id}">Answer</button></div>`).join("")}
-      ${r.drafts.filter((d) => ["local", "in_mailbox"].includes(d.status)).map((d) => `<div class="draft"><div class="row"><span class="chip ember">${d.status === "in_mailbox" ? "Draft in your mailbox" : "Draft"}</span><span class="muted clip grow">to ${esc(d.to_email)}</span><span class="dim mono" style="font-size:11px">${ago(d.created_at)}</span></div>
+      ${r.drafts.filter((d) => d.status === "local").map((d) => `<div class="draft"><div class="row"><span class="chip ember">Draft</span><span class="muted clip grow">to ${esc(d.to_email)}</span><span class="dim mono" style="font-size:11px">${ago(d.created_at)}</span></div>
         <div style="margin-top:6px;font-size:12.5px" class="muted">${esc(d.why || "")}</div><div style="margin-top:8px;font-weight:600">${esc(d.subject)}</div><pre>${esc(d.body)}</pre>
-        <div class="row"><button class="btn s dark" data-a="copyDraft" data-id="${d.id}">Copy</button><button class="btn s" data-a="draftStatus" data-id="${d.id}" data-s="sent">I sent it</button><button class="btn s ghost" data-a="draftStatus" data-id="${d.id}" data-s="dismissed">Dismiss</button></div></div>`).join("")}
+        <div class="row wrap" style="gap:6px"><a class="btn s dark" target="_blank" rel="noopener" href="${esc(compose(d))}" title="Opens a new message in Gmail with this text. You press Send there.">Open in Gmail</a>${thread(d) ? `<a class="btn s" target="_blank" rel="noopener" href="${esc(thread(d))}" title="To answer in the same thread: copy, then reply there">Open the thread</a>` : ""}<button class="btn s" data-a="copyDraft" data-id="${d.id}">Copy</button><button class="btn s" data-a="draftStatus" data-id="${d.id}" data-s="sent">I sent it</button><button class="btn s ghost" data-a="draftStatus" data-id="${d.id}" data-s="dismissed">Dismiss</button></div></div>`).join("")}
       <div class="sec" style="margin-top:4px"><span class="label">Fields · <span style="text-transform:none;letter-spacing:0">orange dot = set by the CRM with proof, blue = set by a person, black = locked</span></span><div class="fields">${fields}</div></div>
       ${t === "companies" && rec.fit_reasons?.length ? `<div class="row wrap" style="margin-top:8px;gap:6px">${rec.fit_reasons.map((x) => `<span class="chip">${esc(x)}</span>`).join("")}</div>` : ""}
       ${r.tasks.length ? `<div class="sec"><span class="label">Promises and tasks</span>${r.tasks.map((k) => `<div class="item"><button class="switch ${k.status === "done" ? "on" : ""}" style="transform:scale(.72);margin:-2px -6px 0 -6px" data-a="task" data-id="${k.id}" data-open="${k.status === "done" ? 1 : ""}" title="Done"></button><div class="grow"><span style="${k.status === "done" ? "text-decoration:line-through;color:var(--ink-3)" : "font-weight:550"}">${esc(k.title)}</span> ${k.kind === "promise" ? `<span class="chip">we promised</span>` : ""} ${k.status === "open" && k.due && new Date(k.due) < new Date(new Date().toDateString()) ? `<span class="chip bad">due ${dfmt(k.due)}</span>` : k.due ? `<span class="chip">due ${dfmt(k.due)}</span>` : ""}${k.proof ? `<div class="quote">${esc(k.proof)}</div>` : ""}</div></div>`).join("")}</div>` : ""}
-      ${r.signals.length ? `<div class="sec"><span class="label">Signals</span>${r.signals.slice(0, 12).map((g) => `<div class="item"><span class="chip ${["objection", "risk", "stalled", "promise_overdue", "awaiting_us", "person_left", "champion_silent", "competitor"].includes(g.type) ? "bad" : "ember"}">${esc(g.type.replace(/_/g, " "))}</span><div class="grow">${esc(g.text)}${g.proof ? `<div class="quote">${esc(g.proof)}</div>` : ""}</div><span class="dim mono nowrap" style="font-size:11px">${dfmt(g.at)}</span></div>`).join("")}</div>` : ""}
+      ${r.signals.length ? `<div class="sec"><span class="label">Signals</span>${r.signals.slice(0, 12).map((g) => `<div class="item"><span class="chip ${["objection", "risk", "stalled", "promise_overdue", "awaiting_us", "person_left", "champion_silent", "competitor"].includes(g.type) ? "bad" : "ember"}">${esc(g.type.replace(/_/g, " "))}</span><div class="grow">${g.url ? link(g.url, g.text) : esc(g.text)}${g.proof ? `<div class="quote">${esc(g.proof)}</div>` : ""}</div><span class="dim mono nowrap" style="font-size:11px">${dfmt(g.at)}</span></div>`).join("")}</div>` : ""}
       ${t !== "people" && r.people.length ? `<div class="sec"><span class="label">People</span>${r.people.map((p) => `<div class="item" style="cursor:pointer" data-a="open" data-type="people" data-id="${p.id}"><div class="grow"><b style="font-weight:600">${esc(p.name)}</b> <span class="muted">${esc(p.title || "")}</span>${p.gone ? ` <span class="chip bad">left</span>` : ""}<div class="muted mono" style="font-size:11px">${esc(p.email)}</div></div>${p.role ? `<span class="chip ${p.role === "champion" ? "ember" : ""}">${esc(p.role.replace("_", " "))}</span>` : ""}</div>`).join("")}</div>` : ""}
       ${t !== "deals" && r.deals.length ? `<div class="sec"><span class="label">Deals</span>${r.deals.map((d) => `<div class="item" style="cursor:pointer" data-a="open" data-type="deals" data-id="${d.id}">${led(d.status === "open" ? d.health : d.status)}<div class="grow"><b style="font-weight:600">${esc(d.name)}</b><div class="muted" style="font-size:12.5px">${esc(d.why || "")}</div></div><span class="chip">${esc(d.status === "open" ? d.stage : d.status)}</span><span class="mono">${money(d.amount)}</span></div>`).join("")}</div>` : ""}
       ${r.company ? `<div class="sec"><span class="label">Ask about this account</span><div class="row"><input type="text" id="askrec" placeholder="What did they say about pricing?"><button class="btn s" data-a="askRec">Ask</button></div><div id="askrecOut"></div></div>` : ""}
@@ -325,6 +331,8 @@ ACT.open = (el) => openRec(el.dataset.type, el.dataset.id);
 ACT.close = () => { S.open = null; closeDrawer(); };
 ACT.ev = (el) => { const b = el.parentElement.querySelector(".body"); if (b) b.hidden = !b.hidden; };
 ACT.task = guard(async (el) => { await api("complete_task", { id: Number(el.dataset.id), open: !!el.dataset.open }); await openRec(S.open.type, S.open.id, true); });
+const compose = (d) => `https://mail.google.com/mail/?${new URLSearchParams({ view: "cm", fs: "1", to: d.to_email || "", su: d.subject || "", body: d.body || "" })}`;
+const thread = (d) => (/^[0-9a-f]{10,}$/i.test(d.thread_id || "") ? `https://mail.google.com/mail/#all/${d.thread_id}` : null);
 ACT.copyDraft = guard(async (el) => { const d = S.rec.drafts.find((x) => x.id === Number(el.dataset.id)); await navigator.clipboard.writeText(`${d.subject}\n\n${d.body}`); toast("Copied"); });
 ACT.draftStatus = guard(async (el) => { await api("set_draft_status", { id: Number(el.dataset.id), status: el.dataset.s }); await refresh(); });
 ACT.note = guard(async () => { const body = await promptBox("Add a note", "The CRM reads it as evidence on its next pass."); if (!body) return; await api("log_activity", { company_id: S.rec.company.id, kind: "note", body }); await openRec(S.open.type, S.open.id, true); toast("Note added"); });

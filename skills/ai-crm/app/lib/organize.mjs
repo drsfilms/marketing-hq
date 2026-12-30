@@ -3,7 +3,7 @@
 // when the evidence is thin it asks one question in the brief.
 import { createHash } from "node:crypto";
 import * as db from "./db.mjs";
-import { chatJson, FAST, BEST, lanes } from "./tools.mjs";
+import { chatJson, overBudget, FAST, BEST, lanes } from "./tools.mjs";
 import { holds, setField, setStage, journal, merge, step } from "./records.mjs";
 import { low, clip, day, FREE_MAIL, domainOf } from "./util.mjs";
 
@@ -63,8 +63,8 @@ Open promises: ${promises.length ? JSON.stringify(promises) : "none"}
 ${before.length ? `Earlier (already read): ${before.reverse().map((b) => `${day(b.at)} ${b.kind}${b.direction ? ` ${b.direction}` : ""} "${b.subject}" ${clip(b.body, 160)}`).join(" | ")}\n` : ""}
 New items:
 ${items.map(itemText).join("\n\n")}`;
-  const { data, credits } = scripted ? { data: scripted, credits: 0 } : await chatJson({ system: SYSTEM(s, stages, pb?.body, rules.map((r) => r.text)), prompt, model: items.some((a) => a.kind === "transcript") ? BEST : FAST, maxTokens: 2500, tag: "organize" });
-  await db.spend({ run_id, what: "organize", credits, ref, floor: true });
+  const { data, usd } = scripted ? { data: scripted, usd: 0 } : await chatJson({ system: SYSTEM(s, stages, pb?.body, rules.map((r) => r.text)), prompt, model: items.some((a) => a.kind === "transcript") ? BEST : FAST, maxTokens: 6000, tag: "organize" });
+  await db.spend({ run_id, what: "organize", usd, ref, floor: true });
   await apply(co, items, data || {}, { run_id, stages, deals });
   return { company: co.name, relationship: data?.relationship, items: items.length };
 }
@@ -250,14 +250,26 @@ export async function dedupe({ run_id = null } = {}) {
   return merged;
 }
 
+// A read that was paid for and could not be used is tried three times, then left alone, so one odd thread does not
+// cost money every hour.
+async function paidForNothing(company_id, run_id) {
+  await db.run(`UPDATE activities SET meta = meta || jsonb_build_object('failed_reads', COALESCE((meta->>'failed_reads')::int, 0) + 1) WHERE company_id = ? AND organized_at IS NULL`, company_id);
+  const r = await db.run(`UPDATE activities SET organized_at = now() WHERE company_id = ? AND organized_at IS NULL AND (meta->>'failed_reads')::int >= 3`, company_id);
+  if (r.changes) await step(run_id, `${(await db.byId("companies", company_id))?.name}: ${r.changes} items could not be read after three tries and are left out`, "companies", company_id);
+}
+
 // Organize every company that has unread activity. Newest first, inside `max` companies a run.
-export async function organizeAll({ run_id = null, max = 60, note = () => {}, guard = null } = {}) {
+export async function organizeAll({ run_id = null, max = 60, note = () => {} } = {}) {
   const cos = await db.all(`SELECT company_id, MAX(at) AS last FROM activities WHERE organized_at IS NULL AND company_id IS NOT NULL GROUP BY 1 ORDER BY 2 DESC LIMIT ?`, max);
-  let done = 0, failed = 0;
+  let done = 0, failed = 0, stopped = false;
   await lanes(cos, 4, async (c) => {
-    if (guard && !guard()) return;
+    if (stopped) return;
     try { await organizeCompany(c.company_id, { run_id }); done++; }
-    catch (e) { failed++; console.error("organize", c.company_id, e.message); }
+    catch (e) {
+      if (overBudget(e)) { stopped = true; return; } // the rest stays unread; a later run goes on
+      failed++; console.error("organize", c.company_id, e.message);
+      if (e.usd > 0) await paidForNothing(c.company_id, run_id);
+    }
     note(`${done}/${cos.length} companies read`);
   });
   // Activity with no company (a person on a personal address with no deal) needs no read.
@@ -265,6 +277,6 @@ export async function organizeAll({ run_id = null, max = 60, note = () => {}, gu
   const merged = await dedupe({ run_id });
   const sig = await freeSignals({ run_id });
   const left = await db.count(`SELECT COUNT(DISTINCT company_id)::int AS n FROM activities WHERE organized_at IS NULL AND company_id IS NOT NULL`);
-  if (run_id) await step(run_id, `Read new activity for ${done} companies${failed ? ` (${failed} failed)` : ""}${merged ? `, merged ${merged} duplicate people` : ""}${sig ? `, ${sig} new timeline signals` : ""}${left ? `; ${left} companies still to read` : ""}`);
-  return { companies: done, failed, merged, signals: sig, left };
+  if (run_id) await step(run_id, `Read new activity for ${done} companies${failed ? ` (${failed} failed)` : ""}${merged ? `, merged ${merged} duplicate people` : ""}${sig ? `, ${sig} new timeline signals` : ""}${left ? `; ${left} companies still to read${stopped ? " (the spending limit of this run is reached)" : ""}` : ""}`);
+  return { companies: done, failed, merged, signals: sig, left, stopped };
 }
