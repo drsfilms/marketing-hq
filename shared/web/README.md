@@ -4,7 +4,7 @@ Every web app in this repository runs the same way on Cloudflare:
 
 - **One Worker** in front: login through Cloudflare Access, no changes sent by other websites, public paths, scheduled jobs, API keys.
 - **One container** behind it, built from the app's own Dockerfile. It starts on the first visit and stops when idle.
-- **Postgres** outside, reached with `DATABASE_URL`. The apps keep their SQL. PlanetScale works; so does any other Postgres.
+- **Postgres** outside, reached with `DATABASE_URL`. The apps keep their SQL. Neon and PlanetScale work; so does any other Postgres.
 - **Monid** for every outside tool, and **Cloudflare AI Gateway** for language models, through one client.
 
 | Path | What it is |
@@ -186,8 +186,9 @@ objects, and `forms` when the app reads form submissions. The token of an older 
 ## First deploy of an app
 
 1. Ask the user. A deploy, a database and every paid call need their yes.
-2. Create the Postgres database and copy its connection string. On PlanetScale: **Hyperdrive** in the Cloudflare
-   dashboard, **Create PlanetScale**. One cluster can hold one database per app.
+2. Create the Postgres database and copy its connection string. Neon's free plan is enough
+   to start: one project per app, and the direct host (without `-pooler`) in the string. For PlanetScale: **Hyperdrive**
+   in the Cloudflare dashboard, **Create PlanetScale**; one cluster can hold one database per app.
 3. `app.mjs deploy <app dir>`. The Worker answers 403 to everyone until the next step.
 4. Turn on the login: **Workers & Pages**, the Worker, its Access setting. Allow the people who may use the app.
    With public paths or webhooks, add a bypass for exactly those paths.

@@ -2,7 +2,7 @@
 
 Skills that let your coding agent do marketing work, not only give advice. Your agent researches keywords and competitors, tracks where ChatGPT and Google AI name you, makes static and UGC video ads, edits podcasts, builds lead lists with verified emails, and deploys the tools your team uses every day. Works with Claude Code, OpenAI Codex, Cursor, Windsurf, Gemini CLI, and any agent that supports the [Agent Skills spec](https://agentskills.io).
 
-This is a fork of [graphed-inc/marketing-skills](https://github.com/graphed-inc/marketing-skills) (MIT). It is being moved off Graphed and onto the [Monid](https://monid.ai) HTTP API, step by step:
+This is a fork of [graphed-inc/marketing-skills](https://github.com/graphed-inc/marketing-skills) (MIT). It no longer uses Graphed. This is where the outside calls go instead:
 
 | Skills | Outside calls go through |
 |---|---|
@@ -12,7 +12,7 @@ This is a fork of [graphed-inc/marketing-skills](https://github.com/graphed-inc/
 | `social-post` | [Zernio](https://zernio.com), through [`shared/zernio.py`](shared/zernio.py) |
 | 17 web apps (`ad-spy`, `ai-ad-manager`, `ai-ad-studio`, `ai-crm`, `ai-marketing-agent`, `ai-search`, `ai-seo-tool`, `ai-video-editor`, `analytics-dashboard`, `enrichment-tables`, `google-ads`, `outbound`, `post-engagers`, `seo`, `tam-database`, `tam-map`, `ugc-studio`) | Cloudflare and Monid, through [`shared/web`](shared/web) |
 
-No brand is written into the moved skills. `post-to-video` reads the logo, colour and call to action from a `brand.json` you give it.
+No brand is written into the skills. `post-to-video` reads the logo, colour and call to action from a `brand.json` you give it.
 
 ## What are Skills?
 
@@ -35,9 +35,11 @@ Skills hand work to each other, so your agent can go from research to a finished
 │ai-search │  │           │  │ editor     │  │ tables     │  │            │  │            │
 │          │  │ai-ad-     │  │ai-story-   │  │post-       │  │            │  │            │
 │          │  │ studio    │  │ shorts     │  │ engagers   │  │            │  │            │
-│          │  │           │  │post-to-    │  │enrich-     │  │            │  │            │
-│          │  │           │  │ video      │  │ linkedin-  │  │            │  │            │
-│          │  │           │  │            │  │ engagers   │  │            │  │            │
+│          │  │ai-ad-     │  │post-to-    │  │enrich-     │  │            │  │            │
+│          │  │ manager   │  │ video      │  │ linkedin-  │  │            │  │            │
+│          │  │           │  │tesseract-  │  │ engagers   │  │            │  │            │
+│          │  │           │  │ motion     │  │ai-crm      │  │            │  │            │
+│          │  │           │  │            │  │tam-database│  │            │  │            │
 └────┬─────┘  └─────┬─────┘  └─────┬──────┘  └─────┬──────┘  └─────┬──────┘  └─────┬──────┘
      │              │              │               │               │               │       
      └──────────────┴──────────────┴───────────┬───┴───────────────┴───────────────┘       
@@ -52,8 +54,6 @@ Skills hand work to each other, so your agent can go from research to a finished
 Each skill's description names the related skill to use instead, so your agent picks the right one.
 
 ## Available Skills
-
-<!-- catalog:start -->
 
 <table>
 <tr>
@@ -171,8 +171,6 @@ Each skill's description names the related skill to use instead, so your agent p
 </tr>
 </table>
 
-<!-- catalog:end -->
-
 ## Installation
 
 Clone the repository and link the skills into your agent, so they keep finding `shared/`:
@@ -271,6 +269,7 @@ You can also call a skill directly, for example `/static-ads` or `/ugc-video`.
 - `ai-search` - Where ChatGPT, Google AI, Gemini, Perplexity and Claude name you (GEO / AEO)
 
 ### Ads & Creative
+- `ai-ad-manager` - Google and Meta ads next to HubSpot deals, with changes you approve
 - `google-ads` - Daily Google Ads review: budgets, winners, wasted search terms
 - `ad-spy` - Competitor ad library and positioning gaps
 - `static-ads` - On-brand static Meta ads aimed at gaps in current ads
@@ -282,9 +281,12 @@ You can also call a skill directly, for example `/static-ads` or `/ugc-video`.
 - `ai-video-editor` - Multi-camera podcast edits with review links
 - `ai-story-shorts` - True stories as animated vertical shorts
 - `post-to-video` - An X or LinkedIn post as a motion-graphic video
+- `tesseract-motion` - Editable motion graphics made locally in Tesseract
 
 ### Outbound & Leads
 - `outbound` - Instantly campaigns, playbooks and reply drafts
+- `ai-crm` - A CRM that fills itself from your mail and calendar
+- `tam-database` - One table of every target account, with owners and plays to run
 - `tam-map` - Total addressable market, buying signals, today's accounts to work
 - `enrichment-tables` - Clay-style enrichment table with email waterfalls
 - `post-engagers` - LinkedIn engagers as a daily lead list
@@ -293,6 +295,9 @@ You can also call a skill directly, for example `/static-ads` or `/ugc-video`.
 ### Analytics
 - `analytics-dashboard` - Dashboards and KPIs from Google Analytics, Search Console, Postgres and CSV files
 
+### Social
+- `social-post` - Posts and schedules to your social accounts through Zernio
+
 ### Agents
 - `ai-marketing-agent` - An AI teammate in your Slack with your data and tools
 
@@ -300,7 +305,7 @@ You can also call a skill directly, for example `/static-ads` or `/ugc-video`.
 
 Have a way to make a skill better, or a new skill? PRs and issues are welcome.
 
-Read [AUTHORING.md](AUTHORING.md) for the layout and the rules for skill and kit files. Make images and video through `shared/media.py` and call every other outside tool through `shared/monid.py`; do not add a second client.
+Read [AUTHORING.md](AUTHORING.md) for the layout and the rules. Make images and video through `shared/media.py` and call every other outside tool through `shared/monid.py`; do not add a second client.
 
 ## License
 
