@@ -77,7 +77,7 @@ Each skill's description names the related skill to use instead, so your agent p
 <tr>
 <td width="33%" valign="top">
 <a href="skills/analytics-dashboard/SKILL.md"><picture><source media="(prefers-color-scheme: dark)" srcset="skills/analytics-dashboard/thumbnails/dark.webp"><img src="skills/analytics-dashboard/thumbnails/light.webp" alt="Analytics Dashboard" width="100%"></picture></a>
-<p><a href="skills/analytics-dashboard/SKILL.md"><b>Analytics Dashboard</b></a><br>Build an analytics dashboard from the data in your warehouse.</p>
+<p><a href="skills/analytics-dashboard/SKILL.md"><b>Analytics Dashboard</b></a><br>Build a dashboard of your numbers on your own Cloudflare account, from Google Analytics, Search Console, a Postgres database or a CSV file.</p>
 </td>
 <td width="33%" valign="top">
 <a href="skills/feedback/SKILL.md"><picture><source media="(prefers-color-scheme: dark)" srcset="skills/feedback/thumbnails/dark.webp"><img src="skills/feedback/thumbnails/light.webp" alt="Feedback" width="100%"></picture></a>
@@ -343,7 +343,7 @@ You can also call a skill directly. The name depends on how you installed it:
 - `enrich-linkedin-engagers` - One-off pull of a post's or profile's engagers with verified emails
 
 ### Analytics
-- `analytics-dashboard` - Dashboards and KPIs from your warehouse data
+- `analytics-dashboard` - Dashboards and KPIs from Google Analytics, Search Console, Postgres and CSV files
 
 ### Agents
 - `ai-marketing-agent` - An AI teammate in your Slack with your data and tools

@@ -44,7 +44,7 @@
       "name": "analytics-dashboard",
       "version": "0.6.3",
       "path": "skills/analytics-dashboard",
-      "summary": "Build an analytics dashboard from the data in your warehouse",
+      "summary": "Build a dashboard of your numbers on your own Cloudflare account, from Google Analytics, Search Console, a Postgres database or a CSV file",
       "thumbnails": {
         "light": "thumbnails/light.webp",
         "dark": "thumbnails/dark.webp"
@@ -224,7 +224,7 @@
       "name": "ai-crm",
       "version": "0.1.0",
       "path": "skills/ai-crm",
-      "summary": "Deploy a hosted AI CRM that works in the background: it reads Gmail, Google Calendar and meeting notes (Granola, Fireflies, Fathom) through Graphed connections, keeps companies, people and deals up to date with the quote that proves each value (a person's edit locks the field, every run can be undone), ranks the possible work by value and does it inside a monthly budget (lead answers, follow-up drafts, meeting prep, outside signals; drafts only, it never sends), and writes a morning brief with the 3 things to do today. Pipeline board, Ask in plain words, import from the CRM in use today (dry run first), MCP + REST API with tokens, lead webhook",
+      "summary": "Deploy a hosted AI CRM that works in the background: it runs on your own Cloudflare account, reads Gmail, Google Calendar and meeting notes (Granola, Fireflies, Fathom), keeps companies, people and deals up to date with the quote that proves each value (a person's edit locks the field, every run can be undone), ranks the possible work by value and does it inside a monthly budget (lead answers, follow-up drafts, meeting prep, outside signals; drafts only, it never sends), and writes a morning brief with the 3 things to do today. Pipeline board, Ask in plain words, import from the CRM in use today (dry run first), MCP + REST API with tokens, lead webhook",
       "thumbnails": {
         "light": "thumbnails/light.webp",
         "dark": "thumbnails/dark.webp"
@@ -244,7 +244,7 @@
       "name": "tam-database",
       "version": "0.1.0",
       "path": "skills/tam-database",
-      "summary": "Deploy a shared account database for a sales team: import the TAM list, one account per domain with the source and date of every value, HubSpot lifecycle, owner and last contacted from the warehouse (customers and open deals hidden by default), plays and a ranked list of accounts to work now, briefs and opening lines from the company's approved claims, budget-capped enrichment through Graphed Tools after a dry run and an approval, and a read-only API with scoped keys for agents",
+      "summary": "Deploy a shared account database for a sales team: import the TAM list, one account per domain with the source and date of every value, HubSpot lifecycle, owner and last contacted read from HubSpot's API (customers and open deals hidden by default), plays and a ranked list of accounts to work now, briefs and opening lines from the company's approved claims, budget-capped enrichment through Monid after a dry run and an approval, and a read-only API with scoped keys for agents",
       "thumbnails": {
         "light": "thumbnails/light.webp",
         "dark": "thumbnails/dark.webp"
