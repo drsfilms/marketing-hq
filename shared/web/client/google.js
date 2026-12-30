@@ -14,46 +14,54 @@ const TOKEN = "https://oauth2.googleapis.com/token";
 /** True when the app has been given Google credentials. */
 export const connected = () => Boolean(process.env.GOOGLE_CREDENTIALS?.trim());
 
-function credentials() {
-  const raw = process.env.GOOGLE_CREDENTIALS?.trim();
-  if (!raw) throw new CallError("Google is not connected: set the GOOGLE_CREDENTIALS secret", { fatal: true, code: "NOT_CONNECTED" });
+function credentials(name, raw) {
+  if (!raw) throw new CallError(`Google is not connected: set the ${name} secret`, { fatal: true, code: "NOT_CONNECTED" });
   let c;
-  try { c = JSON.parse(raw); } catch { throw new CallError("GOOGLE_CREDENTIALS is not JSON", { fatal: true }); }
-  if (c.private_key && c.client_email) return c;
-  if (c.refresh_token && c.client_id && c.client_secret) return c;
-  throw new CallError("GOOGLE_CREDENTIALS has neither a private key nor a refresh token", { fatal: true });
+  try { c = JSON.parse(raw); } catch { throw new CallError(`${name} is not JSON`, { fatal: true }); }
+  if (c?.private_key && c.client_email) return c;
+  if (c?.refresh_token && c.client_id && c.client_secret) return c;
+  throw new CallError(`${name} has neither a private key nor a refresh token`, { fatal: true });
 }
 
 const b64 = (v) => Buffer.from(typeof v === "string" ? v : JSON.stringify(v)).toString("base64url");
-function assertion(c) {
+function assertion(c, scope, sub) {
   const now = Math.floor(Date.now() / 1000);
-  const text = `${b64({ alg: "RS256", typ: "JWT" })}.${b64({ iss: c.client_email, scope: SCOPES, aud: TOKEN, iat: now - 10, exp: now + 3000 })}`;
+  const text = `${b64({ alg: "RS256", typ: "JWT" })}.${b64({ iss: c.client_email, scope, ...(sub && { sub }), aud: TOKEN, iat: now - 10, exp: now + 3000 })}`;
   return `${text}.${createSign("RSA-SHA256").update(text).sign(c.private_key, "base64url")}`;
 }
 
-let access; // { raw, token, until }: one token for the whole process, asked for once
-async function token(c) {
-  const raw = process.env.GOOGLE_CREDENTIALS;
-  if (access?.raw === raw && access.until > Date.now()) return access.token;
-  const got = http(TOKEN, {
-    who: "Google sign-in", tries: 3,
-    body: new URLSearchParams(c.private_key
-      ? { grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer", assertion: assertion(c) }
-      : { grant_type: "refresh_token", client_id: c.client_id, client_secret: c.client_secret, refresh_token: c.refresh_token }),
-  }).then((r) => {
-    if (!r.access_token) throw new CallError("Google sign-in gave no access token", { fatal: true });
-    return r.access_token;
-  });
-  const mine = access = { raw, token: got, until: Date.now() + 45 * 60_000 };
-  got.catch(() => { if (access === mine) access = undefined; });
-  return got;
+// Each API has its own scopes and shares one sign-in across concurrent calls.
+export function googleSignIn(name, scope, delegate = false) {
+  let access;
+  return async () => {
+    const raw = process.env[name]?.trim();
+    if (access && access.raw === raw && access.until > Date.now()) return access.token;
+    const c = credentials(name, raw);
+    let form;
+    try {
+      form = c.private_key
+        ? { grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer", assertion: assertion(c, scope, delegate && c.subject) }
+        : { grant_type: "refresh_token", client_id: c.client_id, client_secret: c.client_secret, refresh_token: c.refresh_token };
+    } catch {
+      throw new CallError(`Cannot sign with the private key in ${name}`, { fatal: true });
+    }
+    const token = http(TOKEN, { who: "Google sign-in", tries: 3, body: new URLSearchParams(form) }).then((r) => {
+      if (!r.access_token) throw new CallError("Google sign-in gave no access token", { fatal: true });
+      return { key: r.access_token, quotaProject: !c.private_key && c.quota_project_id };
+    });
+    const mine = access = { raw, token, until: Date.now() + 45 * 60_000 };
+    token.catch(() => { if (access === mine) access = undefined; });
+    return token;
+  };
 }
 
+const signIn = googleSignIn("GOOGLE_CREDENTIALS", SCOPES);
+
 async function api(url, body) {
-  const c = credentials();
+  const { key, quotaProject } = await signIn();
   return http(url, {
-    method: body ? "POST" : "GET", body, key: await token(c), who: "Google", tries: 4,
-    headers: c.quota_project_id && !c.private_key ? { "x-goog-user-project": c.quota_project_id } : {},
+    method: body ? "POST" : "GET", body, key, who: "Google", tries: 4,
+    headers: quotaProject ? { "x-goog-user-project": quotaProject } : {},
     hints: { 403: ". Check that the account can see this site or property, and that the Search Console, Analytics Data and Analytics Admin APIs are on." },
   });
 }

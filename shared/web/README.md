@@ -14,6 +14,8 @@ Every web app in this repository runs the same way on Cloudflare:
 | `client/steps.js` | common lookups (search, news, company, people, emails, phones …), each with its backup endpoints |
 | `client/seo.js` | Google results, keywords, rankings, backlinks, Lighthouse, and questions to ChatGPT, Perplexity, Gemini, Claude and others |
 | `client/google.js` | Search Console and Google Analytics 4 from Google's own APIs. Free, read-only |
+| `client/google-ads.js` | Google Ads accounts, settings, daily reports and changes |
+| `client/meta-ads.js` | Meta ad accounts, campaigns, ad sets, ads and insights |
 | `client/files.js` | files an app keeps: R2 on Cloudflare, a folder elsewhere; `share()` makes a link for outside tools |
 | `client/sandbox.js` | short-lived second containers for coding agents and video renders, and `relay()` for the agents' own model calls |
 | `client/images.js` | make, edit and cut out images: Venice credits first, then Monid, each model with a backup |
@@ -151,6 +153,23 @@ one key serves every app. To make a service account key:
 2. Add its address as a user of the site in Search Console (**Settings**, **Users and permissions**, Restricted is enough),
    and as a **Viewer** of the GA4 property.
 3. `app.mjs secret <app dir> GOOGLE_CREDENTIALS < key.json`, then delete the file.
+
+## Google Ads and Meta Ads
+
+List the names in the app's `env` and store the values with `app.mjs secret`. Leave writes off until the app explicitly
+enables them. Google mutations require `validateOnly` every time. Only `false` applies changes. If a write to either
+service fails with `sent: null`, check the account before trying again.
+
+- **Google Ads** (`@app/client/google-ads`). Enable the Google Ads API in Google Cloud. For `GOOGLE_ADS_CREDENTIALS`,
+  use a service account JSON key from **IAM & Admin → Service Accounts → Keys**, or an `authorized_user` JSON with
+  the OAuth client ID and secret from **Google Auth Platform → Clients** and a refresh token granted for
+  `https://www.googleapis.com/auth/adwords`. Give the address **Read-only** access in Google Ads under **Admin →
+  Access and security**. With domain-wide delegation, put the user's address in the key's `subject` field.
+  If required, get `GOOGLE_ADS_DEVELOPER_TOKEN` from the manager account's **API Center**. For access through a
+  manager, set `GOOGLE_ADS_LOGIN_CUSTOMER_ID` to the manager's ten-digit ID in the account switcher.
+- **Meta Ads** (`@app/client/meta-ads`). In Meta Business Settings under **Users → System users**, assign the ad
+  account with **View performance** access. Choose **Generate new token** for the app with just `ads_read` and
+  save it as `META_ACCESS_TOKEN`.
 
 ## First deploy of an app
 
