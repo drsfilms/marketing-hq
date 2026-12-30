@@ -1,8 +1,9 @@
-import { promises as fs, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
-import { FileMigrationProvider, Kysely, Migrator, PostgresDialect, sql } from "kysely";
+import { Kysely, PostgresDialect, sql } from "kysely";
 import { Pool } from "pg";
+import { migrate } from "../src/db/migrate";
 import type { Database } from "../src/db/types";
 import { syncFieldDefinitions } from "../src/tam/dictionary";
 
@@ -16,16 +17,20 @@ export async function freshDb(name: string): Promise<{ db: Kysely<Database>; url
   await admin.query(`create database ${dbName}`);
   const url = ADMIN_URL.replace(/\/[^/]*$/, `/${dbName}`);
   const db = new Kysely<Database>({ dialect: new PostgresDialect({ pool: new Pool({ connectionString: url }) }) });
-  const migrator = new Migrator({ db, provider: new FileMigrationProvider({ fs, path, migrationFolder: path.resolve(import.meta.dirname, "../src/migrations") }) });
-  const { error } = await migrator.migrateToLatest();
-  if (error) throw error;
+  await migrate(db, () => {});
   await syncFieldDefinitions(db);
   return {
     db,
     url,
     drop: async () => {
       await db.destroy();
-      await admin.query(`drop database if exists ${dbName} with (force)`);
+      // The pool's connections may take a moment to close; forcing them out would surface as an error in the test.
+      for (let n = 0; ; n++) {
+        try { await admin.query(`drop database if exists ${dbName}`); break; } catch (e) {
+          if ((e as { code?: string }).code !== "55006" || n >= 40) throw e;
+          await new Promise((r) => setTimeout(r, 50));
+        }
+      }
       await admin.end();
     },
   };

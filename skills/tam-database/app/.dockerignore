@@ -1,14 +1,13 @@
-# The production image contains everything NOT listed here (the Dockerfile's
-# runner stage copies the whole build stage). Keep secret-bearing and
-# local-only files listed.
+# The production image holds everything that is NOT listed here (the runner stage copies the whole build
+# stage). Keep files with secrets and local files listed.
 **/node_modules
 **/.next
+**/.next-dev
 dist
 .git
-# All dotenv files (.env, .env.local, .env.production, ...) stay out of
-# build context — they hold secrets and belong to the local environment.
 .env*
-.graphed
+.cloudflare
+.data
+.pgdata
+.imports
 docker-compose.yml
-.next-dev
-**/.next-dev

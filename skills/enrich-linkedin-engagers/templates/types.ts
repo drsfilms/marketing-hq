@@ -13,7 +13,6 @@ export interface ExampleHeartbeatsTable {
 
 export type LinkedinEngagerRunStatus =
   | "running"
-  | "waiting"
   | "succeeded"
   | "failed";
 
@@ -31,7 +30,6 @@ export interface LinkedinEngagerRunsTable {
   excluded: Generated<number>;
   not_found: Generated<number>;
   skipped_urn: Generated<number>;
-  millionverifier_run_id: string | null;
   last_error: string | null;
   created_at: Generated<Date>;
   finished_at: Date | null;

@@ -3,53 +3,64 @@ import { join } from "node:path";
 import { projectRoot } from "./config";
 import type { EngagerPersonInput } from "./linkedin-engagers";
 import {
-  applyVerificationResults,
-  findWaitingEngagerRun,
   finishEngagerRun,
   insertEngagerRun,
-  listEngagers,
   replaceEngagers,
 } from "./linkedin-engagers";
 
 // Copy to packages/core/src/linkedin-engagers-pipeline.ts.
 //
 // npm runs job scripts with cwd = packages/jobs. Resolve repo files from
-// projectRoot(), which walks up to graphed.yaml.
+// projectRoot(), which walks up to the .env (or the scaffold's manifest).
 
-const POSTS_TOOL = "apify:apimaestro~linkedin-profile-posts";
-const COMMENTS_TOOL =
-  "apify:apimaestro~linkedin-post-comments-replies-engagements-scraper-no-cookies";
-const REACTIONS_TOOL = "apify:apimaestro~linkedin-post-reactions";
-const APOLLO_BATCH = 10;
+// Monid endpoints, "<provider> <endpoint>". The LinkedIn ones name a route, so
+// each call has one flat price instead of a price per row.
+export const POSTS_TOOL = "anyapi /linkedin.profile_posts_full";
+export const COMMENTS_TOOL = "anyapi /linkedin.post_comments";
+export const REACTIONS_TOOL = "anyapi /linkedin.post_reactions";
+export const MATCH_TOOL = "apollo /people/match";
+export const VERIFY_TOOL = "hunterio /email-verifier";
+const ROUTE = "harvestapi";
+
+/** Most one call may cost, US dollars: the live price on 2026-12-29 plus a small margin. */
+export const MAX_COST: Record<string, number> = {
+  [POSTS_TOOL]: 0.006,
+  [COMMENTS_TOOL]: 0.005,
+  [REACTIONS_TOOL]: 0.005,
+  [MATCH_TOOL]: 0.03,
+  [VERIFY_TOOL]: 0.015,
+};
 const DAILY_POSTS_FETCH = 20;
+const MAX_FAILURES_IN_A_ROW = 3;
 const HOUR_MS = 60 * 60 * 1000;
+
+export interface ToolInput {
+  body?: Record<string, unknown>;
+  query?: Record<string, unknown>;
+}
 
 export interface ToolRunOptions {
   timeoutSeconds?: number;
 }
 
-export interface ToolRunStatus {
-  id: string;
-  status: string;
-  statusMessage?: string | null;
-  resultUrl?: string | null;
-}
-
-/** What the job uses to call Graphed Tools. Tests pass a fake. */
+/** What the job uses to call Monid. Tests pass a fake. */
 export interface ToolRunner {
   run<T = unknown>(
     tool: string,
-    input: object,
+    input: ToolInput,
     options?: ToolRunOptions,
   ): Promise<T>;
-  get(runId: string): Promise<ToolRunStatus>;
-  downloadText(runId: string): Promise<string>;
+}
+
+/** The next call would go over the dollar limit for this job. Never swallowed. */
+export class BudgetError extends Error {
+  override name = "BudgetError";
 }
 
 export interface EngagerRunSummary {
   runId: number;
   slug: string;
-  status: "running" | "waiting" | "succeeded" | "failed";
+  status: "running" | "succeeded" | "failed";
   engagers: number;
   emails: number;
   verified: number;
@@ -60,8 +71,6 @@ export interface EngagerRunSummary {
 }
 
 export interface EngagerJobResult {
-  resumed: boolean;
-  stillWaiting?: boolean;
   runs: EngagerRunSummary[];
 }
 
@@ -88,11 +97,9 @@ export function isDeliverable(result: string | null | undefined): boolean {
   return result === "ok" || result === "catch_all";
 }
 
-export function isTimeoutError(error: unknown): boolean {
-  if (!(error instanceof Error)) return false;
-  return (
-    error.name === "GraphedTimeoutError" || /timed out/i.test(error.message)
-  );
+/** Only people have an /in/ or /pub/ page. Companies react too; they cannot be matched to an email. */
+export function isPersonUrl(linkedinUrl: string): boolean {
+  return /linkedin\.com\/(in|pub)\/[^/?#]+/i.test(linkedinUrl);
 }
 
 export function canonicalLinkedinUrl(url: string): string {
@@ -139,18 +146,18 @@ export function activityIdFromText(value: string): string | null {
 export function extractPosts(body: unknown): ScrapedPost[] {
   const posts: ScrapedPost[] = [];
   for (const row of asRows(body)) {
-    const url = readString(row.url) ?? "";
-    const urnText =
-      typeof row.urn === "object" && row.urn
-        ? readString((row.urn as Record<string, unknown>).activity_urn)
-        : readString(row.urn);
-    const activityId = activityIdFromText(urnText ?? "") ?? activityIdFromText(url);
+    const url = readString(row.url) ?? readString(row.publicationUrl) ?? "";
+    const id = String(row.id ?? "");
+    const activityId =
+      activityIdFromText(url) ??
+      activityIdFromText(readString(row.publicationUrl) ?? "") ??
+      activityIdFromText(id) ??
+      (/^\d+$/.test(id) ? id : null);
     if (!activityId) continue;
-    const postedAt = readPostedAt(row);
     posts.push({
       activityId,
-      postUrl: url || `https://www.linkedin.com/feed/update/urn:li:activity:${activityId}/`,
-      postedAt,
+      postUrl: `https://www.linkedin.com/feed/update/urn:li:activity:${activityId}/`,
+      postedAt: readPostedAt(row),
       groupPost: url.includes("groupPost"),
     });
   }
@@ -185,7 +192,7 @@ export function dedupeEngagers(
   return [...byUrl.values()];
 }
 
-/** URN profiles stay on the run but are not sent to Apollo or MillionVerifier. */
+/** URN profiles stay on the run but are not sent to Apollo or Hunter. */
 export function markUrnSkips(people: EngagerPersonInput[]): EngagerPersonInput[] {
   return people.map((person) =>
     isUrnUrl(person.linkedinUrl)
@@ -235,70 +242,6 @@ export function countEngagers(people: EngagerPersonInput[]): {
   };
 }
 
-export function alignBulkMatches(
-  urls: string[],
-  body: unknown,
-): { linkedinUrl: string; person: Record<string, unknown> | null }[] {
-  const root =
-    body && typeof body === "object" && !Array.isArray(body)
-      ? (body as Record<string, unknown>)
-      : {};
-  const nested =
-    root.data && typeof root.data === "object" && !Array.isArray(root.data)
-      ? (root.data as Record<string, unknown>)
-      : null;
-  const matches = (
-    Array.isArray(root.matches)
-      ? root.matches
-      : Array.isArray(nested?.matches)
-        ? nested.matches
-        : []
-  ) as Array<Record<string, unknown> | null>;
-  return urls.map((linkedinUrl, index) => ({
-    linkedinUrl,
-    person: matches[index] ?? null,
-  }));
-}
-
-export function parseVerifierCsv(
-  text: string,
-): { email: string; result: string }[] {
-  const trimmed = text.trim();
-  if (trimmed.startsWith("{")) {
-    try {
-      const parsed = JSON.parse(trimmed) as Record<string, unknown>;
-      for (const key of ["csv", "report", "result", "text"]) {
-        if (typeof parsed[key] === "string") {
-          return parseVerifierCsv(parsed[key]);
-        }
-      }
-    } catch {
-      // Not JSON. Fall through to CSV.
-    }
-  }
-  const lines = trimmed.split(/\r?\n/).filter((line) => line.trim().length > 0);
-  if (lines.length === 0) return [];
-  const headers = splitCsvLine(lines[0] ?? "").map((cell) =>
-    cell.trim().toLowerCase(),
-  );
-  const emailIndex = headers.findIndex(
-    (header) => header === "email" || header === "email_address",
-  );
-  const resultIndex = headers.findIndex(
-    (header) => header === "result" || header === "status",
-  );
-  if (emailIndex < 0) return [];
-  const rows: { email: string; result: string }[] = [];
-  for (const line of lines.slice(1)) {
-    const cells = splitCsvLine(line);
-    const email = cells[emailIndex]?.trim();
-    if (!email) continue;
-    const result = cells[resultIndex]?.trim().toLowerCase() || "unknown";
-    rows.push({ email, result });
-  }
-  return rows;
-}
-
 export async function runLinkedinEngagersJob(options: {
   tools: ToolRunner;
   influencersPath: string;
@@ -306,14 +249,6 @@ export async function runLinkedinEngagersJob(options: {
   now?: Date;
 }): Promise<EngagerJobResult> {
   const now = options.now ?? new Date();
-  const waiting = await findWaitingEngagerRun();
-  if (waiting) {
-    return {
-      resumed: true,
-      ...(await resumeWaitingRun(options.tools, waiting)),
-    };
-  }
-
   const usernames = readNameList(options.influencersPath);
   const excluded = readExcludedEmails(options.excludeEmailsPath);
   const runs: EngagerRunSummary[] = [];
@@ -327,46 +262,42 @@ export async function runLinkedinEngagersJob(options: {
       }),
     );
   }
-  return { resumed: false, runs };
+  return { runs };
 }
 
+/** Answers in the shape Monid documents for each endpoint. No network, no spend. */
 export function fixtureToolRunner(now = new Date()): ToolRunner {
   const hoursAgo = (hours: number) =>
-    new Date(now.getTime() - hours * HOUR_MS).toISOString();
+    Math.floor((now.getTime() - hours * HOUR_MS) / 1000);
+  const items = (rows: unknown[]) => ({ output: { data: { items: rows } } });
   return {
-    async run<T>(tool: string, input: object): Promise<T> {
-      const record = input as Record<string, unknown>;
+    async run<T>(tool: string, input: ToolInput): Promise<T> {
+      const url = String(input.body?.url ?? "");
       if (tool === POSTS_TOOL) {
-        return [
+        return items([
           post("1001", hoursAgo(36), false),
           post("1002", hoursAgo(2), false),
           post("1003", hoursAgo(100), false),
           post("1004", hoursAgo(36), true),
-        ] as T;
+        ]) as T;
       }
       if (tool === COMMENTS_TOOL) {
-        const ids = Array.isArray(record.postIds) ? record.postIds : [];
-        if (!ids.includes("1001")) return [] as T;
-        return [
+        if (!url.includes("1001")) return items([]) as T;
+        return items([
           {
-            summary: { totalComments: 1 },
-          },
-          {
-            text: "Useful writeup",
-            author: {
-              profile_url: "https://www.linkedin.com/in/ada-fixture",
+            commentary: "Useful writeup",
+            actor: {
+              linkedinUrl: "https://www.linkedin.com/in/ada-fixture",
               name: "Ada Fixture",
-              headline: "Engineer",
+              position: "Engineer",
             },
           },
-          { text: "no profile" },
-        ] as T;
+          { commentary: "no profile" },
+        ]) as T;
       }
       if (tool === REACTIONS_TOOL) {
-        const page = Number(record.page_number ?? 1);
-        const ids = Array.isArray(record.post_urls) ? record.post_urls : [];
-        if (!ids.includes("1001") || page > 1) return [] as T;
-        return [
+        if (!url.includes("1001")) return items([]) as T;
+        return items([
           reaction("https://www.linkedin.com/in/ada-fixture", "Ada Fixture", "Engineer"),
           reaction(
             "https://www.linkedin.com/in/ACoFIXTUREURN",
@@ -378,117 +309,36 @@ export function fixtureToolRunner(now = new Date()): ToolRunner {
             "Grace Fixture",
             "Operator",
           ),
-        ] as T;
+          reaction(
+            "https://www.linkedin.com/company/fixture-labs",
+            "Fixture Labs",
+            "100 followers",
+          ),
+        ]) as T;
       }
-      if (tool === "apollo:people.bulk_match") {
-        const details = Array.isArray(record.details) ? record.details : [];
+      if (tool === MATCH_TOOL) {
+        const profile = String(input.query?.linkedin_url ?? "");
+        if (!profile.includes("ada-fixture")) return { person: null } as T;
         return {
-          matches: details.map((detail) => {
-            const url = String(
-              (detail as { linkedinUrl?: string }).linkedinUrl ?? "",
-            );
-            if (!url.includes("ada-fixture")) return null;
-            return {
-              email: "ada.fixture@example.com",
-              email_status: "verified",
-              organization: { name: "Fixture Labs" },
-              country: "US",
-            };
-          }),
+          person: {
+            email: "ada.fixture@example.com",
+            email_status: "verified",
+            organization: { name: "Fixture Labs" },
+            country: "US",
+          },
         } as T;
       }
-      if (tool === "apollo:people.email") {
-        return { person: { email: null } } as T;
-      }
-      if (tool === "million-verifier:validate") {
-        const email = String(record.email ?? "");
+      if (tool === VERIFY_TOOL) {
+        const email = String(input.query?.email ?? "");
         return {
-          email,
-          result: email === "ada.fixture@example.com" ? "ok" : "invalid",
+          data: {
+            email,
+            status: email === "ada.fixture@example.com" ? "valid" : "invalid",
+          },
         } as T;
       }
       throw new Error(`fixture has no tool ${tool}`);
     },
-    async get(runId: string): Promise<ToolRunStatus> {
-      if (runId !== "trn_selfcheck") {
-        return { id: runId, status: "pending", resultUrl: null };
-      }
-      return {
-        id: runId,
-        status: "ready",
-        resultUrl: "fixture://trn_selfcheck",
-      };
-    },
-    async downloadText(runId: string): Promise<string> {
-      if (runId !== "trn_selfcheck") {
-        throw new Error(`fixture has no report for ${runId}`);
-      }
-      return "email,result\nada.fixture@example.com,ok\n";
-    },
-  };
-}
-
-async function resumeWaitingRun(
-  tools: ToolRunner,
-  waiting: { id: number; slug: string; millionverifierRunId: string },
-): Promise<Pick<EngagerJobResult, "stillWaiting" | "runs">> {
-  const status = await tools.get(waiting.millionverifierRunId);
-  if (status.status !== "ready" && status.status !== "failed") {
-    console.log(
-      JSON.stringify({
-        resume: true,
-        stillWaiting: true,
-        runId: waiting.id,
-        millionverifierRunId: waiting.millionverifierRunId,
-      }),
-    );
-    return {
-      stillWaiting: true,
-      runs: [
-        {
-          runId: waiting.id,
-          slug: waiting.slug,
-          status: "waiting",
-          engagers: 0,
-          emails: 0,
-          verified: 0,
-          excluded: 0,
-          notFound: 0,
-          skippedUrn: 0,
-        },
-      ],
-    };
-  }
-  if (status.status === "failed") {
-    const lastError = status.statusMessage || "MillionVerifier run failed";
-    await finishEngagerRun(waiting.id, { status: "failed", lastError });
-    return {
-      runs: [
-        emptySummary(waiting.id, waiting.slug, "failed", lastError),
-      ],
-    };
-  }
-  const csv = await tools.downloadText(waiting.millionverifierRunId);
-  await applyVerificationResults(waiting.id, parseVerifierCsv(csv));
-  const people = await listEngagers(waiting.id);
-  const counts = countEngagers(people);
-  await finishEngagerRun(waiting.id, {
-    status: "succeeded",
-    ...counts,
-    millionverifierRunId: waiting.millionverifierRunId,
-  });
-  console.log(
-    JSON.stringify({ resume: true, runId: waiting.id, ...counts }),
-  );
-  return {
-    runs: [
-      {
-        runId: waiting.id,
-        slug: waiting.slug,
-        status: "succeeded",
-        ...counts,
-      },
-    ],
   };
 }
 
@@ -506,26 +356,25 @@ async function enrichInfluencer(options: {
     crmEnabled: options.excluded.size > 0,
     crmSystem: options.excluded.size > 0 ? "exclude-file" : null,
   });
+  let people: EngagerPersonInput[] = [];
   try {
     const postsBody = await options.tools.run(
       POSTS_TOOL,
-      { username: options.username, total_posts: DAILY_POSTS_FETCH },
+      { body: { url: sourceUrl, limit: DAILY_POSTS_FETCH, route: ROUTE } },
       { timeoutSeconds: 120 },
     );
     const posts = selectDailyPosts(extractPosts(postsBody), options.now);
     const scraped: EngagerPersonInput[] = [];
     for (const post of posts) {
-      scraped.push(
-        ...(await scrapePost(options.tools, post.activityId, post.postUrl)),
-      );
+      scraped.push(...(await scrapePost(options.tools, post)));
     }
-    let people = markUrnSkips(dedupeEngagers(scraped));
+    people = markUrnSkips(dedupeEngagers(scraped));
+    await replaceEngagers(slug.id, people);
     await attachEmails(
       people.filter((person) => !person.excludedReason),
       options.tools,
     );
     people = markExclusions(people, options.excluded);
-    await replaceEngagers(slug.id, people);
     await verifyEmails(people, options.tools);
     await replaceEngagers(slug.id, people);
     const counts = countEngagers(people);
@@ -533,105 +382,111 @@ async function enrichInfluencer(options: {
     console.log(JSON.stringify({ influencer: options.username, runId: slug.id, ...counts }));
     return { runId: slug.id, slug: slug.slug, status: "succeeded", ...counts };
   } catch (error) {
-    const lastError = error instanceof Error ? error.message : String(error);
-    await finishEngagerRun(slug.id, {
-      status: "failed",
-      lastError: lastError.slice(0, 500),
-    });
+    const lastError = (error instanceof Error ? error.message : String(error)).slice(0, 500);
+    // Whatever was found before the failure is paid for. Keep it on the run.
+    people = markExclusions(people, options.excluded);
+    if (people.length > 0) await replaceEngagers(slug.id, people);
+    const counts = countEngagers(people);
+    await finishEngagerRun(slug.id, { status: "failed", ...counts, lastError });
     console.error(
-      JSON.stringify({
-        influencer: options.username,
-        runId: slug.id,
-        failed: lastError,
-      }),
+      JSON.stringify({ influencer: options.username, runId: slug.id, failed: lastError }),
     );
-    return emptySummary(slug.id, slug.slug, "failed", lastError.slice(0, 500));
+    return { runId: slug.id, slug: slug.slug, status: "failed", ...counts, lastError };
   }
 }
 
+/** Up to 100 comments and 100 reactions a post, which is the most these endpoints return. */
 async function scrapePost(
   tools: ToolRunner,
-  activityId: string,
-  postUrl: string,
+  post: ScrapedPost,
 ): Promise<EngagerPersonInput[]> {
-  const commentsBody = await tools.run(
-    COMMENTS_TOOL,
-    { postIds: [activityId], limit: 100, sortOrder: "most recent" },
-    { timeoutSeconds: 120 },
-  );
-  const people = asRows(commentsBody)
-    .map((row) => normalizeComment(row, postUrl))
-    .filter((person): person is EngagerPersonInput => person !== null);
-
-  const reactions: EngagerPersonInput[] = [];
-  for (let page = 1; page <= 3; page += 1) {
-    let body: unknown;
-    try {
-      body = await tools.run(
-        REACTIONS_TOOL,
-        { post_urls: [activityId], page_number: page, limit: 100 },
-        { timeoutSeconds: 240 },
-      );
-    } catch (error) {
-      if (!isTimeoutError(error)) throw error;
-      console.warn(
-        `reactions timed out on page ${page} for ${activityId}; keeping ${reactions.length}`,
-      );
-      break;
-    }
-    const rows = asRows(body)
-      .map((row) => normalizeReaction(row, postUrl))
-      .filter((person): person is EngagerPersonInput => person !== null);
-    if (rows.length === 0) break;
-    reactions.push(...rows);
+  const input = { body: { url: post.postUrl, limit: 100, route: ROUTE } };
+  const comments = asRows(
+    await tools.run(COMMENTS_TOOL, input, { timeoutSeconds: 120 }),
+  ).map((row) => normalizeEngager(row, "comment", post.postUrl));
+  let reactions: (EngagerPersonInput | null)[] = [];
+  try {
+    reactions = asRows(
+      await tools.run(REACTIONS_TOOL, input, { timeoutSeconds: 240 }),
+    ).map((row) => normalizeEngager(row, "reaction", post.postUrl));
+  } catch (error) {
+    if (error instanceof BudgetError) throw error;
+    console.warn(
+      `reactions failed for ${post.activityId}; keeping its comments: ${String(error)}`,
+    );
   }
-  return [...people, ...reactions];
+  return [...comments, ...reactions].filter(
+    (person): person is EngagerPersonInput => person !== null,
+  );
+}
+
+/**
+ * Runs `step` for each person. One bad answer does not lose the rest, but
+ * several in a row (no key, empty wallet, provider down) stop the run.
+ */
+async function forEachPerson(
+  people: EngagerPersonInput[],
+  step: (person: EngagerPersonInput) => Promise<void>,
+  onError: (person: EngagerPersonInput) => void,
+): Promise<void> {
+  let failures = 0;
+  for (const person of people) {
+    try {
+      await step(person);
+      failures = 0;
+    } catch (error) {
+      failures += 1;
+      onError(person);
+      if (error instanceof BudgetError || failures >= MAX_FAILURES_IN_A_ROW) {
+        throw error;
+      }
+      console.warn(`${person.linkedinUrl}: ${String(error)}`);
+    }
+  }
 }
 
 async function attachEmails(
   people: EngagerPersonInput[],
   tools: ToolRunner,
 ): Promise<void> {
-  for (let index = 0; index < people.length; index += APOLLO_BATCH) {
-    const batch = people.slice(index, index + APOLLO_BATCH);
-    const body = await tools.run("apollo:people.bulk_match", {
-      details: batch.map((person) => ({ linkedinUrl: person.linkedinUrl })),
-    });
-    const matches = alignBulkMatches(
-      batch.map((person) => person.linkedinUrl),
-      body,
-    );
-    for (let offset = 0; offset < batch.length; offset += 1) {
-      const person = batch[offset];
-      if (!person) continue;
-      let extracted = extractApolloEmail(matches[offset]?.person ?? null);
-      if (!extracted.email) {
-        const revealed = await tools.run("apollo:people.email", {
-          linkedinUrl: person.linkedinUrl,
-        });
-        extracted = extractApolloEmail(unwrapPerson(revealed));
-      }
+  await forEachPerson(
+    people,
+    async (person) => {
+      const body = await tools.run(
+        MATCH_TOOL,
+        { query: { linkedin_url: person.linkedinUrl } },
+        { timeoutSeconds: 120 },
+      );
+      const extracted = extractApolloEmail(unwrapPerson(body));
       person.email = extracted.email;
       person.emailStatus = extracted.email ? extracted.emailStatus : "not_found";
       person.company = person.company ?? extracted.company;
       person.country = person.country ?? extracted.country;
-    }
-  }
+    },
+    (person) => {
+      person.emailStatus = "error";
+    },
+  );
 }
 
 async function verifyEmails(
   people: EngagerPersonInput[],
   tools: ToolRunner,
 ): Promise<void> {
-  for (const person of people) {
-    if (!person.email || person.excludedReason) continue;
-    const body = await tools.run(
-      "million-verifier:validate",
-      { email: person.email, timeout: 20 },
-      { timeoutSeconds: 60 },
-    );
-    person.verificationResult = readVerifierResult(body);
-  }
+  await forEachPerson(
+    people.filter((person) => person.email && !person.excludedReason),
+    async (person) => {
+      const body = await tools.run(
+        VERIFY_TOOL,
+        { query: { email: person.email } },
+        { timeoutSeconds: 180 },
+      );
+      person.verificationResult = readVerifierResult(body);
+    },
+    (person) => {
+      person.verificationResult = "unknown";
+    },
+  );
 }
 
 async function insertUniqueSlug(input: {
@@ -663,42 +518,23 @@ function readExcludedEmails(filePath: string | undefined): Set<string> {
   );
 }
 
-function normalizeComment(
+function normalizeEngager(
   row: Record<string, unknown>,
+  engagementType: "comment" | "reaction",
   postUrl: string,
 ): EngagerPersonInput | null {
-  const author =
-    row.author && typeof row.author === "object"
-      ? (row.author as Record<string, unknown>)
+  const actor =
+    row.actor && typeof row.actor === "object"
+      ? (row.actor as Record<string, unknown>)
       : null;
-  const linkedinUrl = readString(author?.profile_url);
-  if (!linkedinUrl) return null;
+  const linkedinUrl = readString(actor?.linkedinUrl);
+  if (!linkedinUrl || !isPersonUrl(linkedinUrl)) return null;
   return {
     linkedinUrl,
-    fullName: readString(author?.name),
-    title: readString(author?.headline),
-    commentText: readString(row.text),
-    engagementType: "comment",
-    sourcePostUrl: postUrl,
-  };
-}
-
-function normalizeReaction(
-  row: Record<string, unknown>,
-  postUrl: string,
-): EngagerPersonInput | null {
-  const reactor =
-    row.reactor && typeof row.reactor === "object"
-      ? (row.reactor as Record<string, unknown>)
-      : null;
-  const linkedinUrl = readString(reactor?.profile_url);
-  if (!linkedinUrl) return null;
-  return {
-    linkedinUrl,
-    fullName: readString(reactor?.name),
-    title: readString(reactor?.headline),
-    commentText: null,
-    engagementType: "reaction",
+    fullName: readString(actor?.name),
+    title: readString(actor?.position),
+    commentText: engagementType === "comment" ? readString(row.commentary) : null,
+    engagementType,
     sourcePostUrl: postUrl,
   };
 }
@@ -736,72 +572,60 @@ function extractApolloEmail(person: Record<string, unknown> | null): {
 }
 
 function unwrapPerson(body: unknown): Record<string, unknown> | null {
-  if (!body || typeof body !== "object" || Array.isArray(body)) return null;
-  const record = body as Record<string, unknown>;
-  if (record.person && typeof record.person === "object") {
-    return record.person as Record<string, unknown>;
+  const record = asRecord(body);
+  if (!record) return null;
+  if ("person" in record) return asRecord(record.person);
+  for (const key of ["output", "data"]) {
+    if (asRecord(record[key])) return unwrapPerson(record[key]);
   }
   return record;
 }
 
-function readVerifierResult(body: unknown): string {
-  const record = unwrapPerson(body);
-  const result = record ? readString(record.result) : null;
-  return result ? result.toLowerCase() : "unknown";
+/**
+ * Hunter's status, in the words this skill stores. `ok` and `catch_all` count
+ * as deliverable. Hunter gives no verdict on webmail (Gmail and the like), so
+ * that stays `webmail`: not verified, not dropped.
+ */
+export function readVerifierResult(body: unknown): string {
+  let record = asRecord(body);
+  while (record && !readString(record.status)) {
+    record = asRecord(record.data) ?? asRecord(record.output);
+  }
+  const status = readString(record?.status)?.toLowerCase() ?? "unknown";
+  if (status === "valid") return "ok";
+  if (status === "accept_all") return "catch_all";
+  return status;
 }
 
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+/** The rows of an answer: an array, or the one under output.data.items. */
 function asRows(body: unknown): Record<string, unknown>[] {
   if (Array.isArray(body)) {
     return body.filter(
-      (row): row is Record<string, unknown> =>
-        Boolean(row) && typeof row === "object" && !isSummaryRow(row),
+      (row): row is Record<string, unknown> => asRecord(row) !== null,
     );
   }
-  if (body && typeof body === "object") {
-    const record = body as Record<string, unknown>;
-    for (const key of ["comments", "items", "data", "results"]) {
-      if (Array.isArray(record[key])) return asRows(record[key]);
-    }
+  const record = asRecord(body);
+  if (!record) return [];
+  for (const key of ["items", "data", "output"]) {
+    if (record[key] && typeof record[key] === "object") return asRows(record[key]);
   }
   return [];
 }
 
-function isSummaryRow(row: object): boolean {
-  const record = row as Record<string, unknown>;
-  return "summary" in record && !("author" in record) && !("reactor" in record);
-}
-
 function readPostedAt(row: Record<string, unknown>): string | null {
-  const posted = row.posted_at ?? row.postedAt;
-  if (typeof posted === "string") return posted;
-  if (posted && typeof posted === "object") {
-    return readString((posted as Record<string, unknown>).date);
-  }
-  return null;
+  return typeof row.createdUtc === "number"
+    ? new Date(row.createdUtc * 1000).toISOString()
+    : readString(row.createdUtc);
 }
 
 function readString(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value.trim() : null;
-}
-
-function splitCsvLine(line: string): string[] {
-  const cells: string[] = [];
-  let current = "";
-  let quoted = false;
-  for (const char of line) {
-    if (char === '"') {
-      quoted = !quoted;
-      continue;
-    }
-    if (char === "," && !quoted) {
-      cells.push(current);
-      current = "";
-      continue;
-    }
-    current += char;
-  }
-  cells.push(current);
-  return cells;
 }
 
 function slugPart(value: string): string {
@@ -822,40 +646,17 @@ function isUniqueViolation(error: unknown): boolean {
   });
 }
 
-function post(activityId: string, postedAt: string, groupPost: boolean) {
+function post(activityId: string, createdUtc: number, groupPost: boolean) {
   return {
-    urn: `urn:li:activity:${activityId}`,
+    id: activityId,
     url: groupPost
       ? `https://www.linkedin.com/feed/update/urn:li:groupPost:${activityId}/`
       : `https://www.linkedin.com/feed/update/urn:li:activity:${activityId}/`,
     text: "Fixture post",
-    posted_at: { date: postedAt },
+    createdUtc,
   };
 }
 
-function reaction(profileUrl: string, name: string, headline: string) {
-  return {
-    reaction_type: "LIKE",
-    reactor: { profile_url: profileUrl, name, headline },
-  };
-}
-
-function emptySummary(
-  runId: number,
-  slug: string,
-  status: EngagerRunSummary["status"],
-  lastError?: string,
-): EngagerRunSummary {
-  return {
-    runId,
-    slug,
-    status,
-    engagers: 0,
-    emails: 0,
-    verified: 0,
-    excluded: 0,
-    notFound: 0,
-    skippedUrn: 0,
-    ...(lastError ? { lastError } : {}),
-  };
+function reaction(linkedinUrl: string, name: string, position: string) {
+  return { reactionType: "LIKE", actor: { linkedinUrl, name, position } };
 }

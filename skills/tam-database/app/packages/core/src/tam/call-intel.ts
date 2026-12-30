@@ -1,13 +1,14 @@
 import { createHash } from "node:crypto";
-import { sql, type Kysely } from "kysely";
+import { sql, type Kysely, type RawBuilder } from "kysely";
 import { z } from "zod";
-import type { Graphed } from "@graphed-inc/sdk";
+import { ask, Budget, FAST } from "@app/client";
 import type { Database } from "../db/types";
 import { companyDomains, hubspotTime } from "./crm-lifecycle";
 import { refreshCurrent } from "./current";
 import { companyFacts, companyName, competitorPatterns, competitors, matchTool, painPoints, toolNames, toolSlugs } from "./company";
 import { LOST_REASONS, LOST_REASON_GROUP, PAIN_TAGS, picklistReason, type LostReason, type PainTag } from "./call-taxonomy";
-import { callNoteConfig, hcf, hubspotSchema, loadHubspotFields, hf, salesPipelineLabel } from "./hubspot";
+import { callNoteConfig, hcf, hf, htime, salesPipelineLabel } from "./hubspot";
+import { hubspotSyncState } from "./hubspot-sync";
 import { releaseModelSpend, reserveModelSpend } from "./enrichment";
 
 // Competitive intel from sales conversations: which tools prospects use, when those renew, the real reason a deal was
@@ -17,8 +18,7 @@ import { releaseModelSpend, reserveModelSpend } from "./enrichment";
 //
 // A meeting recorder (Fireflies by default) logs every recorded meeting to HubSpot as a note holding the whole
 // summary; clients/hubspot.json call_notes picks which notes count (the recorder's link host, and markers that
-// exclude notes such as AI research write-ups). So the warehouse holds the calls and this runs in the cloud job
-// with no MCP. Custom deal / contact properties come from clients/hubspot.json fields. Sources, all free to read,
+// exclude notes such as AI research write-ups). hubspot-sync.ts copies those notes here with the deals and contacts. Custom deal / contact properties come from clients/hubspot.json fields. Sources, all free to read,
 // non-customer companies only:
 //   note         recorded-call notes
 //   deal_cc      deal how_heard + competition + identify_pain + closed_lost_reason fields
@@ -36,9 +36,6 @@ import { releaseModelSpend, reserveModelSpend } from "./enrichment";
 // (call_renewal = the anchor, call_renewal_basis = 'estimated'; query.ts NEXT_RENEWAL rolls it forward).
 
 type DB = Kysely<Database>;
-const HS = hubspotSchema();
-const MODEL = "anthropic/claude-haiku-5.5";
-const USD_PER_TOKEN = { in: 1e-6, out: 5e-6 };
 export const CALL_INTEL_MONTHLY_CAP_USD = 15;
 // Months with a raised cap ("YYYY-MM" → USD), e.g. for a one-off backfill. The daily job reads this too, so a month
 // whose backfill crossed the default cap keeps reading new calls (otherwise nothing new is read until the next month).
@@ -47,7 +44,7 @@ export function callIntelMonthCap(now = new Date()): number {
   return CALL_INTEL_MONTH_CAPS[now.toISOString().slice(0, 7)] ?? CALL_INTEL_MONTHLY_CAP_USD;
 }
 export const CALL_INTEL_APPROVAL =
-  "Call intel: a cheap model reads sales-call notes and lost deals (~$0.002 each), capped at $15/month by default " +
+  "Call intel: a cheap model reads sales-call notes and lost deals (well under a cent each), capped at $15/month by default " +
   "(CALL_INTEL_MONTHLY_CAP_USD); a one-month raise for a backfill is passed with --month-cap or set in CALL_INTEL_MONTH_CAPS.";
 // Bump to re-read every text with the current prompt (a changed hash = pending; the old result stays until then).
 const NOTE_VERSION = "v2";
@@ -212,37 +209,31 @@ const hash = (s: string) => createHash("sha256").update(s).digest("hex").slice(0
  */
 export function salesCallNoteFilter(alias = "n"): string {
   const { host, markers } = callNoteConfig();
-  const body = `${alias}.property_hs_note_body`;
-  const exclude = markers.length ? ` and not match(${body}, '(?i)(${markers.join("|")})')` : "";
-  return `positionCaseInsensitive(${body}, '${host}') > 0${exclude}`;
+  const body = hf("hs_note_body", alias);
+  const exclude = markers.length ? ` and ${body} !~* '(${markers.join("|")})'` : "";
+  return `strpos(lower(${body}), '${host}') > 0${exclude}`;
 }
 /** tam_source of accounts added because we had a sales call with them (prospect-sources.ts, source sales_call). */
 export const SALES_CALL_SOURCE = "Sales call (not in TAM sheet)";
 const isLost = (source: string) => source === "lost_deal";
 
-/** Reads the source texts from the warehouse. `sinceDays` limits notes to recent ones (daily run); null = all. */
-async function fetchTexts(graphed: Graphed, sinceDays: number | null, log: (m: string) => void, backfillCompanies: string[] = []): Promise<TextItem[]> {
+/** SQL: `at` is in the last `sinceDays` (null = no limit), or company c is one whose whole history is wanted. */
+const recent = (at: RawBuilder<unknown>, sinceDays: number | null, companies: string[]) =>
+  sinceDays === null ? sql`true` : sql`(${at} > now() - make_interval(days => ${Math.round(sinceDays)}) or c.id = any(${companies}::text[]))`;
+
+/** Reads the source texts from the synced HubSpot tables. `sinceDays` limits notes to recent ones (daily run); null = all. */
+async function fetchTexts(db: DB, sinceDays: number | null, log: (m: string) => void, backfillCompanies: string[] = []): Promise<TextItem[]> {
   const items: TextItem[] = [];
   // Companies just added from sales calls (prospect-sources.ts) are read from their whole history, not just the last
   // `sinceDays`, until each has been read; the normal caps still apply.
-  const back = backfillCompanies.length ? backfillCompanies.map(Number).filter(Number.isFinite).join(",") : "";
-  const since = sinceDays === null ? "" : back
-    ? `and (n.property_hs_timestamp > now() - interval ${Math.round(sinceDays)} day or ec.company_id in (${back}))`
-    : `and n.property_hs_timestamp > now() - interval ${Math.round(sinceDays)} day`;
-  type Meta = { id: string; at: string; cids: string[]; doms: (string | null)[]; webs: (string | null)[]; extras: (string | null)[]; stages: (string | null)[] };
-  await loadHubspotFields(graphed);
-  const meta = (await graphed.warehouse.query<Meta>(
-    `select toString(n.engagement_id) as id, toString(any(n.property_hs_timestamp)) as at,
-       groupArray(toString(c.id)) as cids, groupArray(c.property_domain) as doms, groupArray(c.property_website) as webs,
-       groupArray(${hf("company", "property_hs_additional_domains", "c.")}) as extras, groupArray(c.property_lifecyclestage) as stages
-     from ${HS}.engagement_note n
-     join ${HS}.engagement_company ec on ec.engagement_id = n.engagement_id
-     join ${HS}.company c on c.id = ec.company_id
-     where coalesce(n._fivetran_deleted, false) = false and coalesce(c._fivetran_deleted, false) = false
-       and ${salesCallNoteFilter()} ${since}
-     group by n.engagement_id`,
-  )).results.filter((m) => !m.stages.some(isCustomer));
-  const bodies = await noteBodies(graphed, meta.map((m) => m.id));
+  const c = (name: string) => sql.raw(hf(name, "c"));
+  type Meta = { id: string; at: string | null; cids: string[]; doms: (string | null)[]; webs: (string | null)[]; extras: (string | null)[]; stages: (string | null)[] };
+  const meta = (await sql<Meta>`select n.id, ${sql.raw(hf("hs_timestamp", "n"))} as at, array_agg(c.id order by c.id) as cids, array_agg(${c("domain")} order by c.id) as doms,
+      array_agg(${c("website")} order by c.id) as webs, array_agg(${c("hs_additional_domains")} order by c.id) as extras, array_agg(${c("lifecyclestage")} order by c.id) as stages
+    from hs_note n join hs_link l on l.from_type = 'note' and l.from_id = n.id join hs_company c on c.id = l.company_id
+    where ${sql.raw(salesCallNoteFilter())} and ${recent(sql.raw(htime("hs_timestamp", "n")), sinceDays, backfillCompanies)}
+    group by n.id`.execute(db)).rows.filter((m) => !m.stages.some(isCustomer));
+  const bodies = await noteBodies(db, meta.map((m) => m.id));
   for (const m of meta) {
     const body = bodies.get(m.id);
     if (!body) continue;
@@ -251,18 +242,13 @@ async function fetchTexts(graphed: Graphed, sinceDays: number | null, log: (m: s
   }
   log(`call intel: ${items.length} call notes on non-customer companies`);
 
-  type DealRow = { id: string; at: string; cc: string | null; comp: string | null; pain: string | null; lost: string | null; cid: string; dom: string | null; web: string | null; extra: string | null; stage: string | null };
-  await loadHubspotFields(graphed);
-  const deals = (await graphed.warehouse.query<DealRow>(
-    `select toString(d.deal_id) as id, toString(coalesce(d.property_hs_v_2_date_entered_closedlost, d.property_createdate)) as at,
-       ${hcf("deal", "how_heard", "d.")} as cc, ${hcf("deal", "competition", "d.")} as comp, ${hcf("deal", "identify_pain", "d.")} as pain, ${hcf("deal", "closed_lost_reason", "d.")} as lost,
-       toString(c.id) as cid, c.property_domain as dom, c.property_website as web, ${hf("company", "property_hs_additional_domains", "c.")} as extra, c.property_lifecyclestage as stage
-     from ${HS}.deal d
-     join (select distinct deal_id, company_id from ${HS}.deal_company) dc on dc.deal_id = d.deal_id
-     join ${HS}.company c on c.id = dc.company_id
-     where coalesce(d._fivetran_deleted, false) = false and coalesce(c._fivetran_deleted, false) = false
-       and (coalesce(${hcf("deal", "how_heard", "d.")}, '') != '' or coalesce(${hcf("deal", "competition", "d.")}, '') != '' or coalesce(${hcf("deal", "identify_pain", "d.")}, '') != '')`,
-  )).results;
+  type DealRow = { id: string; at: string | null; cc: string | null; comp: string | null; pain: string | null; lost: string | null; cid: string; dom: string | null; web: string | null; extra: string | null; stage: string | null };
+  const [heard, competition, pain] = (["how_heard", "competition", "identify_pain"] as const).map((role) => sql.raw(hcf(role, "d")));
+  const deals = (await sql<DealRow>`select d.id, coalesce(${sql.raw(hf("hs_v2_date_entered_closedlost", "d"))}, ${sql.raw(hf("createdate", "d"))}) as at,
+      ${heard} as cc, ${competition} as comp, ${pain} as pain, ${sql.raw(hcf("closed_lost_reason", "d"))} as lost,
+      c.id as cid, ${c("domain")} as dom, ${c("website")} as web, ${c("hs_additional_domains")} as extra, ${c("lifecyclestage")} as stage
+    from hs_deal d join hs_link l on l.from_type = 'deal' and l.from_id = d.id join hs_company c on c.id = l.company_id
+    where ${heard} <> '' or ${competition} <> '' or ${pain} <> ''`.execute(db)).rows;
   const byDeal = new Map<string, TextItem>();
   for (const r of deals) {
     if (isCustomer(r.stage)) continue;
@@ -274,17 +260,12 @@ async function fetchTexts(graphed: Graphed, sinceDays: number | null, log: (m: s
   }
   items.push(...byDeal.values());
 
-  type ContactRow = { id: string; at: string; cc: string | null; tool: string | null; cid: string; dom: string | null; web: string | null; extra: string | null; stage: string | null };
-  await loadHubspotFields(graphed);
-  const contacts = (await graphed.warehouse.query<ContactRow>(
-    `select toString(ct.id) as id, toString(ct.property_createdate) as at, ${hcf("contact", "contact_how_heard", "ct.")} as cc, ${hcf("contact", "contact_competitor_used", "ct.")} as tool,
-       toString(c.id) as cid, c.property_domain as dom, c.property_website as web, ${hf("company", "property_hs_additional_domains", "c.")} as extra, c.property_lifecyclestage as stage
-     from ${HS}.contact ct
-     join (select distinct contact_id, company_id from ${HS}.contact_company) cc on cc.contact_id = ct.id
-     join ${HS}.company c on c.id = cc.company_id
-     where coalesce(ct._fivetran_deleted, false) = false and coalesce(c._fivetran_deleted, false) = false
-       and (coalesce(${hcf("contact", "contact_how_heard", "ct.")}, '') != '' or coalesce(${hcf("contact", "contact_competitor_used", "ct.")}, '') != '')`,
-  )).results;
+  type ContactRow = { id: string; at: string | null; cc: string | null; tool: string | null; cid: string; dom: string | null; web: string | null; extra: string | null; stage: string | null };
+  const [contactHeard, contactTool] = (["contact_how_heard", "contact_competitor_used"] as const).map((role) => sql.raw(hcf(role, "ct")));
+  const contacts = (await sql<ContactRow>`select ct.id, ${sql.raw(hf("createdate", "ct"))} as at, ${contactHeard} as cc, ${contactTool} as tool,
+      c.id as cid, ${c("domain")} as dom, ${c("website")} as web, ${c("hs_additional_domains")} as extra, ${c("lifecyclestage")} as stage
+    from hs_contact ct join hs_link l on l.from_type = 'contact' and l.from_id = ct.id join hs_company c on c.id = l.company_id
+    where ${contactHeard} <> '' or ${contactTool} <> ''`.execute(db)).rows;
   const byContact = new Map<string, TextItem>();
   const byContactTool = new Map<string, TextItem>();
   for (const r of contacts) {
@@ -309,18 +290,16 @@ async function fetchTexts(graphed: Graphed, sinceDays: number | null, log: (m: s
   items.push(...byContact.values(), ...byContactTool.values());
   log(`call intel: ${byDeal.size} deal summaries, ${byContact.size} contact summaries, ${byContactTool.size} contact tool fields`);
 
-  items.push(...(await fetchLostDeals(graphed, sinceDays, log, back)));
+  items.push(...(await fetchLostDeals(db, sinceDays, log, backfillCompanies)));
   return items;
 }
 
-/** Note bodies by engagement id, 100 per query. */
-async function noteBodies(graphed: Graphed, ids: string[]): Promise<Map<string, string>> {
+/** Note bodies by note id, 500 per query. */
+async function noteBodies(db: DB, ids: string[]): Promise<Map<string, string>> {
   const out = new Map<string, string>();
-  for (let i = 0; i < ids.length; i += 100) {
-    const chunk = ids.slice(i, i + 100);
-    for (const r of (await graphed.warehouse.query<{ id: string; b: string }>(
-      `select toString(engagement_id) as id, any(property_hs_note_body) as b from ${HS}.engagement_note where engagement_id in (${chunk.map(Number).join(",")}) group by engagement_id`,
-    )).results) out.set(r.id, r.b);
+  for (let i = 0; i < ids.length; i += 500) {
+    const chunk = ids.slice(i, i + 500);
+    for (const r of (await sql<{ id: string; b: string }>`select id, ${sql.raw(hf("hs_note_body"))} as b from hs_note where id = any(${chunk}::text[])`.execute(db)).rows) out.set(r.id, r.b);
   }
   return out;
 }
@@ -333,26 +312,20 @@ const ymd = (t: number) => new Date(t).toISOString().slice(0, 10);
  * recorded calls on its companies before the loss. A deal with no calls, no rep note and no next step is mapped from
  * the picklist alone (no model call).
  */
-async function fetchLostDeals(graphed: Graphed, sinceDays: number | null, log: (m: string) => void, backfillCompanies = ""): Promise<TextItem[]> {
-  const lostAt = "coalesce(d.property_hs_v_2_date_entered_closedlost, d.property_closedate)";
-  const since = sinceDays === null ? "" : backfillCompanies
-    ? `and (${lostAt} > now() - interval ${Math.round(sinceDays)} day or c.id in (${backfillCompanies}))`
-    : `and ${lostAt} > now() - interval ${Math.round(sinceDays)} day`;
-  const pipeline = salesPipelineLabel(); // clients/hubspot.json sales_pipeline_label; "" = every pipeline
-  type Row = { id: string; name: string | null; amt: string | null; at: string; pick: string | null; txt: string | null; comp: string | null; nxt: string | null; cid: string; dom: string | null; web: string | null; extra: string | null; stage: string | null };
-  await loadHubspotFields(graphed);
-  const rows = (await graphed.warehouse.query<Row>(
-    `select toString(d.deal_id) as id, d.property_dealname as name, toString(d.property_amount) as amt, toString(${lostAt}) as at,
-       ${hcf("deal", "lost_reason_picklist", "d.")} as pick, ${hcf("deal", "closed_lost_reason", "d.")} as txt, ${hcf("deal", "competitor_used", "d.")} as comp, d.property_hs_next_step as nxt,
-       toString(c.id) as cid, c.property_domain as dom, c.property_website as web, ${hf("company", "property_hs_additional_domains", "c.")} as extra, c.property_lifecyclestage as stage
-     from ${HS}.deal d
-     join (select distinct deal_id, company_id from ${HS}.deal_company) dc on dc.deal_id = d.deal_id
-     join ${HS}.company c on c.id = dc.company_id
-     ${pipeline ? `join ${HS}.deal_pipeline p on p.pipeline_id = d.deal_pipeline_id` : ""}
-     where coalesce(d._fivetran_deleted, false) = false and coalesce(c._fivetran_deleted, false) = false
-       ${pipeline ? `and p.label = %(pipeline)s` : ""} and lower(toString(d.property_hs_is_closed_lost)) in ('true', '1') ${since}`,
-    pipeline ? { pipeline } : undefined,
-  )).results;
+async function fetchLostDeals(db: DB, sinceDays: number | null, log: (m: string) => void, backfillCompanies: string[] = []): Promise<TextItem[]> {
+  const label = salesPipelineLabel(); // clients/hubspot.json sales_pipeline_label; "" = every pipeline
+  const pipelines = label ? Object.entries((await hubspotSyncState(db)).pipelines ?? {}).filter(([, l]) => l === label).map(([id]) => id) : [];
+  if (label && !pipelines.length) log(`call intel: HubSpot has no deal pipeline called "${label}" (clients/hubspot.json sales_pipeline_label), so no lost deal is read`);
+  type Row = { id: string; name: string | null; amt: string | null; at: string | null; pick: string | null; txt: string | null; comp: string | null; nxt: string | null; cid: string; dom: string | null; web: string | null; extra: string | null; stage: string | null };
+  const d = (name: string) => sql.raw(hf(name, "d"));
+  const c = (name: string) => sql.raw(hf(name, "c"));
+  const lostAt = sql.raw(`coalesce(${htime("hs_v2_date_entered_closedlost", "d")}, ${htime("closedate", "d")})`);
+  const rows = (await sql<Row>`select d.id, ${d("dealname")} as name, ${d("amount")} as amt, coalesce(${d("hs_v2_date_entered_closedlost")}, ${d("closedate")}) as at,
+      ${sql.raw(hcf("lost_reason_picklist", "d"))} as pick, ${sql.raw(hcf("closed_lost_reason", "d"))} as txt, ${sql.raw(hcf("competitor_used", "d"))} as comp, ${d("hs_next_step")} as nxt,
+      c.id as cid, ${c("domain")} as dom, ${c("website")} as web, ${c("hs_additional_domains")} as extra, ${c("lifecyclestage")} as stage
+    from hs_deal d join hs_link l on l.from_type = 'deal' and l.from_id = d.id join hs_company c on c.id = l.company_id
+    where lower(${d("hs_is_closed_lost")}) in ('true', '1') ${label ? sql`and ${d("pipeline")} = any(${pipelines}::text[])` : sql``}
+      and ${recent(lostAt, sinceDays, backfillCompanies)}`.execute(db)).rows;
   type Deal = Omit<Row, "cid" | "dom" | "web" | "extra" | "stage"> & { companies: Company[]; customer: boolean };
   const deals = new Map<string, Deal>();
   for (const r of rows) {
@@ -367,13 +340,9 @@ async function fetchLostDeals(graphed: Graphed, sinceDays: number | null, log: (
   const cids = [...new Set(live.flatMap((d) => d.companies.map((c) => c.id)))];
   const notesByCompany = new Map<string, { id: string; at: number }[]>();
   for (let i = 0; i < cids.length; i += 300) {
-    for (const r of (await graphed.warehouse.query<{ cid: string; id: string; at: string }>(
-      `select toString(ec.company_id) as cid, toString(n.engagement_id) as id, toString(any(n.property_hs_timestamp)) as at
-       from ${HS}.engagement_note n join ${HS}.engagement_company ec on ec.engagement_id = n.engagement_id
-       where ec.company_id in (${cids.slice(i, i + 300).map(Number).join(",")}) and coalesce(n._fivetran_deleted, false) = false
-         and ${salesCallNoteFilter()}
-       group by ec.company_id, n.engagement_id`,
-    )).results) {
+    for (const r of (await sql<{ cid: string; id: string; at: string | null }>`select l.company_id as cid, n.id, ${sql.raw(hf("hs_timestamp", "n"))} as at
+      from hs_link l join hs_note n on n.id = l.from_id
+      where l.from_type = 'note' and l.company_id = any(${cids.slice(i, i + 300)}::text[]) and ${sql.raw(salesCallNoteFilter())}`.execute(db)).rows) {
       const at = hubspotTime(r.at);
       if (at !== null) notesByCompany.set(r.cid, [...(notesByCompany.get(r.cid) ?? []), { id: r.id, at }]);
     }
@@ -387,7 +356,7 @@ async function fetchLostDeals(graphed: Graphed, sinceDays: number | null, log: (
       .sort((a, b) => b.at - a.at).slice(0, LOST_NOTES);
     picks.set(d.id, notes);
   }
-  const bodies = await noteBodies(graphed, [...new Set([...picks.values()].flat().map((n) => n.id))]);
+  const bodies = await noteBodies(db, [...new Set([...picks.values()].flat().map((n) => n.id))]);
 
   const items: TextItem[] = [];
   let structured = 0, ignored = 0;
@@ -431,27 +400,19 @@ function lostToFromField(comp: string | null, reason: LostReason): string | null
   return v && !["none", "unknown", "other"].includes(v) ? v : null;
 }
 
-async function extractOne(graphed: Graphed, item: TextItem): Promise<{ result: Extract | LostStored; usd: number } | { error: string; usd: number }> {
+type Read = { result: Extract | LostStored; usd: number; model: string } | { error: string; usd: number; model?: string };
+async function extractOne(item: TextItem, leftUsd: number): Promise<Read> {
   const lost = isLost(item.source);
-  const user = lost ? item.text : `Date of this note: ${ymd(item.at)}\n\n${item.text}`;
+  const budget = new Budget(leftUsd);
   try {
-    const res = await fetch(graphed.openRouter.chatCompletionsUrl(), {
-      method: "POST",
-      headers: { "content-type": "application/json", authorization: `Bearer ${graphed.token}` },
-      body: JSON.stringify({ model: MODEL, temperature: 0, max_tokens: 1500, response_format: { type: "json_object" }, messages: [{ role: "system", content: lost ? lostSystemPrompt() : noteSystemPrompt() }, { role: "user", content: user }] }),
-      signal: AbortSignal.timeout(60_000),
+    const { data, model } = await ask({
+      system: lost ? lostSystemPrompt() : noteSystemPrompt(), prompt: lost ? item.text : `Date of this note: ${ymd(item.at)}\n\n${item.text}`, model: FAST, json: true, budget,
     });
-    if (!res.ok) return { error: `HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`, usd: 0 };
-    const body = (await res.json()) as { choices?: { message?: { content?: string }; finish_reason?: string }[]; usage?: { prompt_tokens?: number; completion_tokens?: number } };
-    const usd = (body.usage?.prompt_tokens ?? 0) * USD_PER_TOKEN.in + (body.usage?.completion_tokens ?? 0) * USD_PER_TOKEN.out;
-    const raw = body.choices?.[0]?.message?.content ?? "";
-    const json = raw.slice(raw.indexOf("{"), raw.lastIndexOf("}") + 1);
-    if (!json) return { error: `no JSON (finish ${body.choices?.[0]?.finish_reason ?? "?"}): ${raw.slice(0, 200) || JSON.stringify(body).slice(0, 200)}`, usd };
-    const parsed = (lost ? LostSchema : ExtractSchema).safeParse(JSON.parse(json));
-    if (!parsed.success) return { error: `rejected: ${parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ").slice(0, 200)}`, usd };
-    return { result: lost ? { ...(parsed.data as LostExtract), rep: item.rep ?? null } : (parsed.data as Extract), usd };
+    const parsed = (lost ? LostSchema : ExtractSchema).safeParse(data);
+    if (!parsed.success) return { error: `rejected: ${parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ").slice(0, 200)}`, usd: budget.usd, model };
+    return { result: lost ? { ...(parsed.data as LostExtract), rep: item.rep ?? null } : (parsed.data as Extract), usd: budget.usd, model };
   } catch (e) {
-    return { error: (e as Error).message.slice(0, 200), usd: 0 };
+    return { error: (e as Error).message.slice(0, 200), usd: budget.usd };
   }
 }
 
@@ -468,11 +429,11 @@ async function monthSpend(db: DB): Promise<number> {
  *   sources      only extract these sources this run (e.g. ["lost_deal"] for a lost-reason sample); all are still fetched
  *   monthCapUsd  overrides CALL_INTEL_MONTHLY_CAP_USD for this run (only with an admin's OK, for a backfill)
  */
-export async function syncCallIntel(db: DB, graphed: Graphed, opts: { sinceDays?: number | null; maxUsd?: number; monthCapUsd?: number; limit?: number; concurrency?: number; sources?: string[]; log?: (m: string) => void } = {}): Promise<CallIntelReport> {
+export async function syncCallIntel(db: DB, opts: { sinceDays?: number | null; maxUsd?: number; monthCapUsd?: number; limit?: number; concurrency?: number; sources?: string[]; log?: (m: string) => void } = {}): Promise<CallIntelReport> {
   const log = opts.log ?? (() => {});
   const report: CallIntelReport = { fetched: {}, extracted: 0, failed: 0, skipped: 0, usd: 0, pending: 0, accounts: 0, tools: {}, statedRenewals: 0, lost: { accounts: 0, differs: 0, reasons: {} }, painTags: {}, techObservations: { added: 0, retired: 0 } };
   const sinceDays = opts.sinceDays === undefined ? 21 : opts.sinceDays;
-  const items = await fetchTexts(graphed, sinceDays, log, sinceDays === null ? [] : await salesCallBackfillCompanies(db));
+  const items = await fetchTexts(db, sinceDays, log, sinceDays === null ? [] : await salesCallBackfillCompanies(db));
   for (const it of items) report.fetched[it.source] = (report.fetched[it.source] ?? 0) + 1;
   const accountIndex = await buildAccountIndex(db);
 
@@ -538,15 +499,15 @@ export async function syncCallIntel(db: DB, graphed: Graphed, opts: { sinceDays?
     while (next < queue.length && report.usd < cap) {
       const p = queue[next++];
       const it = textById.get(`${p.source}|${p.source_id}`)!;
-      let r = await extractOne(graphed, it);
-      if ("error" in r) { const again = await extractOne(graphed, it); again.usd += r.usd; r = again; } // one retry: malformed or cut-off JSON
+      let r = await extractOne(it, cap - report.usd);
+      if ("error" in r) { const again = await extractOne(it, cap - report.usd - r.usd); again.usd += r.usd; r = again; } // one retry: malformed or cut-off JSON
       report.usd += r.usd;
       if ("result" in r) {
         report.extracted++;
-        await db.updateTable("call_extractions").set({ status: "done", result: JSON.stringify(r.result), error: null, model: MODEL, usd: sql<string>`coalesce(usd, 0) + ${r.usd}`, extracted_at: new Date() }).where("id", "=", p.id).execute();
+        await db.updateTable("call_extractions").set({ status: "done", result: JSON.stringify(r.result), error: null, model: r.model, usd: sql<string>`coalesce(usd, 0) + ${r.usd}`, extracted_at: new Date() }).where("id", "=", p.id).execute();
       } else {
         report.failed++;
-        await db.updateTable("call_extractions").set({ status: "failed", error: r.error, model: MODEL, usd: sql<string>`coalesce(usd, 0) + ${r.usd}`, extracted_at: new Date() }).where("id", "=", p.id).execute();
+        await db.updateTable("call_extractions").set({ status: "failed", error: r.error, model: r.model ?? null, usd: sql<string>`coalesce(usd, 0) + ${r.usd}`, extracted_at: new Date() }).where("id", "=", p.id).execute();
       }
       if ((report.extracted + report.failed) % 100 === 0) log(`call intel: ${report.extracted} extracted, ${report.failed} failed, $${report.usd.toFixed(3)}`);
     }

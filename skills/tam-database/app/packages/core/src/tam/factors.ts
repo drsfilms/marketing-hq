@@ -1,14 +1,14 @@
 import { createHash } from "node:crypto";
 import { sql, type Insertable, type Kysely } from "kysely";
 import { z } from "zod";
-import type { Graphed } from "@graphed-inc/sdk";
+import type { Services } from "../services";
 import { envSlice } from "../config";
 import type { Database } from "../db/types";
 import { CRM_STAGE_LABEL, stageFromHubspot } from "./crm-lifecycle";
 import { refreshCurrent } from "./current";
 import { normalizeDomain } from "./normalize";
 import { blockedDomains } from "./factors-lists";
-import { hubspotSchema } from "./hubspot";
+import { hf, hnum, hubspotSynced } from "./hubspot";
 import { appPaths, company, companySite, hostSurface, type CompanyConfig } from "./company";
 
 // Factors.ai website/app intent → the TAM (optional: needs a Factors project on your site).
@@ -28,7 +28,6 @@ type DB = Kysely<Database>;
 
 export const REPORT_ID = "9U5e5Amo3kTphGeNYPUj5gw87mAr1793746954RfXcu27tZkKkaFDRRRgWJG";
 export const REPORT_PREFIX = "factors/report/";
-const HUBSPOT_SCHEMA = hubspotSchema();
 
 // ---- URL classification ------------------------------------------------------------
 
@@ -436,20 +435,17 @@ export async function writeVisitSignals(db: DB, domains: string[]): Promise<numb
 // ---- CRM touch state -----------------------------------------------------------------
 
 
-/** Lifecycle, last contacted and open deals from HubSpot (warehouse) for the given domains. */
-export async function refreshCrm(db: DB, graphed: Graphed, domains: string[]): Promise<number> {
-  if (!domains.length || !graphed.isConfigured()) return 0;
+/** Lifecycle, last contacted and open deals from HubSpot for the given domains. */
+export async function refreshCrm(db: DB, domains: string[]): Promise<number> {
+  if (!domains.length || !(await hubspotSynced(db))) return 0;
   let n = 0;
   for (let i = 0; i < domains.length; i += 300) {
-    const chunk = domains.slice(i, i + 300).filter((d) => /^[a-z0-9.-]+$/.test(d)); // normalized domains only, inlined below
+    const chunk = domains.slice(i, i + 300).filter((d) => /^[a-z0-9.-]+$/.test(d)); // normalized domains only
     if (!chunk.length) continue;
     type Row = { dom: string | null; web: string | null; stage: string | null; last: string | null; open: number | null; modified: string | null };
-    const { results } = await graphed.warehouse.query<Row>(
-      `select lower(property_domain) as dom, property_website as web, property_lifecyclestage as stage,
-         toString(property_notes_last_contacted) as last, property_hs_num_open_deals as open, toString(property_hs_lastmodifieddate) as modified
-       from ${HUBSPOT_SCHEMA}.company
-       where coalesce(_fivetran_deleted, false) = false and lower(property_domain) in (${chunk.map((d) => `'${d}'`).join(",")})`,
-    );
+    const { rows: results } = await sql<Row>`select lower(${sql.raw(hf("domain"))}) as dom, ${sql.raw(hf("website"))} as web, ${sql.raw(hf("lifecyclestage"))} as stage,
+        ${sql.raw(hf("notes_last_contacted"))} as last, ${sql.raw(hnum("hs_num_open_deals"))} as open, ${sql.raw(hf("hs_lastmodifieddate"))} as modified
+      from hs_company where lower(${sql.raw(hf("domain"))}) = any(${chunk}::text[])`.execute(db);
     const best = new Map<string, Row>();
     for (const r of results) {
       const d = normalizeDomain(r.dom);

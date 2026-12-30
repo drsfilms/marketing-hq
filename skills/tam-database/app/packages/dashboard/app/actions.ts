@@ -3,8 +3,9 @@
 import { redirect } from "next/navigation";
 import { revalidatePath } from "next/cache";
 import { cookies } from "next/headers";
-import { Graphed } from "@graphed-inc/sdk";
+import { Services } from "@app/core/services";
 import { getDb, teamWrite } from "@app/core";
+import { whileBusy } from "@app/core/admin-run";
 import { createAccountRequest, processAccountRequest } from "@app/core/tam/account-requests";
 import { reviewCandidate } from "@app/core/tam/factors-gate";
 import { REP_FLAGS, clearRepFlag, setRepFlag, type RepFlag } from "@app/core/tam/flags";
@@ -47,7 +48,7 @@ export async function enrichAccountAction(form: FormData): Promise<void> {
   const by = who();
   const db = getDb();
   const requestId = await createAccountRequest(db, accountId, text, by);
-  void processAccountRequest(db, new Graphed(), requestId).catch((e) => console.error(`account request ${requestId}:`, e));
+  void whileBusy(() => processAccountRequest(db, new Services(), requestId)).catch((e) => console.error(`account request ${requestId}:`, e));
   redirect(`/accounts/${accountId}?req=${requestId}`);
 }
 

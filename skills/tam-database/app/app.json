@@ -1,0 +1,16 @@
+{
+  "slug": "tam-database",
+  "name": "TAM database",
+  "port": 3000,
+  "health": "/api/health",
+  "busy": "/api/busy",
+  "size": "basic",
+  "files": true,
+  "env": ["DATABASE_URL", "ADMIN_KEY", "TEAM_DB_PASSWORD", "HUBSPOT_TOKEN", "FACTORS_API_KEY", "STORELEADS_TOKEN", "PRIMER_API_KEY"],
+  "required": ["DATABASE_URL"],
+  "publicPaths": ["^/api/v1/(accounts|fields|segments|export|refresh-requests)(/[A-Za-z0-9_-]+)?$"],
+  "jobs": [
+    { "name": "crm-daily", "command": "npm run job:crm-daily", "cron": "0 7 * * *", "timezone": "America/New_York", "timeoutSeconds": 3600, "retries": 1 },
+    { "name": "crm-hourly", "command": "npm run job:crm-hourly", "cron": "15 8-19 * * 1-5", "timezone": "America/New_York", "timeoutSeconds": 900, "retries": 1 }
+  ]
+}

@@ -2,7 +2,6 @@ import "./setup";
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import type { Kysely } from "kysely";
-import type { Graphed } from "@graphed-inc/sdk";
 import type { Database } from "../src/db/types";
 import { integrationDemand, readShipped, syncIntegrationGaps, writeShipped } from "../src/tam/integration-gaps";
 import { ALL_PLAYS, PLAY_BY_SLUG } from "../src/tam/plays";
@@ -10,17 +9,20 @@ import { countAccounts, getAccountDetail, parseFilters, searchAccounts } from ".
 import { WHY_NOW_WEIGHTS, whyNow } from "../src/tam/why-now";
 import { PLAYS } from "../src/tam/plays";
 import { freshDb } from "./helpers";
+import { company, seedHubspot } from "./hubspot-seed";
 
 describe("integration gaps: sync, filters, shipped registry", () => {
   let db: Kysely<Database>;
   let drop: () => Promise<void>;
+  const companies = [company("c1", "alpha.com"), company("c2", "beta.com"), company("c3", null), company("c4", "delta.com")];
+  const lost = { hs_is_closed_won: "false", hs_is_closed_lost: "true" };
   const deals = [
-    { deal: "1", field: "Google Ads", won: false, lost: true, lost_at: "2026-05-01 10:00:00", close: null, created: "2026-04-01 10:00:00", company: "c1", dom: "alpha.com", web: null, extra: null },
-    { deal: "2", field: "none", won: false, lost: true, lost_at: null, close: null, created: "2026-04-01 10:00:00", company: "c2", dom: "beta.com", web: null, extra: null },
-    { deal: "3", field: "Klaviyo", won: false, lost: true, lost_at: "2026-06-01 10:00:00", close: null, created: null, company: "c3", dom: null, web: null, extra: null }, // matched by company id
-    { deal: "4", field: "Salesforce", won: true, lost: false, lost_at: null, close: "2026-03-01 00:00:00", created: null, company: "c4", dom: "delta.com", web: null, extra: null }, // won: ignored
+    { id: "1", companies: ["c1"], props: { ...lost, missing_integration: "Google Ads", hs_v2_date_entered_closedlost: "2026-05-01T10:00:00Z", createdate: "2026-04-01T10:00:00Z" } },
+    { id: "2", companies: ["c2"], props: { ...lost, missing_integration: "none", createdate: "2026-04-01T10:00:00Z" } },
+    { id: "3", companies: ["c3"], props: { ...lost, missing_integration: "Klaviyo", hs_v2_date_entered_closedlost: "2026-06-01T10:00:00Z" } }, // matched by company id
+    { id: "4", companies: ["c4"], props: { missing_integration: "Salesforce", hs_is_closed_won: "true", hs_is_closed_lost: "false", closedate: "2026-03-01T00:00:00Z" } }, // won: ignored
+    { id: "5", companies: ["c1"], props: { ...lost, missing_integration: null } },
   ];
-  const fake = (rows: unknown[]) => ({ warehouse: { query: async () => ({ results: rows }) } }) as unknown as Graphed;
 
   before(async () => {
     ({ db, drop } = await freshDb("gaps"));
@@ -36,16 +38,18 @@ describe("integration gaps: sync, filters, shipped registry", () => {
   const gaps = async () => Object.fromEntries((await db.selectFrom("accounts").select(["domain", "integration_gaps"]).execute()).map((r) => [r.domain, [...r.integration_gaps].sort()]));
 
   it("fills gaps from the deal field and from lost reasons, ignoring junk and won deals", async () => {
-    const r = await syncIntegrationGaps(db, fake(deals));
+    await seedHubspot(db, { companies, deals });
+    const r = await syncIntegrationGaps(db);
     assert.deepEqual(await gaps(), { "alpha.com": ["google_ads"], "beta.com": [], "gamma.com": ["klaviyo"], "delta.com": [], "eps.com": ["google_ads"], "zeta.com": [], "stale.com": [] });
     assert.equal(r.accountsWithGap, 3);
     const a = await db.selectFrom("accounts").select("integration_gap_at").where("domain", "=", "alpha.com").executeTakeFirstOrThrow();
     assert.equal(new Date(a.integration_gap_at!).toISOString().slice(0, 10), "2026-05-01");
   });
 
-  it("is idempotent and refuses to clear everything when the warehouse returns nothing", async () => {
-    assert.equal((await syncIntegrationGaps(db, fake(deals))).changed, 0);
-    await assert.rejects(() => syncIntegrationGaps(db, fake([])));
+  it("is idempotent and refuses to clear everything when no deal is stored", async () => {
+    assert.equal((await syncIntegrationGaps(db)).changed, 0);
+    await seedHubspot(db, { companies });
+    await assert.rejects(() => syncIntegrationGaps(db), /refusing/);
     assert.equal((await gaps())["alpha.com"][0], "google_ads");
   });
 

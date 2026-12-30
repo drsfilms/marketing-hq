@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "engines": {
-    "node": ">=20.12"
+    "node": ">=22.13"
   },
   "workspaces": [
     "packages/*"
@@ -13,11 +13,9 @@
     "dev": "npm run -w @app/dashboard dev",
     "build": "npm run -w @app/dashboard build",
     "typecheck": "tsc --noEmit",
-    "db:migrate": "npm run -w @app/core db:migrate",
-    "db:reset": "echo \"stop db:local, rm -rf .pgdata, restart db:local, then npm run release\"",
+    "db:reset": "echo \"stop db:local, delete ~/.local/share/tam-database-pgdata, start db:local, then npm run release\"",
     "db:local": "node scripts/local-pg.mjs",
-    "db:roles": "npm run -w @app/core db:roles",
-    "release": "npm run db:migrate && npm run db:roles",
+    "release": "npm run -w @app/core release",
     "import": "npm run -w @app/jobs import --",
     "enrich": "npm run -w @app/jobs enrich --",
     "admin": "npm run -w @app/jobs admin --",

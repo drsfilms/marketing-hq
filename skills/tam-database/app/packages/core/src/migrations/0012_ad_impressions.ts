@@ -6,7 +6,7 @@ import { Kysely, sql } from "kysely";
 //
 //   ad_impressions        one row per network × domain × pulled window (a day from the daily routine, a
 //                         3-day chunk from the backfill). Windows never overlap, so sums are exact.
-//   ad_impression_files   which storage files were ingested (Graphed storage has no listing; keys are probed)
+//   ad_impression_files   which storage files were ingested (storage is not listed; keys are probed)
 export async function up(db: Kysely<unknown>): Promise<void> {
   await db.schema
     .createTable("ad_impressions")

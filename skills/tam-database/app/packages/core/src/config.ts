@@ -5,7 +5,7 @@ import { z, type ZodTypeAny } from "zod";
 // Environment access for every process type (jobs, dashboard routes, scripts).
 //
 // Precedence: variables already present in the environment always win; a
-// project-root .env fills the gaps in local development. In Graphed cloud the
+// project-root .env fills the gaps in local development. In the container the
 // platform injects env directly and no .env exists — loading is a no-op there.
 //
 // Convention: never read process.env from app code. Each domain declares a
@@ -14,14 +14,14 @@ import { z, type ZodTypeAny } from "zod";
 
 /**
  * Finds the project root by walking up from `from`: the nearest directory
- * containing graphed.yaml (or, failing that, a .env). Falls back to the
+ * containing app.json (or, failing that, a .env). Falls back to the
  * starting directory so relative-path resolution degrades, never throws.
  */
 export function projectRoot(from: string = process.cwd()): string {
   let dir = resolve(from);
   while (true) {
     if (
-      existsSync(join(dir, "graphed.yaml")) ||
+      existsSync(join(dir, "app.json")) ||
       existsSync(join(dir, ".env"))
     ) {
       return dir;
@@ -62,10 +62,10 @@ export function envSlice<S extends ZodTypeAny>(schema: S): z.infer<S> {
 }
 
 const coreEnvSchema = z.object({
-  // Local: from .env (see env.example). Cloud: injected from databases.primary.
+  // Local: from .env (see .env.example). Deployed: a secret of the app.
   DATABASE_URL: z
-    .string({ required_error: "DATABASE_URL is not set — copy env.example to .env locally" })
-    .min(1, "DATABASE_URL is not set — copy env.example to .env locally"),
+    .string({ required_error: "DATABASE_URL is not set — copy .env.example to .env locally" })
+    .min(1, "DATABASE_URL is not set — copy .env.example to .env locally"),
 });
 
 let cachedCoreEnv: z.infer<typeof coreEnvSchema> | null = null;

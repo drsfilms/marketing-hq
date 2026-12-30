@@ -17,7 +17,7 @@ export const WHY_NOW_WEIGHTS = {
   integration_shipped: 3, // they asked for an integration we have since shipped (integrations.ts registry)
   lost: 1, //          a deal was lost to a named tool or to doing it by hand, or for a win-back reason (WINBACK_REASONS)
   evaluated: 1, //     compared us with another tool on a call (last 18 months)
-  money_hire: 3, //    someone in a buyer title (company.json buyer_titles) started in the last 120 days (dated, GetLeads)
+  money_hire: 3, //    someone in a buyer title (company.json buyer_titles) started in the last 120 days (dated)
   champion: 3, //      a buying-team contact from one of our customers works here now
   breakout: 2, //      new store with a growth reason (store-signals.ts)
   new_store: 1, //     store found by the Store Leads feed in the last 30 days

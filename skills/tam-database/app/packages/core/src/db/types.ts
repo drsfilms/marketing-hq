@@ -452,7 +452,7 @@ export interface ContactsTable {
   email_verified_at: Date | null;
   employment_start: Date | null;
   employment_start_basis: string | null;
-  checked_at: Ts | null; // last time GetLeads confirmed they still work here (contacts-refresh.ts)
+  checked_at: Ts | null; // last time a people lookup confirmed they still work here (contacts-refresh.ts)
   created_at: Generated<Date>;
   updated_at: Generated<Date>;
 }
@@ -642,7 +642,36 @@ export interface AdAudienceRunsTable {
   detail: JSONColumnType<Record<string, unknown>> | null;
 }
 
+// HubSpot, copied by hubspot-sync.ts (migration 0025). Read properties with hf() from tam/hubspot.ts.
+export interface HubspotObjectTable {
+  id: string;
+  properties: ColumnType<Record<string, string>, string, string>;
+  created_at: Ts | null;
+  updated_at: Ts | null;
+  synced_at: Ts;
+}
+
+export interface HubspotLinkTable {
+  from_type: "deal" | "contact" | "note";
+  from_id: string;
+  company_id: string;
+}
+
+export interface HubspotSubmissionTable {
+  id: string;
+  form_id: string;
+  email: string | null;
+  submitted_at: Ts;
+  synced_at: Ts;
+}
+
 export interface Database {
+  hs_company: HubspotObjectTable;
+  hs_deal: HubspotObjectTable;
+  hs_contact: HubspotObjectTable;
+  hs_note: HubspotObjectTable;
+  hs_link: HubspotLinkTable;
+  hs_submission: HubspotSubmissionTable;
   ad_audience_syncs: AdAudienceSyncsTable;
   ad_audience_members: AdAudienceMembersTable;
   ad_audience_runs: AdAudienceRunsTable;

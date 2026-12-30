@@ -1,16 +1,14 @@
 import { parseArgs } from "node:util";
-import { Graphed } from "@graphed-inc/sdk";
+import { Services } from "@app/core/services";
 import { destroyDb, getDb } from "@app/core";
 import { GROUPS, type Group } from "@app/core/tam/adapters";
 import { approveJob, jobReport, planEnrichment, reparseAdapter, resumeJob, runJob, settleBilling } from "@app/core/tam/enrichment";
-import { checkPrices } from "@app/core/tam/prices";
+import { checkPrices } from "@app/core/tools";
 import { getSegment } from "@app/core/tam/segments";
 import { parseFilters, searchAccounts } from "@app/core/tam/query";
 
 // Admin enrichment commands. Paid calls only happen in `run`/`resume`, only for an
 // approved job, and only while the kill switch, job cap and daily/monthly limits allow.
-// Run locally under `graphed dev run -- npm run enrich -- <cmd>` (injects Tools creds),
-// or in the cloud with `graphed exec -- npm run enrich -- <cmd>`.
 //
 //   prices                                    live catalog vs coded prices
 //   plan   --groups brand_age,revenue (--accounts 1,2 | --domains a.com,b.com | --segment slug [--limit 10])
@@ -20,7 +18,7 @@ import { parseFilters, searchAccounts } from "@app/core/tam/query";
 //   resume --job N
 //   settle
 //   report --job N
-//   reparse --adapter serper_amazon            re-parse stored results with the current parser (free)
+//   reparse --adapter amazon_search            re-parse stored results with the current parser (free)
 const [cmd, ...rest] = process.argv.slice(2);
 const { values } = parseArgs({
   args: rest,
@@ -35,23 +33,18 @@ const out = (x: unknown) => console.log(JSON.stringify(x, null, 2));
 
 async function main(): Promise<void> {
   const db = getDb();
-  const graphed = new Graphed();
+  const services = new Services();
   switch (cmd) {
     case "prices":
-      out(await checkPrices(graphed.tools));
+      out(await checkPrices());
       break;
     case "plan": {
       const groups = (values.groups ?? "").split(",").filter(Boolean) as Group[];
-      if (graphed.isConfigured()) {
-        const prices = await checkPrices(graphed.tools);
-        const changed = prices.filter((p) => p.changed);
-        if (changed.length) {
-          out({ blocked: "catalog price differs from the coded price — update the adapter and re-estimate before planning", changed });
-          process.exitCode = 3;
-          break;
-        }
-      } else {
-        console.log("(Graphed runtime not configured here — skipped live price check; run under `graphed dev run` before approval.)");
+      const changed = (await checkPrices()).filter((p) => p.changed);
+      if (changed.length) {
+        out({ blocked: "a price went up — update it in core/src/tools.ts and plan again", changed });
+        process.exitCode = 3;
+        break;
       }
       let ids: string[] = [];
       if (values.accounts) ids = values.accounts.split(",");
@@ -88,13 +81,13 @@ async function main(): Promise<void> {
       break;
     }
     case "run":
-      out(await runJob(db, graphed.tools, values.job!, { concurrency: Number(values.concurrency ?? 2), waitSeconds: Number(values.wait ?? 600), log: console.log }));
+      out(await runJob(db, services.tools, values.job!, { concurrency: Number(values.concurrency ?? 2), waitSeconds: Number(values.wait ?? 600), log: console.log }));
       break;
     case "resume":
-      out(await resumeJob(db, graphed.tools, values.job!, { waitSeconds: Number(values.wait ?? 600), log: console.log }));
+      out(await resumeJob(db, services.tools, values.job!, { waitSeconds: Number(values.wait ?? 600), log: console.log }));
       break;
     case "settle":
-      out({ settled: await settleBilling(db, graphed.tools) });
+      out({ settled: await settleBilling(db, services.tools) });
       break;
     case "report":
       out(await jobReport(db, values.job!));

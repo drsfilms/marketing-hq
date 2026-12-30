@@ -24,17 +24,9 @@
     "title": "Analytics Dashboard",
     "outcome": "Build an analytics dashboard",
     "detail": "See your metrics in one place.",
-    "summary": "Build an analytics dashboard from the data in your warehouse.",
+    "summary": "Build a dashboard of your numbers on your own Cloudflare account, from Google Analytics, Search Console, a Postgres database or a CSV file.",
     "themes": ["Analytics"],
     "lead": true
-  },
-  "feedback": {
-    "title": "Feedback",
-    "outcome": "Send product feedback",
-    "detail": "Open a ticket when something is wrong.",
-    "summary": "Asks you to open a Graphed ticket when the product or the docs are wrong or missing.",
-    "themes": ["Product"],
-    "hidden": true
   },
   "post-to-video": {
     "title": "Post to video",

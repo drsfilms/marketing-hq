@@ -63,7 +63,7 @@ export default async function AdminPage({ searchParams }: { searchParams: { erro
       <div className="flex items-start justify-between">
         <div className="space-y-1">
           <h1 className="text-2xl font-semibold tracking-tight">Admin</h1>
-          <p className="text-sm text-muted-foreground">Approvals and paid runs are CLI commands (npm run enrich) so every approval is recorded with its cap.</p>
+          <p className="text-sm text-muted-foreground">Approvals and paid runs are admin commands (enrich), so every approval is recorded with its cap.</p>
         </div>
         <form action={adminLogoutAction}><Button variant="outline" size="sm">Sign out</Button></form>
       </div>
@@ -78,7 +78,7 @@ export default async function AdminPage({ searchParams }: { searchParams: { erro
       {mode !== "team_role" && (
         <Alert>
           <AlertTitle>Team reads use read-only sessions on the owner login</AlertTitle>
-          <AlertDescription>Set TEAM_DB_PASSWORD and redeploy to switch team reads to the tam_team role (SELECT-only on account data).</AlertDescription>
+          <AlertDescription>This is fine for most teams. When your database user may create roles, the secret TEAM_DB_PASSWORD (16 characters or more) gives team reads a role of their own that can only read account data.</AlertDescription>
         </Alert>
       )}
 
@@ -176,7 +176,7 @@ export default async function AdminPage({ searchParams }: { searchParams: { erro
           </CardContent>
         </Card>
         <Card>
-          <CardHeader><CardTitle className="text-base">Refresh requests</CardTitle><CardDescription>From the team. Plan them with npm run enrich -- plan.</CardDescription></CardHeader>
+          <CardHeader><CardTitle className="text-base">Refresh requests</CardTitle><CardDescription>From the team. Plan them with the admin command enrich plan.</CardDescription></CardHeader>
           <CardContent>
             <Table>
               <TableHeader><TableRow><TableHead>#</TableHead><TableHead>Accounts</TableHead><TableHead>Fields</TableHead><TableHead>By</TableHead><TableHead>Status</TableHead></TableRow></TableHeader>
@@ -245,7 +245,7 @@ export default async function AdminPage({ searchParams }: { searchParams: { erro
       </Card>
 
       <Card>
-        <CardHeader><CardTitle className="text-base">Read API keys</CardTitle><CardDescription>Create with npm run admin -- keys create --name &lt;who&gt; --by &lt;you&gt;. Keys can only read and file refresh requests.</CardDescription></CardHeader>
+        <CardHeader><CardTitle className="text-base">Read API keys</CardTitle><CardDescription>Create one with the admin command keys create --name &lt;who&gt; --by &lt;you&gt;. Keys can only read and file refresh requests.</CardDescription></CardHeader>
         <CardContent className="space-y-1 text-sm">
           {keys.length === 0 ? <p className="text-muted-foreground">No keys yet.</p> : keys.map((k) => <div key={k.id}>{k.name} · {k.key_prefix}… · by {k.created_by} · {day(k.created_at)} {k.revoked_at ? <Badge variant="outline">revoked</Badge> : null}</div>)}
         </CardContent>

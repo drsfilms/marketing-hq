@@ -5,7 +5,9 @@ export const clip = (s, n) => { const t = String(s || ""); return t.length > n ?
 export const day = (d = new Date()) => localDay(d);
 export const daysAgo = (n) => new Date(Date.now() - n * 864e5);
 export const daysBetween = (a, b = new Date()) => Math.floor((new Date(b) - new Date(a)) / 864e5);
-export const usd = (n) => (n == null ? "" : `$${Math.round(Number(n)).toLocaleString("en-US")}`);
+export const dollars = (n) => (n == null ? "" : `$${Math.round(Number(n)).toLocaleString("en-US")}`);
+// A small price as it is: "$0.0042", "$0.31", "$12.40", "$1,200".
+export const price = (n) => { n = Number(n) || 0; return n >= 100 ? dollars(n) : n === 0 || n >= 0.01 ? `$${n.toFixed(2)}` : `$${n.toFixed(4)}`; };
 export const fail = (code, msg) => Object.assign(new Error(msg), { code });
 
 export const FREE_MAIL = new Set(["gmail.com", "googlemail.com", "yahoo.com", "hotmail.com", "outlook.com", "live.com", "icloud.com", "me.com", "aol.com",
@@ -41,15 +43,6 @@ export function newText(body) {
   return (cut > 40 ? t.slice(0, cut) : t).replace(/\n{3,}/g, "\n\n").trim();
 }
 export const stripHtml = (h) => String(h || "").replace(/<(style|script)[\s\S]*?<\/\1>/gi, " ").replace(/<br\s*\/?>|<\/p>|<\/div>/gi, "\n").replace(/<[^>]+>/g, " ").replace(/&nbsp;/g, " ").replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&#39;|&rsquo;/g, "'").replace(/&quot;/g, '"').replace(/[ \t]+/g, " ").replace(/\n\s*\n\s*\n+/g, "\n\n").trim();
-// Find the first array of objects anywhere in a tool answer (connection tools have no fixed shape).
-export function findArray(o, keys = [], depth = 0) {
-  if (Array.isArray(o)) return o.length && typeof o[0] === "object" ? o : (o.length ? null : o);
-  if (!o || typeof o !== "object" || depth > 5) return null;
-  for (const k of keys) if (Array.isArray(o[k])) return o[k];
-  for (const v of Object.values(o)) { const a = findArray(v, keys, depth + 1); if (a && a.length) return a; }
-  return null;
-}
-export const pickKey = (o, names) => { for (const n of names) if (o?.[n] != null && o[n] !== "") return o[n]; return undefined; };
 export const emailsIn = (x) => [...new Set((JSON.stringify(x || "").match(/[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/gi) || []).map(low))];
 
 // Every number in a text, as plain numbers ("$249k" → 249000, "52,000" → 52000). Used to check that a sentence

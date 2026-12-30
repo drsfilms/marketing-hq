@@ -3,7 +3,7 @@ import { Kysely, sql } from "kysely";
 // Fresher data and rep feedback:
 //   store_snapshots + store_growth/store_state   all ecom stores rechecked in Store Leads (weekly best-fit, monthly rest)
 //   contacts.checked_at + contact_departures     monthly check: people who left are removed (and logged), fresh ones added
-//   founders_checked_at                          founder / owner contacts for $2–10M ecom (GetLeads)
+//   founders_checked_at                          founder / owner contacts for $2–10M ecom
 //   signup_* / app_*                             free sign-up form submissions + what the product found for them (HubSpot contact fields, clients/hubspot.json)
 //   rep_flag* + account_flags                    one-click "Bad fit / Wrong data / Not now" on the account page
 export async function up(db: Kysely<unknown>): Promise<void> {

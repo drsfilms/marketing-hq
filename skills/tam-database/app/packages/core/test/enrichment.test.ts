@@ -2,7 +2,7 @@ import "./setup";
 import assert from "node:assert/strict";
 import { after, before, beforeEach, describe, it } from "node:test";
 import { sql } from "kysely";
-import type { ToolsClient } from "../src/tam/enrichment";
+import { ToolPending, TOOLS, type ToolName, type ToolRun, type ToolsClient } from "../src/tools";
 import { approveJob, jobReport, paidSpendBlock, paidSpendRoom, planEnrichment, releaseModelSpend, reserveModelSpend, resumeJob, runJob, settleBilling } from "../src/tam/enrichment";
 import { importFile } from "../src/tam/importer";
 import { buildExport } from "../src/tam/export";
@@ -10,47 +10,36 @@ import { missingSummary, parseFilters, searchAccounts } from "../src/tam/query";
 import { baseRows, toCsv } from "./fixtures";
 import { count, freshDb, tmpFile } from "./helpers";
 
-// Fake Graphed Tools: records every start (= every billable call). Results are SYNTHETIC.
+// Stand-in for the paid lookups: records every call that costs money. Results are SYNTHETIC.
 class FakeTools implements ToolsClient {
-  starts: { tool: string; key?: string }[] = [];
-  byKey = new Map<string, string>();
+  starts: { tool: string; key: string }[] = [];
+  answers = new Map<string, ToolRun>();
   timeoutsLeft = 0;
-  billingPending = false;
-  private n = 0;
-  async start(tool: string, input?: object, o?: { idempotencyKey?: string }) {
+  async run(tool: string, input: Record<string, unknown>, { key, maxUsd }: { key: string; maxUsd: number }): Promise<ToolRun> {
     await new Promise((r) => setTimeout(r, 5));
-    if (o?.idempotencyKey && this.byKey.has(o.idempotencyKey)) return { id: this.byKey.get(o.idempotencyKey)! }; // replay
-    this.starts.push({ tool, key: o?.idempotencyKey });
-    const id = `trn_fake_${++this.n}`;
-    if (o?.idempotencyKey) this.byKey.set(o.idempotencyKey, id);
-    this.inputs.set(id, { tool, input });
-    return { id };
-  }
-  inputs = new Map<string, { tool: string; input?: object }>();
-  async get(id: string) {
-    return { id, status: "ready", billedMicros: this.billingPending ? null : this.price(id) };
-  }
-  async wait(id: string) {
+    if (!this.answers.has(key)) {
+      this.starts.push({ tool, key });
+      const usd = this.price(tool);
+      assert.ok(usd <= maxUsd, `${tool} would cost more than its limit`);
+      this.answers.set(key, { output: this.output(tool, input), usd });
+    }
     if (this.timeoutsLeft > 0) {
       this.timeoutsLeft--;
-      const e = new Error("wait timed out");
-      e.name = "GraphedTimeoutError";
-      throw e;
+      throw new ToolPending("still running");
     }
-    return this.get(id);
+    return this.answers.get(key)!; // the same key gives the same answer and is not billed again
   }
-  price(id: string) {
-    const tool = this.inputs.get(id)!.tool;
-    return tool.startsWith("apify:apivault") ? 10350 : tool.startsWith("dataforseo") ? 13800 : tool.startsWith("apollo") ? 9200 : 1150;
-  }
-  async downloadResult<T>(id: string): Promise<T> {
-    const { tool, input } = this.inputs.get(id)!;
-    if (tool.startsWith("apify:apivault")) {
-      return [{ domain: (input as { storeUrls: string[] }).storeUrls[0], estimated_founded_year: 2021, estimated_brand_age_years: 5, revenue_estimate: { annualized_revenue: 4_200_000 }, international_expansion_score: 40, markets: ["US", "CA"], tech_stack: ["Klaviyo", "RivalCo Events", "Gorgias"] }] as T;
+  price = (tool: string) => TOOLS[tool as ToolName].usd;
+  output(tool: string, input: Record<string, unknown>): unknown {
+    if (tool === "store_scan") {
+      return {
+        page: { currency: "USD", switcher: true, markets: ["CA", "US"] }, currency: "USD", notes: [],
+        revenue: input.revenue ? { annual_usd: 4_200_000, visits: 100_000, visits_from: "all channels", median_price: 116.67, currency: "USD" } : null,
+      };
     }
-    if (tool.startsWith("dataforseo")) return { tasks: [{ result: [{ technologies: { marketing: { analytics: ["OtherCo"] }, analytics: ["Google Analytics"] } }] }] } as T;
-    if (tool.startsWith("apollo")) return { organization: { estimated_num_employees: 42, linkedin_url: "https://linkedin.com/company/x", founded_year: 2019 } } as T;
-    return { organic: [] } as T;
+    if (tool === "tech_stack") return { technologies: ["Klaviyo", "RivalCo Events", "Gorgias"] };
+    if (tool.startsWith("company")) return { organization: { estimated_num_employees: 42, linkedin_url: "https://linkedin.com/company/x", founded_year: 2021 } };
+    return { organic: [] };
   }
 }
 
@@ -123,7 +112,7 @@ describe("enrichment + team reads", () => {
 
   it("paid enrichment is off by default: an approved job dispatches nothing", async () => {
     const plan = await planEnrichment(ctx.db, { accountIds: ids.slice(0, 1), groups: ["brand_age", "revenue"], createdBy: "test", stage: "trial_1" });
-    assert.equal(plan.fetchCalls, 1);
+    assert.equal(plan.fetchCalls, 2);
     assert.ok(plan.estUsd > 0);
     await approveJob(ctx.db, plan.jobId, { capUsd: 0.05, by: "approver", approvalText: "yes, run 1 account" });
     const r = await runJob(ctx.db, tools, plan.jobId);
@@ -134,16 +123,16 @@ describe("enrichment + team reads", () => {
   it("trial run: estimate vs actual, observations written, re-plan reuses (no new calls)", async () => {
     await enable();
     const plan = await planEnrichment(ctx.db, { accountIds: ids.slice(1, 2), groups: ["brand_age", "revenue", "competitor_tech"], createdBy: "test", stage: "trial_1" });
-    assert.equal(plan.fetchCalls, 1); // one Shopify analyzer call answers all three groups
-    assert.equal(plan.byAdapter.shopify_analyzer.calls, 1);
+    assert.deepEqual(Object.keys(plan.byAdapter).sort(), ["company_basics", "store_scan", "tech_stack"]); // the cheapest source of each
+    assert.equal(plan.fetchCalls, 3);
     await assert.rejects(runJob(ctx.db, tools, plan.jobId), /must be approved/);
-    await approveJob(ctx.db, plan.jobId, { capUsd: 0.05, by: "approver", approvalText: "approved: 1 account, cap $0.05" });
+    await approveJob(ctx.db, plan.jobId, { capUsd: 0.06, by: "approver", approvalText: "approved: 1 account, cap $0.06" });
     const r = await runJob(ctx.db, tools, plan.jobId);
-    assert.equal(tools.starts.length, 1);
+    assert.equal(tools.starts.length, 3);
     assert.equal(r.accounts.attempted, 1);
     assert.equal(r.accounts.enriched, 1);
-    assert.equal(r.usd.actualSettled, 0.0104); // 10350 micros = 1.035 credits
-    assert.equal(r.usd.estimated, 0.0104);
+    assert.equal(r.usd.actualSettled, 0.0204); // 0.0006 + 0.0098 + 0.01
+    assert.equal(r.usd.estimated, 0.0204);
     assert.equal(r.billingFinal, true);
     const a = await ctx.db.selectFrom("accounts").selectAll().where("id", "=", ids[1]).executeTakeFirstOrThrow();
     assert.equal(a.founded_year_est, 2021);
@@ -174,7 +163,7 @@ describe("enrichment + team reads", () => {
     assert.equal(await count(ctx.db, "provider_runs", `account_id in (${acct.join(",")})`), 4);
   });
 
-  it("a timeout leaves the run pending; resume polls the same trn_ id and never re-bills", async () => {
+  it("a timeout leaves the run pending; resume asks again with the same key and never re-bills", async () => {
     await enable();
     tools.timeoutsLeft = 1;
     const p = await planEnrichment(ctx.db, { accountIds: ids.slice(6, 7), groups: ["revenue"], createdBy: "test" });
@@ -184,7 +173,8 @@ describe("enrichment + team reads", () => {
     const job = await ctx.db.selectFrom("enrichment_jobs").select("status").where("id", "=", p.jobId).executeTakeFirstOrThrow();
     assert.equal(job.status, "paused");
     const run = await ctx.db.selectFrom("provider_runs").selectAll().where("account_id", "=", ids[6]).executeTakeFirstOrThrow();
-    assert.match(run.run_id ?? "", /^trn_fake_/); // persisted before waiting
+    assert.equal(run.run_id, run.idempotency_key); // persisted before the call
+    assert.equal(run.billing_settled, false);
     const second = await resumeJob(ctx.db, tools, p.jobId);
     assert.equal(tools.starts.length, 1);
     assert.equal(second.items.pending, 0);
@@ -197,7 +187,7 @@ describe("enrichment + team reads", () => {
     await enable();
     const p = await planEnrichment(ctx.db, { accountIds: ids.slice(7, 8), groups: ["revenue"], createdBy: "test" });
     await approveJob(ctx.db, p.jobId, { capUsd: 0.05, by: "approver", approvalText: "ok" });
-    // simulate: the provider accepted the start but we crashed before saving trn_ id
+    // simulate: the provider accepted the call but we crashed before saving its answer
     const r = await runJob(ctx.db, tools, p.jobId);
     assert.equal(tools.starts.length, 1);
     const run = await ctx.db.selectFrom("provider_runs").selectAll().where("account_id", "=", ids[7]).executeTakeFirstOrThrow();
@@ -211,23 +201,25 @@ describe("enrichment + team reads", () => {
 
   it("caps stop dispatch before they can be exceeded; pending billing holds its reservation", async () => {
     await enable();
-    tools.billingPending = true;
+    tools.timeoutsLeft = 2; // the call, and the look at open runs when the job ends
     const p = await planEnrichment(ctx.db, { accountIds: ids.slice(8, 12), groups: ["revenue"], createdBy: "test", stage: "trial_10" });
     assert.equal(p.fetchCalls, 4);
-    // cap allows exactly one worst-case call (0.0207) but not two
-    await approveJob(ctx.db, p.jobId, { capUsd: 0.03, by: "approver", approvalText: "cap 3 cents" });
+    // cap allows exactly one worst-case call (0.0149) but not two
+    await approveJob(ctx.db, p.jobId, { capUsd: 0.02, by: "approver", approvalText: "cap 2 cents" });
     const r = await runJob(ctx.db, tools, p.jobId, { concurrency: 1 });
     assert.equal(tools.starts.length, 1);
     assert.match(r.stopReason ?? "", /job cap/);
     assert.equal(r.accounts.skippedBudget, 3);
     assert.equal(r.billingFinal, false);
-    assert.equal(r.usd.pendingBillingWorstCase, 0.0207);
+    assert.equal(r.usd.pendingBillingWorstCase, 0.0149);
     assert.ok(r.usd.remainingInCap! >= 0);
-    tools.billingPending = false;
-    assert.equal(await settleBilling(ctx.db, tools), 1);
+    tools.timeoutsLeft = 0;
+    assert.equal(await settleBilling(ctx.db, tools), 0); // too fresh: it may be another process's
+    assert.equal(await settleBilling(ctx.db, tools, 0), 1);
+    assert.equal(tools.starts.length, 1);
     const settled = await jobReport(ctx.db, p.jobId);
     assert.equal(settled.billingFinal, true);
-    assert.equal(settled.usd.actualSettled, 0.0104);
+    assert.equal(settled.usd.actualSettled, 0.0006);
   });
 
   it("daily limit stops all jobs", async () => {

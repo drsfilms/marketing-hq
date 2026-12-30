@@ -1,10 +1,10 @@
 import { parseArgs } from "node:util";
-import { Graphed } from "@graphed-inc/sdk";
+import { Services } from "@app/core/services";
 import { sql } from "kysely";
 import { destroyDb, getDb } from "@app/core";
 import type { Group } from "@app/core/tam/adapters";
 import { approveJob, planEnrichment, runJob } from "@app/core/tam/enrichment";
-import { checkPrices } from "@app/core/tam/prices";
+import { checkPrices } from "@app/core/tools";
 
 // Test-enrichment driver: small batches (10–25 accounts) up to 1,000 test accounts in total, before any
 // full-scale enrichment is approved.
@@ -94,9 +94,9 @@ async function main(): Promise<void> {
   const strata: Stratum[] = values.stratum === "all" ? ["shopify", "ecom_other", "saas"] : [values.stratum as Stratum];
   if (strata.some((s) => !STRATA[s])) throw new Error(`--stratum must be all | ${Object.keys(STRATA).join(" | ")}`);
   const maxFail = Number(values["max-fail"]);
-  const graphed = new Graphed();
+  const services = new Services();
 
-  const changed = (await checkPrices(graphed.tools)).filter((p) => p.changed);
+  const changed = (await checkPrices()).filter((p) => p.changed);
   if (changed.length) return out({ blocked: "catalog price differs from coded price", changed });
 
   for (let b = 0; b < Number(values.batches); b++) {
@@ -109,7 +109,7 @@ async function main(): Promise<void> {
     const plan = await planEnrichment(db, { accountIds: ids, groups: STRATA[stratum].groups, createdBy: MARKER, stage: "batch" });
     if (plan.fetchCalls === 0) { out({ batch: b + 1, stratum, job: plan.jobId, note: "nothing to buy — all covered" }); continue; }
     await approveJob(db, plan.jobId, { capUsd: plan.maxUsd, by: approvedBy, approvalText });
-    const rep = await runJob(db, graphed.tools, plan.jobId, { concurrency: Number(values.concurrency), waitSeconds: 600, log: () => {} });
+    const rep = await runJob(db, services.tools, plan.jobId, { concurrency: Number(values.concurrency), waitSeconds: 600, log: () => {} });
 
     const failRate = rep.items.freshCalls ? rep.items.failed / rep.items.freshCalls : 0;
     out({

@@ -3,10 +3,10 @@
   "private": true,
   "type": "module",
   "engines": { "node": ">=22.13" },
+  "workspaces": ["packages/*"],
   "scripts": { "start": "node server.mjs", "test": "node test.mjs", "demo": "node demo.mjs" },
   "dependencies": {
-    "@graphed-inc/sdk": "^0.0.5",
-    "openai": "^4.77.0",
+    "@app/client": "*",
     "pg": "^8.23.1"
   },
   "devDependencies": {

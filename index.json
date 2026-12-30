@@ -24,7 +24,7 @@
       "name": "google-ads",
       "version": "0.2.0",
       "path": "skills/google-ads",
-      "summary": "Google Ads agent: daily Testing → Winners loop, locked Mastra tools, KPI + sessions dashboard",
+      "summary": "Deploy an app that reviews one Google Ads account every day: a Testing → Winners loop with limits in code, approval and undo of each change, keyword research from Google's Keyword Planner, spend and serving health. Daily reviews and writes are off until the user turns them on",
       "thumbnails": {
         "light": "thumbnails/light.webp",
         "dark": "thumbnails/dark.webp"
@@ -44,17 +44,7 @@
       "name": "analytics-dashboard",
       "version": "0.6.3",
       "path": "skills/analytics-dashboard",
-      "summary": "Build an analytics dashboard from the data in your warehouse",
-      "thumbnails": {
-        "light": "thumbnails/light.webp",
-        "dark": "thumbnails/dark.webp"
-      }
-    },
-    {
-      "name": "feedback",
-      "version": "0.2.2",
-      "path": "skills/feedback",
-      "summary": "Ask the user to open a Graphed ticket with graphed tickets open",
+      "summary": "Build a dashboard of your numbers on your own Cloudflare account, from Google Analytics, Search Console, a Postgres database or a CSV file",
       "thumbnails": {
         "light": "thumbnails/light.webp",
         "dark": "thumbnails/dark.webp"
@@ -62,7 +52,7 @@
     },
     {
       "name": "post-to-video",
-      "version": "0.1.1",
+      "version": "0.2.0",
       "path": "skills/post-to-video",
       "summary": "Turn an X or LinkedIn post into a beat-timed Tesseract motion-graphic video",
       "thumbnails": {
@@ -72,7 +62,7 @@
     },
     {
       "name": "tesseract-motion",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "path": "skills/tesseract-motion",
       "summary": "Create editable Tesseract motion graphics, typography, diagrams, and footage overlays",
       "thumbnails": {
@@ -82,9 +72,9 @@
     },
     {
       "name": "enrich-linkedin-engagers",
-      "version": "0.1.1",
+      "version": "0.2.0",
       "path": "skills/enrich-linkedin-engagers",
-      "summary": "Scrape LinkedIn engagers, find their emails, verify with MillionVerifier, and save a run artifact",
+      "summary": "Scrape LinkedIn engagers, find their emails, verify with Hunter, and save a run artifact",
       "thumbnails": {
         "light": "thumbnails/light.webp",
         "dark": "thumbnails/dark.webp"
@@ -112,9 +102,9 @@
     },
     {
       "name": "static-ads",
-      "version": "0.1.3",
+      "version": "0.2.0",
       "path": "skills/static-ads",
-      "summary": "Pull a brand's Ad Library ads and site style, then generate five static Meta ads with GPT Image 2",
+      "summary": "Pull a brand's Ad Library ads and site style, then generate five static Meta ads: Seedream 5.5 drafts, Nano Banana 3 finals",
       "thumbnails": {
         "light": "thumbnails/light.webp",
         "dark": "thumbnails/dark.webp"
@@ -122,9 +112,9 @@
     },
     {
       "name": "ugc-video",
-      "version": "0.2.1",
+      "version": "0.3.0",
       "path": "skills/ugc-video",
-      "summary": "Turn a script into a vertical UGC ad with a cloned voice, a Seedance talking head, and local word fixes",
+      "summary": "Turn a script into a vertical UGC ad with a cloned voice, a Muse Video 2 talking head, and local word fixes",
       "thumbnails": {
         "light": "thumbnails/light.webp",
         "dark": "thumbnails/dark.webp"
@@ -202,9 +192,9 @@
     },
     {
       "name": "ai-story-shorts",
-      "version": "0.1.0",
+      "version": "0.2.0",
       "path": "skills/ai-story-shorts",
-      "summary": "Turn a true story or a crazy-facts topic into a 30-60 s vertical animated short in a hand-inked cartoon style: fact-checked script, original cast with model sheets, one GPT Image 2.5 still per shot, Seedance 2.5 clips, narrator voice, word-timed captions, whip cuts, music and a few sound effects, all through Graphed Tools",
+      "summary": "Turn a true story or a crazy-facts topic into a 30-60 s vertical animated short in a hand-inked cartoon style: fact-checked script, original cast with model sheets, one Nano Banana 3 still per shot, Muse Video 2 clips, narrator voice, word-timed captions, whip cuts, music and a few sound effects, on Venice credits first and then Monid",
       "thumbnails": {
         "light": "thumbnails/light.webp",
         "dark": "thumbnails/dark.webp"
@@ -224,7 +214,7 @@
       "name": "ai-crm",
       "version": "0.1.0",
       "path": "skills/ai-crm",
-      "summary": "Deploy a hosted AI CRM that works in the background: it reads Gmail, Google Calendar and meeting notes (Granola, Fireflies, Fathom) through Graphed connections, keeps companies, people and deals up to date with the quote that proves each value (a person's edit locks the field, every run can be undone), ranks the possible work by value and does it inside a monthly budget (lead answers, follow-up drafts, meeting prep, outside signals; drafts only, it never sends), and writes a morning brief with the 3 things to do today. Pipeline board, Ask in plain words, import from the CRM in use today (dry run first), MCP + REST API with tokens, lead webhook",
+      "summary": "Deploy a hosted AI CRM that works in the background: it runs on your own Cloudflare account, reads Gmail, Google Calendar and meeting notes (Granola, Fireflies, Fathom), keeps companies, people and deals up to date with the quote that proves each value (a person's edit locks the field, every run can be undone), ranks the possible work by value and does it inside a monthly budget (lead answers, follow-up drafts, meeting prep, outside signals; drafts only, it never sends), and writes a morning brief with the 3 things to do today. Pipeline board, Ask in plain words, import from the CRM in use today (dry run first), MCP + REST API with tokens, lead webhook",
       "thumbnails": {
         "light": "thumbnails/light.webp",
         "dark": "thumbnails/dark.webp"
@@ -234,7 +224,7 @@
       "name": "ai-ad-manager",
       "version": "0.1.0",
       "path": "skills/ai-ad-manager",
-      "summary": "Deploy a hosted ad manager for Meta and Google Ads: spend and results from the warehouse next to the HubSpot pipeline each channel brought in, a creative library with an AI editor, launch approvals before anything goes live, a daily pause engine for losing Meta ads, Google Ads alerts and negative-keyword proposals, and a Google Ads Testers → Winners agent. Writes to the ad accounts are off until the user arms them with their own keys",
+      "summary": "Deploy a hosted ad manager for Meta and Google Ads: spend and results from the ad platforms' own APIs next to the HubSpot pipeline each channel brought in, a creative library with an AI editor, launch approvals before anything goes live, a daily pause engine for losing Meta ads, Google Ads alerts and negative-keyword proposals, and a Google Ads Testers → Winners agent. Writes to the ad accounts are off until the user arms them with their own keys",
       "thumbnails": {
         "light": "thumbnails/light.webp",
         "dark": "thumbnails/dark.webp"
@@ -244,7 +234,7 @@
       "name": "tam-database",
       "version": "0.1.0",
       "path": "skills/tam-database",
-      "summary": "Deploy a shared account database for a sales team: import the TAM list, one account per domain with the source and date of every value, HubSpot lifecycle, owner and last contacted from the warehouse (customers and open deals hidden by default), plays and a ranked list of accounts to work now, briefs and opening lines from the company's approved claims, budget-capped enrichment through Graphed Tools after a dry run and an approval, and a read-only API with scoped keys for agents",
+      "summary": "Deploy a shared account database for a sales team: import the TAM list, one account per domain with the source and date of every value, HubSpot lifecycle, owner and last contacted read from HubSpot's API (customers and open deals hidden by default), plays and a ranked list of accounts to work now, briefs and opening lines from the company's approved claims, budget-capped enrichment through Monid after a dry run and an approval, and a read-only API with scoped keys for agents",
       "thumbnails": {
         "light": "thumbnails/light.webp",
         "dark": "thumbnails/dark.webp"

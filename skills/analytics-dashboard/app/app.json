@@ -1,0 +1,10 @@
+{
+  "slug": "analytics-dashboard",
+  "name": "Analytics",
+  "port": 3000,
+  "health": "/api/health",
+  "busy": "/api/busy",
+  "size": "basic",
+  "env": ["DATABASE_URL", "GOOGLE_CREDENTIALS", "SOURCE_DATABASE_URL"],
+  "required": ["DATABASE_URL"]
+}

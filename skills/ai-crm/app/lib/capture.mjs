@@ -2,17 +2,19 @@
 // Only threads and meetings with people outside the company are kept. Internal-only mail, machine mail and
 // anything under a privacy rule are skipped and never stored.
 import * as db from "./db.mjs";
-import { connTool, connections, describeTool } from "./tools.mjs";
-import { ours } from "./connect.mjs";
+import * as google from "./google.mjs";
+import { NOTES } from "./notes.mjs";
+import { lanes, LIMITS } from "./tools.mjs";
+import { ours, keyOf } from "./connect.mjs";
 import { personForEmail, step } from "./records.mjs";
 import { privacyRules } from "./privacy.mjs";
-import { low, clip, domainOf, parseAddress, parseAddressList, isRobot, isBounce, newText, stripHtml, findArray, pickKey, emailsIn, daysAgo } from "./util.mjs";
+import { low, clip, domainOf, parseAddress, parseAddressList, isRobot, isBounce, newText, stripHtml, emailsIn, daysAgo } from "./util.mjs";
 
 const GMAIL_SKIP = "-category:promotions -category:social -category:updates -category:forums -in:chats -in:spam -in:trash";
 const epoch = (d) => Math.floor(new Date(d).getTime() / 1000);
 
 export async function context() {
-  return { isUs: await ours(), isPrivate: await privacyRules(), rate: Number((await db.settings()).conn_rate) || 0 };
+  return { isUs: await ours(), isPrivate: await privacyRules() };
 }
 const outside = (list, ctx) => list.filter((p) => p && !ctx.isUs(p.email) && !isRobot(p.email));
 
@@ -46,47 +48,57 @@ async function addActivity(row) {
 }
 
 // ---------- Gmail ----------
-function gmailMessage(m) {
-  const headers = Object.fromEntries(((m.payload?.headers) || []).map((h) => [low(h.name), h.value]));
-  const from = parseAddress(m.sender || m.from || headers.from);
-  const to = parseAddressList(m.to || headers.to), cc = parseAddressList(m.cc || headers.cc);
-  const ts = m.messageTimestamp || m.internalDate || headers.date || m.date;
-  const at = /^\d{10,13}$/.test(String(ts)) ? new Date(Number(ts) * (String(ts).length <= 10 ? 1000 : 1)) : new Date(ts);
-  const text = m.messageText || m.message_text || m.preview?.body || m.snippet || "";
-  return { id: m.messageId || m.id, thread: m.threadId || m.thread_id, from, to, cc, at, subject: m.subject || m.preview?.subject || headers.subject || "",
-    body: /<\w+[^>]*>/.test(text) ? stripHtml(text) : text, labels: m.labelIds || m.label_ids || [], list: !!(headers["list-unsubscribe"] || headers["list-id"]) };
+function gmailHeaders(m) {
+  const h = Object.fromEntries((m.payload?.headers || []).map((x) => [low(x.name), x.value]));
+  return { id: m.id, thread: m.threadId, mid: h["message-id"] || null, from: parseAddress(h.from), to: parseAddressList(h.to), cc: parseAddressList(h.cc), at: new Date(Number(m.internalDate) || h.date),
+    subject: h.subject || "", labels: m.labelIds || [], list: !!(h["list-unsubscribe"] || h["list-id"]) };
 }
-// Read one window of one mailbox, newest first. Returns { seen, kept, calls, more, oldest }.
-// more: the read stopped at `max` with pages left; `oldest` is the time of the oldest message it saw, so the
-// caller can read the rest of the window (after … oldest) later.
-export async function gmailWindow(c, { after, before, max = 500, run_id, ctx, key }) {
-  let token, seen = 0, kept = 0, calls = 0, oldest = null;
+// The text of a message: its plain part, else its HTML part as text. Attachments are not read.
+export function gmailText(m) {
+  const found = { "text/plain": "", "text/html": "" };
+  const walk = (p) => { if (!p) return; if (p.mimeType in found && p.body?.data && !p.filename) found[p.mimeType] ||= Buffer.from(p.body.data, "base64url").toString("utf8"); for (const x of p.parts || []) walk(x); };
+  walk(m.payload);
+  return found["text/plain"].trim() || stripHtml(found["text/html"]) || stripHtml(m.snippet || "");
+}
+// Read one window of one mailbox, newest first. Returns { seen, kept, more, oldest }.
+// First the headers (who wrote to whom); the text is fetched only for mail that is kept, so internal, private and
+// machine mail is never downloaded. more: the read stopped at `max` with pages left; `oldest` is the time of the
+// oldest message it saw, so the caller can read the rest of the window (after … oldest) later.
+export async function gmailWindow(c, { after, before, max = 500, run_id, ctx }) {
+  let next = null, seen = 0, kept = 0, oldest = null;
   const me = low(c.account_email || "");
+  const q = `after:${epoch(after)}${before ? ` before:${epoch(before)}` : ""} ${GMAIL_SKIP}`;
   do {
-    const q = `after:${epoch(after)}${before ? ` before:${epoch(before)}` : ""} ${GMAIL_SKIP}`;
-    const d = await connTool("gmail:GMAIL_FETCH_EMAILS", { user_id: "me", query: q, max_results: 50, verbose: true, include_payload: false, ...(token ? { page_token: token } : {}) }, c.conn_id, key ? `${key}-${calls}` : undefined);
-    calls++;
-    const msgs = findArray(d, ["messages"]) || [];
-    token = d?.nextPageToken || d?.next_page_token || null;
-    for (const raw of msgs) {
+    const page = await google.gmail.list(c, q, next);
+    next = page.next;
+    const had = new Map((await db.all(`SELECT ext_id, at FROM activities WHERE kind = 'email' AND ext_id = ANY(?::text[])`, page.ids)).map((r) => [r.ext_id, r.at]));
+    const heads = new Map();
+    await lanes(page.ids.filter((id) => !had.has(id)), 5, async (id) => {
+      try { heads.set(id, gmailHeaders(await google.gmail.headers(c, id))); } catch (e) { if (e.status !== 404) throw e; } // deleted meanwhile
+    });
+    for (const id of page.ids) {
       seen++;
-      const m = gmailMessage(raw);
-      if (!m.id || !m.from || Number.isNaN(+m.at)) continue;
-      if (!oldest || m.at < oldest) oldest = m.at;
-      if (isBounce(m.from.email, m.subject)) { await bounce(m, ctx, run_id); continue; }
+      const m = heads.get(id), at = m?.at || (had.has(id) && new Date(had.get(id)));
+      if (!at || Number.isNaN(+at)) continue;
+      if (!oldest || at < oldest) oldest = at;
+      if (!m?.from) continue;
+      const text = async () => { try { return gmailText(await google.gmail.message(c, id)); } catch (e) { if (e.status === 404) return null; throw e; } };
+      if (isBounce(m.from.email, m.subject)) { await bounce({ ...m, body: (await text()) || "" }, ctx, run_id); continue; }
       if (m.list || isRobot(m.from.email)) continue;
       const out = m.from.email === me || m.labels.includes("SENT") || ctx.isUs(m.from.email);
       const parts = [m.from, ...m.to, ...m.cc];
-      const l = await link(out ? [...m.to, ...m.cc] : [m.from, ...m.to, ...m.cc], ctx, run_id);
+      // The same message in the mailbox of a colleague is on the timeline already.
+      if (m.mid && (await db.one(`SELECT 1 AS x FROM activities WHERE meta->>'mid' = ? LIMIT 1`, m.mid))) continue;
+      const l = await link(out ? [...m.to, ...m.cc] : parts, ctx, run_id);
       if (!l || l === PRIVATE) continue;
-      const id = await addActivity({ kind: "email", ext_id: m.id, thread_id: m.thread, member_id: c.member_id, connection_id: c.id, ...l, at: m.at, direction: out ? "out" : "in",
-        subject: m.subject, body: clip(newText(m.body), 8000), participants: parts.map((p) => ({ email: p.email, name: p.name })), run_id });
-      if (id) kept++;
+      const body = await text();
+      if (body === null) continue;
+      if (await addActivity({ kind: "email", ext_id: m.id, thread_id: m.thread, member_id: c.member_id, connection_id: c.id, ...l, at: m.at, direction: out ? "out" : "in",
+        subject: m.subject, body: clip(newText(body), 8000), participants: parts.map((p) => ({ email: p.email, name: p.name })), meta: { mid: m.mid }, run_id })) kept++;
     }
     if (seen >= max) break;
-  } while (token);
-  await db.spend({ run_id, what: "capture mail", credits: calls * ctx.rate, floor: true });
-  return { seen, kept, calls, more: !!token, oldest };
+  } while (next);
+  return { seen, kept, more: !!next, oldest };
 }
 // A bounce that says the person left is a signal on that person.
 async function bounce(m, ctx, run_id) {
@@ -108,14 +120,13 @@ async function dropMeeting(id) {
   await db.run(`DELETE FROM work_items WHERE job = 'meeting_prep' AND tbl = 'activities' AND rec_id = ? AND status <> 'done'`, id);
   await db.run(`DELETE FROM activities WHERE id = ? AND kind = 'meeting'`, id);
 }
-export async function calendarWindow(c, { from, to, run_id, ctx, key }) {
-  let token, kept = 0, calls = 0, removed = 0, complete = true;
+export async function calendarWindow(c, { from, to, run_id, ctx }) {
+  let next = null, kept = 0, removed = 0, complete = true;
   const seen = new Set();
   do {
-    const d = await connTool("googlecalendar:GOOGLECALENDAR_EVENTS_LIST", { calendarId: "primary", timeMin: new Date(from).toISOString(), timeMax: new Date(to).toISOString(), singleEvents: true, orderBy: "startTime", maxResults: 250, ...(token ? { pageToken: token } : {}) }, c.conn_id, key ? `${key}-${calls}` : undefined);
-    calls++;
-    token = d?.nextPageToken || null;
-    const items = findArray(d, ["items", "events"]);
+    const d = await google.events(c, { from, to, next });
+    next = d.nextPageToken || null;
+    const items = d.items;
     if (!Array.isArray(items)) complete = false; // an answer with no list of events says nothing about what was cancelled
     for (const e of items || []) {
       const start = e.start?.dateTime || e.start?.date;
@@ -135,7 +146,7 @@ export async function calendarWindow(c, { from, to, run_id, ctx, key }) {
       }
       if (await addActivity({ kind: "meeting", ext_id: e.id, member_id: c.member_id, connection_id: c.id, ...l, at: start, subject: e.summary || "Meeting", body: clip(stripHtml(e.description || ""), 3000), participants: parts, meta, run_id })) kept++;
     }
-  } while (token);
+  } while (next);
   // The whole window was read: an upcoming meeting of this calendar that is stored and is not in it any more
   // was cancelled or deleted. Past meetings stay: they were held.
   if (complete) {
@@ -144,47 +155,10 @@ export async function calendarWindow(c, { from, to, run_id, ctx, key }) {
       if (!seen.has(String(m.ext_id))) { await dropMeeting(m.id); removed++; }
     }
   }
-  await db.spend({ run_id, what: "capture calendar", credits: calls * ctx.rate, floor: true });
-  return { kept, calls, removed };
+  return { kept, removed };
 }
 
-// ---------- Meeting notes (Granola, Fireflies, Fathom) ----------
-// These tools have no fixed answer shape, so the reader looks for ids, titles, dates and text by key name.
-const NOTES = {
-  granola_mcp: { list: "granola_mcp:GRANOLA_MCP_LIST_MEETINGS", listIn: (since) => ({ from_date: since.toISOString().slice(0, 10), limit: 50 }),
-    text: "granola_mcp:GRANOLA_MCP_GET_MEETING_TRANSCRIPT", textIn: (id) => ({ meeting_id: id, max_chars: 60000 }) },
-  fireflies: { list: "fireflies:FIREFLIES_GET_TRANSCRIPTS", listIn: (since) => ({ from_date: since.toISOString(), limit: 25, include_summary: true, include_sentences: true, include_meeting_attendees: true }) },
-};
-// How to ask the list tool for more than one page. The names come from the tool's own input schema, read once.
-const PAGE_KEYS = { offset: ["skip", "offset"], page: ["page", "page_number"], cursor: ["cursor", "page_token", "pageToken", "next_token", "starting_after"], before: ["to_date", "end_date", "before", "until", "date_to", "toDate"], from: ["from_date", "start_date", "since", "after", "date_from", "fromDate"] };
-async function paging(T) {
-  if (T.paging) return T.paging;
-  let props = {};
-  try { props = (await describeTool(T.list))?.inputSchema?.properties || {}; } catch {}
-  const has = (names) => names.find((n) => n in props) || null;
-  return (T.paging = Object.fromEntries(Object.entries(PAGE_KEYS).map(([k, names]) => [k, has(names)])));
-}
-async function notesTools(toolkit) {
-  if (NOTES[toolkit]) return NOTES[toolkit];
-  const r = await connections().tools({ toolkit, limit: 100 });
-  const tools = (r.tools || []).filter((t) => t.sideEffect === "read");
-  const list = tools.find((t) => /LIST.*(MEETING|CALL|RECORDING|TRANSCRIPT)/i.test(t.name));
-  const text = tools.find((t) => /(GET|FETCH).*TRANSCRIPT/i.test(t.name));
-  if (!list) throw new Error(`No tool that lists meetings was found for ${toolkit}.`);
-  return (NOTES[toolkit] = { list: list.id, listIn: () => ({}), text: text?.id, textIn: (id) => ({ id, meeting_id: id, recording_id: id }) });
-}
-function transcriptText(o) {
-  const sentences = findArray(o, ["sentences", "transcript", "segments", "utterances", "chunks"]);
-  if (Array.isArray(sentences) && sentences.length && typeof sentences[0] === "object") {
-    const line = (s) => { const who = pickKey(s, ["speaker_name", "speaker", "name", "source"]); const t = pickKey(s, ["text", "content", "raw_text", "sentence"]); return t ? `${who && typeof who === "string" ? `${who}: ` : ""}${t}` : ""; };
-    const t = sentences.map(line).filter(Boolean).join("\n");
-    if (t.length > 80) return t;
-  }
-  let best = "";
-  const walk = (v, d = 0) => { if (typeof v === "string") { if (v.length > best.length) best = v; } else if (v && typeof v === "object" && d < 6) for (const x of Object.values(v)) walk(x, d + 1); };
-  walk(o);
-  return best;
-}
+// ---------- Meeting notes (Fireflies, Fathom, Granola) ----------
 // Is this transcript the calendar meeting `m`? A meeting that is only near in time is not enough: an internal or
 // private call next to a customer meeting must not land on that customer's timeline.
 const STOP = new Set(["meeting", "call", "sync", "with", "and", "the", "for", "notes", "intro", "zoom", "weekly", "catch"]);
@@ -200,63 +174,32 @@ function sameMeeting(m, at, title, near) {
   const close = (x) => Math.abs(+new Date(x.at) - t) <= 10 * 60e3;
   return close(m) && near.filter(close).length === 1;
 }
-const nextCursor = (d) => pickKey(d || {}, ["next_cursor", "nextCursor", "next_page_token", "nextPageToken", "next_token", "cursor"]) || pickKey(d?.pagination || d?.meta || {}, ["next_cursor", "nextCursor", "next_page_token", "cursor"]);
-// Returns { kept, calls, complete, upto }. complete = false: the list had more than could be read (the tool gives
-// no way to go on, or the pass hit its page limit). upto = when the notes are in oldest-first order, the time the
-// pass got to, so the next pass can go on from there.
-export async function notesWindow(c, { since, run_id, ctx, key, maxPages = 20, resume = null }) {
-  const T = await notesTools(c.toolkit);
-  const P = await paging(T);
-  const first = T.listIn(new Date(since));
-  const size = Number(pickKey(first, ["limit", "page_size", "per_page", "max_results"])) || 0;
-  const stamp = (d) => (String(first[P.from] || "").length === 10 ? new Date(d).toISOString().slice(0, 10) : new Date(d).toISOString());
-  // resume: the request an earlier pass stopped at (its page limit). The read goes on from there.
-  let input = resume || first, kept = 0, calls = 0, read = resume && P.offset ? Number(resume[P.offset]) || 0 : 0, page = 0, complete = true, upto = null, left = null;
-  for (;;) {
-    const d = await connTool(T.list, input, c.conn_id, key ? `${key}-list${page ? `-${page}` : ""}` : undefined);
-    calls++; page++;
-    const items = (Array.isArray(d) ? d : findArray(d, ["meetings", "transcripts", "notes", "items", "data", "results"])) || [];
-    const times = [];
-    for (const m of items) {
-      const id = pickKey(m, ["id", "meeting_id", "note_id", "recording_id", "uuid"]);
-      const when = pickKey(m, ["date", "start_time", "started_at", "created_at", "start", "dateString", "recording_start_time"]);
-      const at = /^\d{10,13}$/.test(String(when)) ? new Date(Number(when) * (String(when).length <= 10 ? 1000 : 1)) : new Date(when);
-      if (!id || Number.isNaN(+at)) continue;
-      times.push(+at);
-      const ext = `${c.toolkit}:${id}`;
+// Returns { kept, complete, next }. complete = false: the pass hit its page limit; next = where a later pass goes on.
+export async function notesWindow(c, { since, run_id, ctx, maxPages = 20, resume = null }) {
+  const T = NOTES[c.toolkit], key = keyOf(c);
+  let at = resume || { since: new Date(since).toISOString(), cursor: null }, kept = 0;
+  for (let page = 0; ; page++) {
+    if (page >= maxPages) return { kept, complete: false, next: at };
+    const d = await T.page(key, at);
+    for (const m of d.items) {
+      if (!m.id || Number.isNaN(+m.at)) continue;
+      const ext = `${c.toolkit}:${m.id}`;
       if (await db.one(`SELECT 1 AS x FROM activities WHERE kind = 'transcript' AND ext_id = ?`, ext)) continue;
-      const parts = emailsIn(m).map((email) => ({ email, name: "" }));
-      const l = await link(parts, ctx, run_id);
+      m.people ??= await T.who(key, m);
+      const l = await link(m.people, ctx, run_id);
       if (l === PRIVATE) continue; // not stored, and its text is not even fetched
-      const title = pickKey(m, ["title", "name", "topic"]);
-      const near = await db.all(`SELECT id, company_id, person_id, participants, subject, at, meta FROM activities WHERE kind = 'meeting' AND member_id = ? AND at BETWEEN ?::timestamptz - interval '3 hours' AND ?::timestamptz + interval '3 hours' ORDER BY ABS(EXTRACT(EPOCH FROM (at - ?::timestamptz)))`, c.member_id, at, at, at);
-      const mtg = near.find((x) => sameMeeting(x, at, title, near)) || null;
+      const near = await db.all(`SELECT id, company_id, person_id, participants, subject, at, meta FROM activities WHERE kind = 'meeting' AND member_id = ? AND at BETWEEN ?::timestamptz - interval '3 hours' AND ?::timestamptz + interval '3 hours' ORDER BY ABS(EXTRACT(EPOCH FROM (at - ?::timestamptz)))`, c.member_id, m.at, m.at, m.at);
+      const mtg = near.find((x) => sameMeeting(x, m.at, m.title, near)) || null;
       const to = l || (mtg ? { company_id: mtg.company_id, person_id: mtg.person_id } : null);
       if (!to) continue;
-      let text = transcriptText(m);
-      if (text.length < 200 && T.text) { text = transcriptText(await connTool(T.text, T.textIn(id), c.conn_id, key ? `${key}-${id}` : undefined)); calls++; }
+      const { text } = await T.detail(key, m);
       if (text.length < 80) continue;
-      if (await addActivity({ kind: "transcript", ext_id: ext, member_id: c.member_id, connection_id: c.id, company_id: to.company_id, person_id: to.person_id, at, subject: title || "Meeting notes",
-        body: clip(text, 60000), participants: parts.length ? parts : mtg?.participants || [], meta: { source: c.toolkit, meeting_activity: mtg?.id || null }, run_id })) kept++;
+      if (await addActivity({ kind: "transcript", ext_id: ext, member_id: c.member_id, connection_id: c.id, company_id: to.company_id, person_id: to.person_id, at: m.at, subject: m.title || "Meeting notes",
+        body: clip(text, 60000), participants: m.people.length ? m.people : mtg?.participants || [], meta: { source: c.toolkit, meeting_activity: mtg?.id || null }, run_id })) kept++;
     }
-    read += items.length;
-    // Is there a next page, and how is it asked for?
-    const cursor = nextCursor(d);
-    const full = !!size && items.length >= size;
-    if (!items.length || (!full && !(cursor && P.cursor))) break;
-    const lo = Math.min(...times), hi = Math.max(...times), newestFirst = times.length > 1 && times[0] > times[times.length - 1];
-    let next = null;
-    if (cursor && P.cursor && cursor !== input[P.cursor]) next = { ...input, [P.cursor]: cursor };
-    else if (P.offset) next = { ...input, [P.offset]: read };
-    else if (P.page) next = { ...input, [P.page]: (Number(input[P.page]) || 1) + 1 };
-    else if (times.length && newestFirst && P.before && stamp(lo) !== input[P.before]) next = { ...input, [P.before]: stamp(lo) };
-    else if (times.length && !newestFirst && P.from && stamp(hi) !== input[P.from]) { next = { ...input, [P.from]: stamp(hi) }; upto = new Date(hi); }
-    if (!next || page >= maxPages) { complete = false; left = next; break; }
-    input = next;
+    if (d.next == null || !d.items.length) return { kept, complete: true, next: null };
+    at = { ...at, cursor: d.next };
   }
-  await db.spend({ run_id, what: "capture meeting notes", credits: calls * ctx.rate, floor: true });
-  // next: where a later pass goes on (null when the tool gives no way to ask for the next page).
-  return { kept, calls, complete, upto, next: left };
 }
 
 // ---------- all connections ----------
@@ -271,12 +214,11 @@ export async function captureAll({ run_id = null, note = () => {} } = {}) {
   for (const c of await db.all(`SELECT * FROM connections WHERE status = 'active' AND kind IN ('mail','calendar','notes') ORDER BY id`)) {
     const started = new Date();
     const since = c.last_sync ? new Date(new Date(c.last_sync) - 3600e3) : daysAgo(14);
-    const key = `cap-${c.id}-${Math.floor(Date.now() / 600e3)}`;
     try {
       let last_sync = started, last_error = null, cursor = c.cursor || {};
       if (c.toolkit === "gmail") {
         let backlog = Array.isArray(cursor.mail_backlog) ? [...cursor.mail_backlog] : [];
-        const r = await gmailWindow(c, { after: since, max: MAIL_PASS, run_id, ctx, key });
+        const r = await gmailWindow(c, { after: since, max: MAIL_PASS, run_id, ctx });
         out.mail += r.kept;
         if (r.more && r.oldest) backlog.unshift({ after: since.toISOString(), before: new Date(+r.oldest + 1000).toISOString() });
         // More mail, and no time to go on from: the window is not read, so it is read again next time.
@@ -284,7 +226,7 @@ export async function captureAll({ run_id = null, note = () => {} } = {}) {
         // Go on with what earlier passes left, newest window first.
         for (let i = 0; i < BACKLOG_PASSES && backlog.length; i++) {
           const w = backlog[0];
-          const b = await gmailWindow(c, { after: new Date(w.after), before: new Date(w.before), max: MAIL_PASS, run_id, ctx, key: `${key}-b${i}` });
+          const b = await gmailWindow(c, { after: new Date(w.after), before: new Date(w.before), max: MAIL_PASS, run_id, ctx });
           out.mail += b.kept;
           // No progress (a full pass inside one second): step over that second so the read always ends.
           const before = b.more && b.oldest ? new Date(Math.min(+b.oldest + 1000, +new Date(w.before) - 1000)) : null;
@@ -293,43 +235,37 @@ export async function captureAll({ run_id = null, note = () => {} } = {}) {
         }
         cursor = { ...cursor, mail_backlog: backlog };
       } else if (c.toolkit === "googlecalendar") {
-        const r = await calendarWindow(c, { from: c.last_sync ? daysAgo(2) : daysAgo(30), to: new Date(Date.now() + 21 * 864e5), run_id, ctx, key });
+        const r = await calendarWindow(c, { from: c.last_sync ? daysAgo(2) : daysAgo(30), to: new Date(Date.now() + 21 * 864e5), run_id, ctx });
         out.meetings += r.kept; out.removed += r.removed;
       } else {
         // Older pages that earlier passes did not get to are kept on the connection and read first.
         const pending = Array.isArray(cursor.notes_backlog) ? [...cursor.notes_backlog] : [];
         if (pending.length) {
           const w = pending.shift();
-          try { const b = await notesWindow(c, { since, resume: w, run_id, ctx, key: `${key}-b` }); out.notes += b.kept; if (!b.complete && b.next) pending.unshift(b.next); }
-          catch (e) { last_error = `Could not go on with older meeting notes: ${String(e.message).slice(0, 160)}`; }
+          try { const b = await notesWindow(c, { since, resume: w, run_id, ctx }); out.notes += b.kept; if (!b.complete && b.next) pending.unshift(b.next); }
+          catch (e) { if (e.code === "SIGNED_OUT") throw e; pending.unshift(w); last_error = `Could not go on with older meeting notes: ${String(e.message).slice(0, 160)}`; }
         }
-        const r = await notesWindow(c, { since, run_id, ctx, key });
+        const r = await notesWindow(c, { since, run_id, ctx });
         out.notes += r.kept;
-        if (!r.complete && r.next) pending.push(r.next); // the window is saved, so the time may move on
-        else if (!r.complete) {
-          // The tool gives no way to ask for the rest: stay where the read got to, and say so on the connection.
-          last_sync = r.upto || c.last_sync || null;
-          last_error = r.upto ? null : "There are more meeting notes than one pass could read. The newest ones are in; older ones in this window are not.";
-        }
+        if (!r.complete) pending.push(r.next); // the rest of the window is saved, so the time may move on
         cursor = { ...cursor, notes_backlog: pending };
       }
       await db.update("connections", c.id, { last_sync, last_error, cursor });
     } catch (e) {
       out.errors.push(`${c.name}: ${e.message}`);
-      await db.update("connections", c.id, { last_error: String(e.message).slice(0, 300) });
+      await db.update("connections", c.id, { last_error: String(e.message).slice(0, 300), ...(e.code === "SIGNED_OUT" && { status: "expired" }) });
     }
     note(`${out.mail} emails · ${out.meetings} meetings · ${out.notes} notes`);
   }
   if (run_id) await step(run_id, `Read ${out.mail} new emails, ${out.meetings} meetings and ${out.notes} meeting notes${out.removed ? `; ${out.removed} cancelled meetings removed` : ""}${out.errors.length ? ` (${out.errors.length} connection errors)` : ""}`);
   return out;
 }
-// Estimate before reading the past: one tool call per 50 messages, one LLM read per company.
+// Estimate before reading the past. Gmail lets one person read the headers of about 270 messages a minute.
 export async function backfillEstimate(months) {
-  const s = await db.settings();
   const boxes = await db.count(`SELECT COUNT(*)::int AS n FROM connections WHERE status = 'active' AND toolkit = 'gmail'`);
-  const perBoxCalls = months * 12; // about 600 kept threads' worth of pages a month is a high estimate
-  return { mailboxes: boxes, months, max_messages: boxes * months * 600, capture_credits: +(boxes * perBoxCalls * (Number(s.conn_rate) || 0)).toFixed(1),
-    organize_note: "Reading what was captured costs about 0.5 to 1.5 credits a company (measured after the first run)." };
+  const max = boxes * months * 600;
+  return { mailboxes: boxes, months, max_messages: max, max_minutes: Math.ceil((months * 600) / 150), limit_usd: LIMITS.backfill,
+    note: `Downloading is free. Reading costs about $0.002 for a company with mail and $0.05 for one with meeting transcripts, and stops at $${LIMITS.backfill}; the hourly read goes on with what is left.` };
 }
 // Read the past, newest month first, so the first brief can come before the whole year is in.
 export async function backfill({ months = 12, max = 600, run_id = null, note = () => {} } = {}) {
@@ -340,18 +276,17 @@ export async function backfill({ months = 12, max = 600, run_id = null, note = (
   const boxes = await db.all(`SELECT * FROM connections WHERE status = 'active' AND kind IN ('mail','calendar','notes') ORDER BY id`);
   for (const c of boxes) {
     try {
-      if (c.toolkit === "googlecalendar") out.meetings += (await calendarWindow(c, { from: daysAgo(months * 30.5), to: new Date(Date.now() + 30 * 864e5), run_id, ctx, key: `bf-${c.id}-cal-r${run_id}` })).kept;
+      if (c.toolkit === "googlecalendar") out.meetings += (await calendarWindow(c, { from: daysAgo(months * 30.5), to: new Date(Date.now() + 30 * 864e5), run_id, ctx })).kept;
       else if (c.toolkit !== "gmail") {
-        const r = await notesWindow(c, { since: daysAgo(months * 30.5), run_id, ctx, key: `bf-${c.id}-notes-r${run_id}`, maxPages: 60 });
+        const r = await notesWindow(c, { since: daysAgo(months * 30.5), run_id, ctx, maxPages: 60 });
         out.notes += r.kept;
-        if (!r.complete && r.next) { later.set(c.id, { ...(later.get(c.id) || {}), notes: [r.next] }); out.cut++; }
-        else if (!r.complete) { open.add(c.id); out.errors.push(`${c.name}: more meeting notes than one pass could read`); }
+        if (!r.complete) { later.set(c.id, { ...(later.get(c.id) || {}), notes: [r.next] }); out.cut++; }
       }
     } catch (e) { open.add(c.id); out.errors.push(`${c.name}: ${e.message}`); }
   }
   for (let m = 0; m < months; m++) {
     for (const c of boxes.filter((x) => x.toolkit === "gmail")) {
-      try { const r = await gmailWindow(c, { after: daysAgo((m + 1) * 30.5), before: m ? daysAgo(m * 30.5) : null, max, run_id, ctx, key: `bf-${c.id}-m${m}-r${run_id}` }); out.mail += r.kept;
+      try { const r = await gmailWindow(c, { after: daysAgo((m + 1) * 30.5), before: m ? daysAgo(m * 30.5) : null, max, run_id, ctx }); out.mail += r.kept;
         if (r.more && r.oldest) { const l = later.get(c.id) || {}; later.set(c.id, { ...l, mail: [...(l.mail || []), { after: daysAgo((m + 1) * 30.5).toISOString(), before: new Date(+r.oldest + 1000).toISOString() }] }); out.cut++; }
         else if (r.more) { open.add(c.id); out.errors.push(`${c.name} month -${m}: more mail than one pass could read`); } }
       catch (e) { open.add(c.id); out.errors.push(`${c.name} month -${m}: ${e.message}`); }

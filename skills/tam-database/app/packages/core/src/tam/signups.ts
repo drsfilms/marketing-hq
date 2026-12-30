@@ -1,10 +1,9 @@
 import { sql, type Kysely } from "kysely";
-import type { Graphed } from "@graphed-inc/sdk";
 import type { Database } from "../db/types";
-import { companyDomains, hubspotTime, HUBSPOT_SCHEMA } from "./crm-lifecycle";
+import { companyDomains, hubspotTime } from "./crm-lifecycle";
 import { normalizeDomain } from "./normalize";
 import { normalizeLinkedin, setState, DAY } from "./money-titles";
-import { loadHubspotFields, hf, signupField, signupFormId } from "./hubspot";
+import { hf, signupField, signupFormId } from "./hubspot";
 import { isOwnDomain } from "./company";
 
 // Free sign-up form submissions from HubSpot (clients/hubspot.json signup_form_id) + what the product wrote onto the
@@ -114,7 +113,7 @@ type Row = {
   score: string | null; flag: string | null; integ: string | null; dom: string | null; web: string | null; extra: string | null;
 };
 
-/** One warehouse row per (contact, company); folds them into one person with all company domains. */
+/** One row per (contact, company); folds them into one person with all company domains. */
 export function foldRows(rows: Row[]): SignupPerson[] {
   const byId = new Map<string, SignupPerson & { company: Set<string> }>();
   for (const r of rows) {
@@ -132,21 +131,25 @@ export function foldRows(rows: Row[]): SignupPerson[] {
   return [...byId.values()].map(({ company, ...p }) => ({ ...p, domains: signupDomains([...company], p.email) })).filter((p) => p.at > 0);
 }
 
-/** The contact column for a product field (clients/hubspot.json signup_fields), or NULL when it isn't set. */
-function productField(kind: "score" | "flag" | "integration"): string {
-  const { column } = signupField(kind);
-  return column ? hf("contact", column, "ct.") : "NULL";
+/** SQL for a product field (clients/hubspot.json signup_fields), NULL when it isn't set. */
+function productField(kind: "score" | "flag" | "integration") {
+  const { property } = signupField(kind);
+  return sql.raw(property ? hf(property, "ct") : "null::text");
 }
 
-export const SIGNUP_SQL = (): string => `select toString(ct.id) as cid, lower(ct.property_email) as email, ct.property_firstname as first, ct.property_lastname as last,
-    ct.property_jobtitle as title, ct.property_hs_linkedin_url as li, toString(s.at) as at, toString(${productField("score")}) as score,
-    toString(${productField("flag")}) as flag, ${productField("integration")} as integ,
-    c.property_domain as dom, c.property_website as web, ${hf("company", "property_hs_additional_domains", "c.")} as extra
-  from ${HUBSPOT_SCHEMA}.contact ct
-  join (select contact_id, max(timestamp) as at from ${HUBSPOT_SCHEMA}.contact_form_submission where form_id = '${SIGNUP_FORM_ID()}' group by contact_id) s on s.contact_id = ct.id
-  left join (select distinct contact_id, company_id from ${HUBSPOT_SCHEMA}.contact_company) cc on cc.contact_id = ct.id
-  left join ${HUBSPOT_SCHEMA}.company c on c.id = cc.company_id and coalesce(c._fivetran_deleted, false) = false
-  where coalesce(ct._fivetran_deleted, false) = false`;
+/** Everyone who sent the sign-up form, matched by email because a HubSpot submission does not name its contact. */
+async function signupRows(db: DB): Promise<Row[]> {
+  const ct = (name: string) => sql.raw(hf(name, "ct"));
+  const c = (name: string) => sql.raw(hf(name, "c"));
+  return (await sql<Row>`select ct.id as cid, lower(${ct("email")}) as email, ${ct("firstname")} as first, ${ct("lastname")} as last, ${ct("jobtitle")} as title,
+      ${ct("hs_linkedin_url")} as li, to_char(s.at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') as at,
+      ${productField("score")} as score, ${productField("flag")} as flag, ${productField("integration")} as integ,
+      ${c("domain")} as dom, ${c("website")} as web, ${c("hs_additional_domains")} as extra
+    from (select email, max(submitted_at) as at from hs_submission where form_id = ${SIGNUP_FORM_ID()} and email is not null group by email) s
+    join hs_contact ct on lower(${ct("email")}) = s.email
+    left join hs_link l on l.from_type = 'contact' and l.from_id = ct.id
+    left join hs_company c on c.id = l.company_id`.execute(db)).rows;
+}
 
 export interface SignupsReport {
   signupContacts: number; withCompanyDomain: number; matchedAccounts: number; withScore: number; withFlag: number;
@@ -156,19 +159,15 @@ export interface SignupsReport {
 const BATCH = 500;
 const chunks = <T,>(a: T[], n = BATCH): T[][] => Array.from({ length: Math.ceil(a.length / n) }, (_, i) => a.slice(i * n, (i + 1) * n));
 
-export async function syncSignups(db: DB, graphed: Graphed, opts: { dryRun?: boolean; log?: (m: string) => void } = {}): Promise<SignupsReport> {
+export async function syncSignups(db: DB, opts: { dryRun?: boolean; log?: (m: string) => void } = {}): Promise<SignupsReport> {
   const t0 = Date.now();
   const log = opts.log ?? (() => {});
   const out: SignupsReport = { signupContacts: 0, withCompanyDomain: 0, matchedAccounts: 0, withScore: 0, withFlag: 0, contactsUpserted: 0, queuedForGate: 0, cleared: 0, ms: 0 };
-  if (!graphed.isConfigured()) return out;
-
   if (!SIGNUP_FORM_ID()) return out;
-  await loadHubspotFields(graphed);
-  const { results } = await graphed.warehouse.query<Row>(SIGNUP_SQL());
-  const people = foldRows(results);
+  const people = foldRows(await signupRows(db));
   out.signupContacts = people.length;
-  // A near-empty read is an outage, not 6,900 deleted sign-ups; don't wipe the columns on it.
-  if (people.length < 100) { log(`signups: only ${people.length} contacts from the warehouse, leaving the TAM as is`); out.ms = Date.now() - t0; return out; }
+  // Nobody at all means that the sync has not read the sign-ups, not that all of them were deleted.
+  if (!people.length) { log("signups: none are stored, leaving the TAM as is"); out.ms = Date.now() - t0; return out; }
   const withDomain = people.filter((p) => p.domains.length);
   out.withCompanyDomain = withDomain.length;
 

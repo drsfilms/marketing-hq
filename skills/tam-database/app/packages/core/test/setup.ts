@@ -6,4 +6,4 @@ import { setHubspotConfigForTest } from "../src/tam/hubspot";
 
 export const TEST_COMPANY = JSON.parse(readFileSync(new URL("./fixtures/company.json", import.meta.url), "utf8")) as CompanyConfig;
 setCompanyConfigForTest(TEST_COMPANY);
-setHubspotConfigForTest({ schema: "hubspot_test", portal_id: "", signup_form_id: "", min_companies: 100, lifecycle_stages: {} } as never);
+setHubspotConfigForTest({ portal_id: "", signup_form_id: "", min_companies: 100, lifecycle_stages: {} } as never);

@@ -1,10 +1,10 @@
 import { readFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { sql } from "kysely";
-import { Graphed } from "@graphed-inc/sdk";
+import { Services } from "@app/core/services";
 import { destroyDb, getDb } from "@app/core";
 import { refreshWhyNow } from "@app/core/tam/priority";
-import { verifyTopEmails } from "@app/core/tam/email-verify";
+import { findTopEmails, verifyTopEmails } from "@app/core/tam/email-verify";
 import { REPORT_PREFIX, ingestReportDay, parseReport } from "@app/core/tam/factors";
 import { LINKEDIN_BACKFILL_KEY, LINKEDIN_PREFIX, ingestPendingImpressions, parseBackfill, parseImpressionReport } from "@app/core/tam/ad-impressions";
 import { reviewCandidate, runGate } from "@app/core/tam/factors-gate";
@@ -16,14 +16,14 @@ import { refreshAllStores } from "@app/core/tam/store-refresh";
 import { refreshContacts, sweepFounders } from "@app/core/tam/contacts-refresh";
 import { saveSegment } from "@app/core/tam/segments";
 import type { Filters } from "@app/core/tam/query";
-import { storageConfigured, uploadText } from "@app/core/storage";
+import { uploadText } from "@app/core/storage";
 
 // Factors.ai → TAM (optional integration).
 //
 //   npm run factors                                   the daily run (also the scheduled job)
 //   npm run factors -- daily --max-journey 20         same, with a smaller journey budget
-//   npm run factors -- upload --file r.json --day 2026-11-02     put a report file in project storage
-//                                                     (under `graphed dev run`; the daily run ingests it)
+//   npm run factors -- upload --file r.json --day 2026-11-02     put a report file in storage
+//                                                     (the daily run ingests it)
 //   npm run factors -- ingest --file r.json --day 2026-11-02     ingest straight into this DATABASE_URL
 //   npm run factors -- backfill --limit 200           queue TAM accounts that the TAM sheet says visited
 //                                                     (Website visit flag) for a first journey sync
@@ -36,12 +36,13 @@ import { storageConfigured, uploadText } from "@app/core/storage";
 //   npm run factors -- prospects --collect hubspot,storeleads,funding [--max 200]   collect now, gate up to --max
 //   npm run factors -- prospects --collect sales-call --dry-run   sales_call source (HubSpot companies we had a recorded sales call with, not in the TAM): counts what would be queued and gated, writes nothing
 //   npm run factors -- store-signals [--max 3000]     growth signals for new Store Leads stores (also in --daily)
-//   npm run factors -- verify-emails [--max N] [--dry-run]   MillionVerifier on Top-account contacts (also in daily)
+//   npm run factors -- verify-emails [--max N] [--dry-run]   check the emails of Top-account contacts (also in daily)
+//   npm run factors -- find-emails [--max N] [--dry-run]     a work email for one buyer or founder of each Top account without one (also in daily)
 //   npm run factors -- why-now                        recompute the stored why-now score (also at the end of daily, prospects --daily, crm)
 //   npm run factors -- store-refresh [--max 20000] [--dry-run]   all ecom stores via Store Leads bulk (also in prospects --daily)
 //   npm run factors -- contacts-refresh [--max 1000] [--dry-run]  monthly "still there?" check + fresh contacts (also in --daily)
 //   npm run factors -- founders [--max 60000] [--dry-run]         founder / owner contacts for $2–10M ecom (also in --daily)
-//   npm run factors -- money-titles [--max 30000]     GetLeads sweep for buyer titles who just started (money-titles.ts, also in --daily)
+//   npm run factors -- money-titles [--max 30000]     buyer titles who just started (money-titles.ts, also in --daily)
 //   npm run factors -- recheck-stores                 one-off: Store Leads stores added before the US/CA + scale rules
 //   npm run factors -- linkedin-upload --file r.json --day 2026-11-09    put a LinkedIn impressions pull in storage
 //   npm run factors -- linkedin-upload --file backfill.json --backfill   the one-off 3-day-chunk backfill file
@@ -80,16 +81,17 @@ export const FACTORS_SEGMENTS: { name: string; description: string; filters: Fil
 async function main() {
   switch (cmd) {
     case "daily": {
-      const r = await runFactorsDaily(db, new Graphed(), { log, maxJourney: values["max-journey"] ? Number(values["max-journey"]) : undefined });
+      const r = await runFactorsDaily(db, new Services(), { log, maxJourney: values["max-journey"] ? Number(values["max-journey"]) : undefined });
       console.log(JSON.stringify(r, null, 2));
       await refreshWhyNow(db, { log }); // visits feed the stored why-now score
-      // New Top accounts → verify their contacts' emails (~$0.00046 each, $5/month cap). Never fails the job.
-      await verifyTopEmails(db, new Graphed(), { log }).catch((e) => log(`email verify failed: ${(e as Error).message}`));
+      // New Top accounts → a work email for one contact ($0.02 when found), then check the ones we have ($0.004 each).
+      // Each has its own $5 a month. Neither fails the job.
+      await findTopEmails(db, new Services(), { log }).catch((e) => log(`email find failed: ${(e as Error).message}`));
+      await verifyTopEmails(db, new Services(), { log }).catch((e) => log(`email verify failed: ${(e as Error).message}`));
       break;
     }
     case "upload": {
       if (!values.file || !values.day) throw new Error("--file and --day are required");
-      if (!storageConfigured()) throw new Error("project storage not configured — run under `graphed dev run`");
       const raw = readFileSync(values.file, "utf8");
       parseReport(raw); // fail before uploading something that isn't a report
       await uploadText(`${REPORT_PREFIX}${values.day}.json`, raw);
@@ -98,7 +100,6 @@ async function main() {
     }
     case "linkedin-upload": {
       if (!values.file || (!values.day && !values.backfill)) throw new Error("--file and --day (or --backfill) are required");
-      if (!storageConfigured()) throw new Error("project storage not configured — run under `graphed dev run`");
       const raw = readFileSync(values.file, "utf8");
       const key = values.backfill ? LINKEDIN_BACKFILL_KEY : `${LINKEDIN_PREFIX}${values.day}.json`;
       const n = values.backfill ? parseBackfill(raw).length + " windows" : parseImpressionReport(raw).length + " companies"; // fail before uploading junk
@@ -128,7 +129,7 @@ async function main() {
       break;
     }
     case "gate":
-      console.log(JSON.stringify(await runGate(db, new Graphed(), { log }), null, 2));
+      console.log(JSON.stringify(await runGate(db, new Services(), { log }), null, 2));
       break;
     case "review": {
       if (!values.domain || values.approve === values.reject) throw new Error("--domain and exactly one of --approve/--reject");
@@ -154,7 +155,7 @@ async function main() {
       break;
     }
     case "prospects": {
-      const graphed = new Graphed();
+      const services = new Services();
       const want = new Set((values.collect ?? "").split(",").filter(Boolean));
       if (values.daily) {
         want.add("funding");
@@ -172,33 +173,44 @@ async function main() {
       }
       if (values["dry-run"]) {
         if (!want.has("sales-call") && !want.has("sales_call")) throw new Error("--dry-run is only for --collect sales-call");
-        console.log(JSON.stringify(await dryRunSalesCalls(graphed, { db, log, limit: values.max ? Number(values.max) : undefined }), null, 2));
+        console.log(JSON.stringify(await dryRunSalesCalls(db, { log, limit: values.max ? Number(values.max) : undefined }), null, 2));
         break;
       }
-      if (want.has("funding")) log(`funding: ${JSON.stringify(await collectFunding(db, graphed, log))}`);
-      if (want.has("storeleads")) log(`storeleads_new: ${await collectStoreLeads(db, { maxPages: values["store-pages"] ? Number(values["store-pages"]) : undefined })} new candidates`);
-      if (want.has("storeleads-resweep")) log(`storeleads_new re-sweep: ${await collectStoreLeads(db, { resweep: true })} new or re-opened candidates`);
-      if (want.has("sales-call") || want.has("sales_call")) log(`sales_call: ${JSON.stringify(await collectSalesCalls(db, graphed, log))}`);
-      if (want.has("hubspot")) log(`hubspot: ${await collectHubspot(db, graphed)} new candidates`);
-      const reports = await runProspects(db, graphed, { max: values.max ? Number(values.max) : undefined, log });
+      // In the daily run each step logs and moves on when it fails, so one source that is down (or has no key) does not
+      // stop the others. A collection someone asked for by name fails loudly.
+      const step = async (name: string, fn: () => Promise<unknown>) => {
+        try { log(`${name}: ${JSON.stringify(await fn())}`); } catch (e) {
+          if (!values.daily) throw e;
+          log(`${name} failed: ${(e as Error).message}`);
+        }
+      };
+      if (want.has("funding")) await step("funding", () => collectFunding(db, services, log));
+      if (want.has("storeleads")) await step("storeleads_new, new candidates", () => collectStoreLeads(db, { maxPages: values["store-pages"] ? Number(values["store-pages"]) : undefined }));
+      if (want.has("storeleads-resweep")) await step("storeleads_new re-sweep, new or re-opened candidates", () => collectStoreLeads(db, { resweep: true }));
+      if (want.has("sales-call") || want.has("sales_call")) await step("sales_call", () => collectSalesCalls(db, log));
+      if (want.has("hubspot")) await step("hubspot, new candidates", () => collectHubspot(db));
+      const reports = await runProspects(db, services, { max: values.max ? Number(values.max) : undefined, log });
       await db.insertInto("app_settings").values({ key: "prospects_last_run", value: JSON.stringify({ at: new Date().toISOString(), reports }) }).onConflict((oc) => oc.column("key").doUpdateSet({ value: JSON.stringify({ at: new Date().toISOString(), reports }), updated_at: new Date() })).execute();
       console.log(JSON.stringify(reports, null, 2));
       if (values.daily) {
-        log(`store signals: ${JSON.stringify(await refreshStoreSignals(db, { log }))}`);
-        log(`money titles: ${JSON.stringify(await sweepMoneyTitles(db, graphed, { log }))}`);
+        await step("store signals", () => refreshStoreSignals(db, { log }));
+        await step("money titles", () => sweepMoneyTitles(db, services, { log }));
         // Every ecom store rechecked in Store Leads (weekly $5–75M or any why-now signal, monthly
         // otherwise; subscription, no per-call cost), contacts re-checked monthly (people who left removed, fresh ones
-        // added) and founders found for $2–10M ecom (GetLeads, ~free). Each step logs and moves on if it fails.
-        const step = async (name: string, fn: () => Promise<unknown>) => { try { log(`${name}: ${JSON.stringify(await fn())}`); } catch (e) { log(`${name} failed: ${(e as Error).message}`); } };
+        // added) and founders found for $2–10M ecom (people lookups, a small monthly allowance each).
         await step("store refresh", () => refreshAllStores(db, { log }));
-        await step("contacts refresh", () => refreshContacts(db, graphed, { log }));
-        await step("founders", () => sweepFounders(db, graphed, { log }));
+        await step("contacts refresh", () => refreshContacts(db, services, { log }));
+        await step("founders", () => sweepFounders(db, services, { log }));
         await refreshWhyNow(db, { log }); // new stores, hires and funding move the stored why-now score
       }
       break;
     }
+    case "find-emails": {
+      console.log(JSON.stringify(await findTopEmails(db, new Services(), { log, max: values.max ? Number(values.max) : undefined, dryRun: values["dry-run"] }), null, 2));
+      break;
+    }
     case "verify-emails": {
-      console.log(JSON.stringify(await verifyTopEmails(db, new Graphed(), { log, max: values.max ? Number(values.max) : undefined, dryRun: values["dry-run"] }), null, 2));
+      console.log(JSON.stringify(await verifyTopEmails(db, new Services(), { log, max: values.max ? Number(values.max) : undefined, dryRun: values["dry-run"] }), null, 2));
       break;
     }
     case "why-now": {
@@ -214,19 +226,19 @@ async function main() {
       break;
     }
     case "contacts-refresh": {
-      console.log(JSON.stringify(await refreshContacts(db, new Graphed(), { maxAccounts: values.max ? Number(values.max) : undefined, staleDays: values["stale-days"] ? Number(values["stale-days"]) : undefined, dryRun: values["dry-run"], log }), null, 2));
+      console.log(JSON.stringify(await refreshContacts(db, new Services(), { maxAccounts: values.max ? Number(values.max) : undefined, staleDays: values["stale-days"] ? Number(values["stale-days"]) : undefined, dryRun: values["dry-run"], log }), null, 2));
       break;
     }
     case "founders": {
-      console.log(JSON.stringify(await sweepFounders(db, new Graphed(), { maxDomains: values.max ? Number(values.max) : undefined, dryRun: values["dry-run"], log }), null, 2));
+      console.log(JSON.stringify(await sweepFounders(db, new Services(), { maxDomains: values.max ? Number(values.max) : undefined, dryRun: values["dry-run"], log }), null, 2));
       break;
     }
     case "money-titles": {
-      console.log(JSON.stringify(await sweepMoneyTitles(db, new Graphed(), { maxDomains: values.max ? Number(values.max) : undefined, staleDays: values["stale-days"] ? Number(values["stale-days"]) : undefined, log }), null, 2));
+      console.log(JSON.stringify(await sweepMoneyTitles(db, new Services(), { maxDomains: values.max ? Number(values.max) : undefined, staleDays: values["stale-days"] ? Number(values["stale-days"]) : undefined, log }), null, 2));
       break;
     }
     case "recheck-stores": {
-      const r = await recheckStoreAdds(db, new Graphed(), log);
+      const r = await recheckStoreAdds(db, new Services(), log);
       console.log(JSON.stringify({ ...r, report: { igCalls: r.report.igCalls, igUsd: r.report.igUsd, notes: r.report.notes } }, null, 2));
       break;
     }
