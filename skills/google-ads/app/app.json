@@ -1,0 +1,14 @@
+{
+  "slug": "google-ads",
+  "name": "Google Ads",
+  "port": 3000,
+  "health": "/api/health",
+  "busy": "/api/busy",
+  "size": "basic",
+  "env": ["DATABASE_URL", "GOOGLE_ADS_CREDENTIALS", "GOOGLE_ADS_DEVELOPER_TOKEN", "GOOGLE_ADS_LOGIN_CUSTOMER_ID"],
+  "required": ["DATABASE_URL"],
+  "vars": { "DAILY_LIMIT_USD": "3", "WRITES_LIVE": "false" },
+  "jobs": [
+    { "name": "google-ads-daily", "command": "node_modules/.bin/tsx packages/core/src/jobs/daily.ts", "cron": "0 8 * * *", "timezone": "America/New_York", "timeoutSeconds": 3600, "retries": 0 }
+  ]
+}
