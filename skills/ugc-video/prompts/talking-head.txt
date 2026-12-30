@@ -10,6 +10,6 @@ Look: raw unpolished UGC, iPhone-native color, mild digital noise in the shadows
 
 Dialogue: "{dialogue}"
 
-The speaker is the woman in [Image1] — {speaker}. Lip-sync to [Audio1] exactly. Do not invent extra words, do not change the read, do not add background music. Mouth timing follows [Audio1]. Keep her looking into the lens for the full {duration} seconds.
+The speaker is the woman in @Image1 — {speaker}. Lip-sync to @Audio1 exactly. Do not invent extra words, do not change the read, do not add background music. Mouth timing follows @Audio1. Keep her looking into the lens for the full {duration} seconds.
 
 Say every word exactly as written in the Dialogue, in order, with no substitutions.

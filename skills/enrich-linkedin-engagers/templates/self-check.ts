@@ -2,19 +2,17 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import { destroyDb, getDb, projectRoot } from "@app/core";
+import { listEngagers, replaceEngagers } from "@app/core/linkedin-engagers";
 import {
-  findWaitingEngagerRun,
-  finishEngagerRun,
-  insertEngagerRun,
-  listEngagers,
-  replaceEngagers,
-} from "@app/core/linkedin-engagers";
-import {
+  BudgetError,
   dedupeEngagers,
   extractPosts,
   fixtureToolRunner,
   influencersFile,
   isUrnUrl,
+  MATCH_TOOL,
+  POSTS_TOOL,
+  readVerifierResult,
   runLinkedinEngagersJob,
   selectDailyPosts,
   type ToolRunner,
@@ -22,11 +20,10 @@ import {
 
 // Copy to packages/jobs/src/linkedin-engagers-self-check.ts.
 // Proves the daily job path without paid tool calls: post window, dedupe,
-// URN skip, Apollo alignment, MillionVerifier, a transactional replace, and
-// resume of a waiting report. Writes synthetic rows (Ada Fixture, Grace
-// Fixture) into whichever database DATABASE_URL points at.
-
-const POSTS_TOOL = "apify:apimaestro~linkedin-profile-posts";
+// URN skip, company skip, Apollo match, Hunter statuses, a transactional
+// replace, and what is kept when the money limit stops a run. Writes synthetic
+// rows (Ada Fixture, Grace Fixture) into whichever database DATABASE_URL
+// points at.
 
 function assert(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(message);
@@ -59,8 +56,6 @@ async function assertPipeline(now: Date): Promise<number> {
       calls.push(`${tool} ${JSON.stringify(input)}`);
       return tools.run(tool, input, options);
     },
-    get: (runId) => tools.get(runId),
-    downloadText: (runId) => tools.downloadText(runId),
   };
   const posts = extractPosts(await tools.run(POSTS_TOOL, {}));
   const daily = selectDailyPosts(posts, now);
@@ -95,7 +90,6 @@ async function assertPipeline(now: Date): Promise<number> {
     influencersPath,
     now,
   });
-  assert(result.resumed === false, "fresh run resumed a waiting row");
   const run = result.runs[0];
   assert(run?.status === "succeeded", `run failed: ${run?.lastError ?? "missing"}`);
   assert(run.engagers === 3, `engagers ${run.engagers}`);
@@ -105,7 +99,7 @@ async function assertPipeline(now: Date): Promise<number> {
   assert(run.skippedUrn === 1, `skippedUrn ${run.skippedUrn}`);
   assert(run.excluded === 0, `excluded ${run.excluded}`);
   assert(
-    calls.some((call) => call.includes('"postIds":["1001"]')),
+    calls.some((call) => call.includes("post_comments") && call.includes("1001")),
     "comments were not scraped for the in-window post",
   );
   assert(
@@ -113,8 +107,8 @@ async function assertPipeline(now: Date): Promise<number> {
     `scraped a post outside the daily window: ${calls.join("\n")}`,
   );
   assert(
-    calls.filter((call) => call.startsWith("apollo:people.email")).length === 1,
-    "email reveal should run only for the Apollo miss",
+    calls.filter((call) => call.startsWith(MATCH_TOOL)).length === 2,
+    "Apollo should be asked once per person with a real profile URL",
   );
 
   const people = await listEngagers(run.runId);
@@ -160,54 +154,44 @@ async function assertReplaceRollsBack(runId: number): Promise<void> {
   assert(people.length === 3, `expected the original 3 people, found ${people.length}`);
 }
 
-async function assertResume(now: Date): Promise<void> {
-  const runId = await insertEngagerRun({
-    sourceUrl: "https://www.linkedin.com/in/resume-fixture",
-    sourceKind: "profile",
-    slug: `selfcheck-resume-${now.getTime()}`,
-    crmEnabled: false,
-  });
-  await replaceEngagers(runId, [
-    {
-      fullName: "Ada Fixture",
-      linkedinUrl: "https://www.linkedin.com/in/ada-fixture",
-      engagementType: "comment",
-      email: "ada.fixture@example.com",
-    },
-  ]);
-  await finishEngagerRun(runId, {
-    status: "waiting",
-    millionverifierRunId: "trn_selfcheck",
-    engagers: 1,
-    emails: 1,
-  });
-  let toolRuns = 0;
-  const tools = fixtureToolRunner(now);
-  const wrapped: ToolRunner = {
-    run: async (tool, input, options) => {
-      toolRuns += 1;
-      return tools.run(tool, input, options);
-    },
-    get: (runIdToGet) => tools.get(runIdToGet),
-    downloadText: (runIdToDownload) => tools.downloadText(runIdToDownload),
-  };
+function assertVerifierStatuses(): void {
+  const read = (status: string) => readVerifierResult({ data: { status } });
+  assert(read("valid") === "ok", "valid should be ok");
+  assert(read("accept_all") === "catch_all", "accept_all should be catch_all");
+  assert(read("webmail") === "webmail", "webmail should stay webmail");
+  assert(readVerifierResult({}) === "unknown", "no status should be unknown");
+}
+
+/** The limit is hit after Ada's email was paid for: the run fails, Ada and her email stay. */
+async function assertBudgetStopKeepsPeople(now: Date): Promise<void> {
+  const fixture = fixtureToolRunner(now);
+  let matches = 0;
+  const directory = mkdtempSync(join(tmpdir(), "engagers-"));
+  const influencersPath = join(directory, "influencers.txt");
+  writeFileSync(influencersPath, "fixture-influencer\n");
   const result = await runLinkedinEngagersJob({
-    tools: wrapped,
-    influencersPath: influencersFile(),
+    tools: {
+      run: async (tool, input, options) => {
+        if (tool === MATCH_TOOL && ++matches > 1) throw new BudgetError("limit");
+        return fixture.run(tool, input, options);
+      },
+    },
+    influencersPath,
     now,
   });
-  assert(result.resumed, "waiting run was not resumed");
-  assert(toolRuns === 0, "resume scraped again");
-  assert(result.runs[0]?.runId === runId, "resumed a different run");
-  assert(result.runs[0]?.status === "succeeded", "resume did not finish");
-  assert(result.runs[0]?.verified === 1, "resume did not apply the report");
-  const people = await listEngagers(runId);
-  const resumedPerson = people[0];
-  assert(resumedPerson, "resumed run has no people");
+  const run = result.runs[0];
+  assert(run?.status === "failed", "a run stopped by the limit should be failed");
+  assert(matches === 2, "the run went on after the limit");
+  const people = await listEngagers(run.runId);
+  assert(people.length === 3, `expected 3 people kept, found ${people.length}`);
   assert(
-    resumedPerson.verificationResult === "ok",
-    `verification ${resumedPerson.verificationResult}`,
+    people.some((person) => person.email === "ada.fixture@example.com"),
+    "the email found before the limit was lost",
   );
+  await getDb()
+    .deleteFrom("linkedin_engager_runs")
+    .where("id", "=", run.runId)
+    .execute();
 }
 
 async function cleanup(): Promise<void> {
@@ -216,29 +200,16 @@ async function cleanup(): Promise<void> {
     .deleteFrom("linkedin_engager_runs")
     .where("source_url", "=", "https://www.linkedin.com/in/fixture-influencer")
     .execute();
-  await db
-    .deleteFrom("linkedin_engager_runs")
-    .where("slug", "like", "selfcheck-resume-%")
-    .execute();
 }
 
 async function main(): Promise<void> {
   assertPathResolution();
   const now = new Date();
   await cleanup();
-  const waiting = await findWaitingEngagerRun();
-  if (waiting) {
-    throw new Error(
-      `Refusing to run: ${waiting.slug} is waiting on ${waiting.millionverifierRunId}`,
-    );
-  }
   const runId = await assertPipeline(now);
   await assertReplaceRollsBack(runId);
-  await assertResume(now);
-  await getDb()
-    .deleteFrom("linkedin_engager_runs")
-    .where("slug", "like", "selfcheck-resume-%")
-    .execute();
+  assertVerifierStatuses();
+  await assertBudgetStopKeepsPeople(now);
   console.log(JSON.stringify({ ok: true, runId }));
   await destroyDb();
 }

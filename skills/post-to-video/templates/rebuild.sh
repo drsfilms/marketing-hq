@@ -9,7 +9,9 @@ rm -f __NAME__.tsrct
 for f in assets/fonts/*.ttf; do
   "$T" project import-font --project __NAME__.tsrct --file "$f" >/dev/null 2>&1
 done
-"$T" project import-asset --project __NAME__.tsrct --file assets/graphed-logo-160.png --asset-id graphed-logo --kind image >/dev/null
+if [ -f assets/brand-logo.png ]; then
+  "$T" project import-asset --project __NAME__.tsrct --file assets/brand-logo.png --asset-id brand-logo --kind image >/dev/null
+fi
 for p in assets/sfx/*.wav; do
   n=$(basename "$p" .wav)
   "$T" project import-asset --project __NAME__.tsrct --file "$p" --asset-id "sfx-$n" --kind audio >/dev/null

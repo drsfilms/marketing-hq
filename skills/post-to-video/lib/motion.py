@@ -49,7 +49,18 @@ WRAP_LIMIT = 900
 INK = [0.07, 0.07, 0.08, 1]
 WHITE = [1, 1, 1, 1]
 CLEAR = [0, 0, 0, 0]
-OR = [1.0, 0.467, 0.0, 1]     # Graphed orange #FF7700
+OR = [1.0, 0.467, 0.0, 1]     # orange #FF7700
+BLUE = [0.145, 0.388, 0.922, 1]  # #2563EB, the accent when brand.json has none
+
+# The brand of this video, from .tesseract-work/brand.json (new.sh copies it there). Empty when the user gave none.
+# Keys, all optional: name, accent ("#RRGGBB"), cta (button text), url (footer). The logo is assets/brand-logo.png.
+BRAND = {}
+
+
+def accent():
+    """The brand's accent colour, or a neutral blue."""
+    h = BRAND.get("accent", "").lstrip("#")
+    return [round(int(h[i:i + 2], 16) / 255, 3) for i in (0, 2, 4)] + [1] if len(h) == 6 else BLUE
 
 
 def setup(root, width=1080, height=1350, fonts=None, ink=None):
@@ -57,6 +68,10 @@ def setup(root, width=1080, height=1350, fonts=None, ink=None):
     global ROOT, W, H, INK
     ROOT, W, H = root, width, height
     if ink: INK = ink
+    BRAND.clear()
+    f = os.path.join(root, ".tesseract-work", "brand.json")
+    if os.path.exists(f):
+        BRAND.update(json.load(open(f)))
     FONTS.clear()
     for k, (fam, sty, fn) in {**FONT_FILES, **(fonts or {})}.items():
         FONTS[k] = (fam, sty, os.path.join(root, "assets/fonts", fn))
@@ -365,11 +380,20 @@ def tokens_line(name, toks, x, y, size=24, font="mono"):
 
 
 def logo_lockup(x, y, tile=64, tile_color=None, word_color=None, font="head"):
-    """Graphed tile + mark + wordmark. Needs asset id 'graphed-logo' (rebuild.sh imports it)."""
-    tile_r = rect("Logo tile", x, y, tile, tile, tile_color or INK, r=tile * 0.24)
-    mark = image("Graphed mark", "graphed-logo", x + tile / 2, y + tile / 2, 160, tile * 0.78 / 160 * 100)
-    word = text("Graphed wordmark", "Graphed", x + tile + 18, y + tile * 0.70, font, tile * 0.62, word_color or INK, -10)
-    return [word, mark, tile_r]
+    """The brand's logo on a tile + its name, from brand.json. The logo is a square PNG at assets/brand-logo.png
+    (rebuild.sh imports it as 'brand-logo'). Without a logo: the name alone. Without a name and logo: no layers."""
+    out, f = [], os.path.join(ROOT, "assets", "brand-logo.png")
+    logo = os.path.exists(f)
+    if BRAND.get("name"):
+        out.append(text("Brand wordmark", BRAND["name"], x + (tile + 18 if logo else 0), y + tile * 0.70, font, tile * 0.62, word_color or INK, -10))
+    if logo:
+        head = open(f, "rb").read(24)
+        w, h = int.from_bytes(head[16:20], "big"), int.from_bytes(head[20:24], "big")
+        if head[:4] != b"\x89PNG" or w != h:
+            raise SystemExit("assets/brand-logo.png must be a square PNG")
+        out.append(image("Brand mark", "brand-logo", x + tile / 2, y + tile / 2, w, tile * 0.78 / w * 100))
+        out.append(rect("Logo tile", x, y, tile, tile, tile_color or INK, r=tile * 0.24))
+    return out
 
 
 class Thread:

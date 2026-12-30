@@ -1,4 +1,4 @@
-"""Check a Seedance render against the script and fix it locally, without a re-render.
+"""Check a talking-head render against the script and fix it locally, without a re-render.
 
 usage: fix_words.py <render.mp4> <voice.mp3> <script-spoken.txt> <out.mp4> [--check-only] [--report report.json]
 
@@ -197,7 +197,7 @@ def find(render, voice, script_words, R, V, unfixed):
         if got == canon(script_words[a1:a2]):
             continue  # a number written as digits
         if a2 > a1 and got == canon(sum((mp3_raw.get(i, []) for i in range(a1, a2)), [])):
-            continue  # heard the same way as our MP3: whisper's spelling, not a Seedance mistake
+            continue  # heard the same way as our MP3: whisper's spelling, not a mistake of the video model
         at = R[b1]["s"] if b2 > b1 else (R[mr[a1 - 1]]["e"] if (a1 - 1) in mr else 0.0)
 
         if op == "insert":

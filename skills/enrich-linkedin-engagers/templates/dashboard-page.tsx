@@ -106,7 +106,6 @@ function statusVariant(
   if (status === "succeeded" || status === "ok" || status === "catch_all") {
     return "success";
   }
-  if (status === "waiting") return "warning";
   if (status === "failed" || status === "invalid") return "destructive";
   if (status === "running") return "info";
   return "secondary";

@@ -35,7 +35,6 @@ export interface EngagerRunPatch {
   excluded?: number;
   notFound?: number;
   skippedUrn?: number;
-  millionverifierRunId?: string | null;
   lastError?: string | null;
 }
 
@@ -112,38 +111,11 @@ export async function finishEngagerRun(
       ...(patch.skippedUrn === undefined
         ? {}
         : { skipped_urn: patch.skippedUrn }),
-      ...(patch.millionverifierRunId === undefined
-        ? {}
-        : { millionverifier_run_id: patch.millionverifierRunId }),
       last_error: patch.lastError ?? null,
-      finished_at: patch.status === "waiting" ? null : new Date(),
+      finished_at: new Date(),
     })
     .where("id", "=", runId)
     .execute();
-}
-
-/** Newest run that still needs a MillionVerifier download. Resume this before paying for another scrape. */
-export async function findWaitingEngagerRun(): Promise<{
-  id: number;
-  slug: string;
-  sourceUrl: string;
-  millionverifierRunId: string;
-} | null> {
-  const row = await getDb()
-    .selectFrom("linkedin_engager_runs")
-    .select(["id", "slug", "source_url", "millionverifier_run_id"])
-    .where("status", "=", "waiting")
-    .where("millionverifier_run_id", "is not", null)
-    .orderBy("created_at", "desc")
-    .orderBy("id", "desc")
-    .executeTakeFirst();
-  if (!row?.millionverifier_run_id) return null;
-  return {
-    id: Number(row.id),
-    slug: row.slug,
-    sourceUrl: row.source_url,
-    millionverifierRunId: row.millionverifier_run_id,
-  };
 }
 
 export async function listEngagers(
@@ -169,34 +141,4 @@ export async function listEngagers(
     verificationResult: row.verification_result,
     excludedReason: row.excluded_reason,
   }));
-}
-
-export async function applyVerificationResults(
-  runId: number,
-  results: { email: string; result: string }[],
-): Promise<void> {
-  if (results.length === 0) return;
-  await getDb()
-    .transaction()
-    .execute(async (trx) => {
-      const rows = await trx
-        .selectFrom("linkedin_engagers")
-        .select(["id", "email"])
-        .where("run_id", "=", runId)
-        .execute();
-      const byEmail = new Map<string, number>();
-      for (const row of rows) {
-        if (!row.email) continue;
-        byEmail.set(row.email.trim().toLowerCase(), Number(row.id));
-      }
-      for (const result of results) {
-        const id = byEmail.get(result.email.trim().toLowerCase());
-        if (id === undefined) continue;
-        await trx
-          .updateTable("linkedin_engagers")
-          .set({ verification_result: result.result })
-          .where("id", "=", id)
-          .execute();
-      }
-    });
 }

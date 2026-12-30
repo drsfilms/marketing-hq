@@ -16,8 +16,6 @@ export type {
   EngagerRunPatch,
 } from "./linkedin-engagers";
 export {
-  applyVerificationResults,
-  findWaitingEngagerRun,
   finishEngagerRun,
   insertEngagerRun,
   listEngagers,
