@@ -114,7 +114,7 @@ If the user gives a video in the style they want, look at frames from it, but **
 
 ## Known limits
 
-- No paid call to Venice has been made with this code yet. The requests follow its documentation; check the first picture and the first clip before you run the rest.
+- Pictures on Venice are tested with real calls (Seedream 5.5, with and without a reference picture). Clips are not: the requests follow the documentation, so check the first clip before you run the rest.
 - Muse Video 2 always makes sound. The edit ignores the sound of every clip.
 - A provider that refuses the content of a shot stops that shot. It is not sent to another provider. Change its `img` or `mov` and run again.
 - Seedance on BytePlus sometimes answers "Internal Server Error" for a still with many people in it. The script tries again with a back-off. If a shot still fails, simplify the still (fewer people) and `redo` it.
