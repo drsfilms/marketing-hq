@@ -43,6 +43,9 @@ export function due(job, time) {
   return c.minute.has(t.minute) && c.hour.has(t.hour) && c.month.has(t.month) && day;
 }
 
+/** A job with `needs` waits until one of these secrets is set. Before that it would only start the container for nothing. */
+export const ready = (job, env) => !job.needs || job.needs.some((name) => env[name]);
+
 /**
  * Cloudflare triggers know only UTC. So the Worker wakes at the needed minutes of every hour and `due` decides in
  * the job's own time zone, which keeps "7:00" at 7:00 through daylight saving.
@@ -199,6 +202,8 @@ export function problems(app) {
     names.add(job.name);
     if (!job.command) out.push(`jobs.${job.name}: command is missing`);
     if (!(job.timeoutSeconds > 0)) out.push(`jobs.${job.name}: timeoutSeconds is missing`);
+    if (job.needs && !(Array.isArray(job.needs) && job.needs.length)) out.push(`jobs.${job.name}: needs is a list of names from env`);
+    else for (const name of job.needs || []) if (!app.env?.includes(name)) out.push(`jobs.${job.name}: needs ${name}, which is not listed in env`);
     try { due(job, Date.now()); } catch (e) { out.push(`jobs.${job.name}: ${e.message}`); }
   }
   return out;

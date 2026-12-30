@@ -43,7 +43,7 @@
   ],
   "jobs": [
     {
-      "name": "sync",
+      "name": "sync", "needs": ["META_ACCESS_TOKEN", "GOOGLE_ADS_CREDENTIALS", "HUBSPOT_TOKEN"],
       "command": "node src/sync.js",
       "cron": "0 */6 * * *",
       "timezone": "America/New_York",
@@ -51,7 +51,7 @@
       "retries": 0
     },
     {
-      "name": "pause-sweep",
+      "name": "pause-sweep", "needs": ["META_ACCESS_TOKEN"],
       "command": "node src/job_pause_sweep.js",
       "cron": "0 9 * * *",
       "timezone": "America/New_York",
@@ -59,7 +59,7 @@
       "retries": 0
     },
     {
-      "name": "gads-core-daily",
+      "name": "gads-core-daily", "needs": ["GOOGLE_ADS_CREDENTIALS"],
       "command": "node src/job_gcore.js",
       "cron": "0 9 * * *",
       "timezone": "America/New_York",
@@ -67,7 +67,7 @@
       "retries": 0
     },
     {
-      "name": "google-ads-daily",
+      "name": "google-ads-daily", "needs": ["GOOGLE_ADS_CREDENTIALS"],
       "command": "node --import tsx google-ads/jobs/google-ads-daily.ts",
       "cron": "0 10 * * *",
       "timezone": "America/New_York",

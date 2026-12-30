@@ -10,6 +10,6 @@
   "required": ["DATABASE_URL"],
   "vars": { "DAILY_LIMIT_USD": "3" },
   "jobs": [
-    { "name": "outbound-replies", "command": "node_modules/.bin/tsx packages/core/src/jobs/replies.ts", "cron": "*/10 * * * *", "timezone": "UTC", "timeoutSeconds": 600, "retries": 0 }
+    { "name": "outbound-replies", "needs": ["INSTANTLY_API_KEY"], "command": "node_modules/.bin/tsx packages/core/src/jobs/replies.ts", "cron": "*/10 * * * *", "timezone": "UTC", "timeoutSeconds": 600, "retries": 0 }
   ]
 }

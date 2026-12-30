@@ -10,7 +10,7 @@
   "required": ["DATABASE_URL"],
   "publicPaths": ["^/api/v1/(accounts|fields|segments|export|refresh-requests)(/[A-Za-z0-9_-]+)?$"],
   "jobs": [
-    { "name": "crm-daily", "command": "npm run job:crm-daily", "cron": "0 7 * * *", "timezone": "America/New_York", "timeoutSeconds": 3600, "retries": 1 },
-    { "name": "crm-hourly", "command": "npm run job:crm-hourly", "cron": "15 8-19 * * 1-5", "timezone": "America/New_York", "timeoutSeconds": 900, "retries": 1 }
+    { "name": "crm-daily", "needs": ["HUBSPOT_TOKEN"], "command": "npm run job:crm-daily", "cron": "0 7 * * *", "timezone": "America/New_York", "timeoutSeconds": 3600, "retries": 1 },
+    { "name": "crm-hourly", "needs": ["HUBSPOT_TOKEN"], "command": "npm run job:crm-hourly", "cron": "15 8-19 * * 1-5", "timezone": "America/New_York", "timeoutSeconds": 900, "retries": 1 }
   ]
 }

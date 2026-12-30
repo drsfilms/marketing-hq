@@ -1,7 +1,7 @@
 // Offline: node --test. The container is a fake; `app.mjs dev` runs the real one.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { containerEnv, credential, due, fromElsewhere, inTime, isPublic, parseCron, problems, triggers, withKey } from "./lib.js";
+import { containerEnv, credential, due, fromElsewhere, inTime, isPublic, parseCron, problems, ready, triggers, withKey } from "./lib.js";
 import { Runner } from "./runner.js";
 import { SandboxRunner } from "./sandbox.js";
 
@@ -16,6 +16,18 @@ test("cron runs at local time through daylight saving", () => {
   assert.ok(!due(weekdays, Date.UTC(2026, 6, 12, 12, 15))); // Sunday
   assert.ok(due({ cron: "0 5 * * 7" }, Date.UTC(2026, 6, 12, 5, 0)));
   assert.ok(due({ cron: "0 0 1 * 1" }, Date.UTC(2026, 6, 13)) && due({ cron: "0 0 1 * 1" }, Date.UTC(2026, 6, 1)));
+});
+
+test("a job with needs waits for one of its secrets", () => {
+  assert.equal(ready({}, {}), true);
+  assert.equal(ready({ needs: ["A", "B"] }, {}), false);
+  assert.equal(ready({ needs: ["A", "B"] }, { B: "x" }), true);
+  const app = (needs) => ({ slug: "x", name: "X", port: 3000, health: "/health", env: ["A"], jobs: [{ name: "j", command: "true", cron: "0 7 * * *", timeoutSeconds: 60, needs }] });
+  const about = (needs) => problems(app(needs)).filter((p) => p.includes("needs"));
+  assert.deepEqual(about(["A"]), []);
+  assert.deepEqual(about(["B"]), ["jobs.j: needs B, which is not listed in env"]);
+  assert.equal(about([]).length, 1);
+  assert.equal(about("A").length, 1);
 });
 
 test("triggers cover every job's minute, also in half-hour time zones", () => {
