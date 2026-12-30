@@ -23,15 +23,24 @@ export function inclusiveDays(start: string, end: string): number {
   return Math.round(ms / 86_400_000) + 1;
 }
 
-/** Inclusive dates the page will query and draw. Longer ranges keep `end` and move `start` forward. */
+/** Inclusive dates the page will query and draw. */
 export const MAX_WINDOW_DAYS = 366;
 
+/** The Monday of a day's week. */
+export function monday(day: string): string {
+  return addUtcDays(day, -((new Date(`${day}T00:00:00Z`).getUTCDay() + 6) % 7));
+}
+
+/**
+ * The days to show: 30 up to `last` unless asked otherwise. An impossible date falls back to that default, and a range
+ * longer than MAX_WINDOW_DAYS keeps `end` and moves `start` forward.
+ */
 export function readWindow(
   startParam: string | undefined,
   endParam: string | undefined,
+  last: string = utcToday(),
 ): { start: string; end: string } {
-  const today = utcToday();
-  const end = isUtcDay(endParam) ? endParam : today;
+  const end = isUtcDay(endParam) ? endParam : last;
   const start = isUtcDay(startParam) ? startParam : addUtcDays(end, -29);
   const ordered = start <= end ? { start, end } : { start: end, end: start };
   if (inclusiveDays(ordered.start, ordered.end) <= MAX_WINDOW_DAYS) return ordered;

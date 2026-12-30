@@ -3,7 +3,7 @@ export function compact(value: number): string {
   const sign = value < 0 ? "-" : "";
   if (abs >= 1_000_000) return `${sign}${(abs / 1_000_000).toFixed(1)}m`;
   if (abs >= 1_000) return `${sign}${(abs / 1_000).toFixed(abs >= 10_000 ? 0 : 1)}k`;
-  return Number.isInteger(value) ? String(value) : value.toFixed(1);
+  return String(Number(value.toFixed(abs >= 100 ? 0 : 1)));
 }
 
 export function shortDay(day: string): string {
@@ -29,9 +29,18 @@ export function weekdayTotals(rows: { day: string; value: number }[]): { label: 
   return totals;
 }
 
+/** Pages of one site differ only after its address: "https://acme.com/shoes" becomes "/shoes". */
+export function shortLabels<T extends { label: string }>(rows: T[]): T[] {
+  const site = /^https?:\/\/[^/]+(?=\/)/;
+  const sites = new Set(rows.map((row) => site.exec(row.label)?.[0]));
+  return sites.size === 1 && !sites.has(undefined) ? rows.map((row) => ({ ...row, label: row.label.replace(site, "") })) : rows;
+}
+
 /**
  * Shares of a window. Returns null when any group or the window total is
- * negative, because dropping those values would no longer add up to the scorecard.
+ * negative, because dropping those values would no longer add up to the scorecard,
+ * and when the groups add up to more than the total, because then they overlap
+ * (Search Console counts one search once for each page it showed).
  */
 export function donutSlices(
   rows: { label: string; value: number }[],
@@ -40,8 +49,10 @@ export function donutSlices(
   if (total < 0 || rows.some((row) => row.value < 0)) return null;
   const top = rows.slice(0, 5).map((row) => ({ label: row.label, value: row.value }));
   const listed = top.reduce((sum, row) => sum + row.value, 0);
+  const all = rows.reduce((sum, row) => sum + row.value, 0);
+  if (all > total * 1.000001) return null;
   const other = total - listed;
-  if (other > 0) top.push({ label: "Other", value: other });
+  if (other > total * 0.000001) top.push({ label: "Other", value: other });
   return top.filter((row) => row.value > 0);
 }
 
@@ -95,4 +106,9 @@ export function calendarWeeks(
     }
   }
   return weeks;
+}
+
+export function longDay(day: string): string {
+  const date = new Date(`${day.slice(0, 10)}T00:00:00Z`);
+  return Number.isNaN(date.getTime()) ? day : date.toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric", timeZone: "UTC" });
 }

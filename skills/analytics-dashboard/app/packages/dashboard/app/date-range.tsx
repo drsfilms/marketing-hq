@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { CalendarIcon } from "lucide-react";
 import type { DateRange as CalendarRange } from "react-day-picker";
@@ -34,13 +35,18 @@ export function DateRange({
   start,
   end,
   presets,
+  board,
 }: {
   start: string;
   end: string;
+  /** Stays in the address when the days change. */
+  board: string;
   presets: { label: string; start: string; end: string }[];
 }) {
   const router = useRouter();
   const [open, setOpen] = useState(false);
+  const [months, setMonths] = useState(1);
+  const address = (from: string, to: string) => `?board=${board}&start=${from}&end=${to}`;
   const [range, setRange] = useState<CalendarRange | undefined>({
     from: parseDay(start),
     to: parseDay(end),
@@ -48,6 +54,7 @@ export function DateRange({
 
   function onOpenChange(next: boolean) {
     setOpen(next);
+    setMonths(window.innerWidth >= 768 ? 2 : 1);
     if (next) setRange({ from: parseDay(start), to: parseDay(end) });
   }
 
@@ -56,23 +63,23 @@ export function DateRange({
     const from = formatDay(range.from);
     const to = formatDay(range.to ?? range.from);
     const [startDay, endDay] = from <= to ? [from, to] : [to, from];
-    router.push(`?start=${startDay}&end=${endDay}`);
+    router.push(address(startDay, endDay));
     setOpen(false);
   }
 
   return (
-    <div className="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
+    <div className="flex flex-wrap items-center gap-2">
       <div className="flex flex-wrap gap-2">
         {presets.map((preset) => {
           const active = preset.start === start && preset.end === end;
           return (
-            <a
+            <Link
               key={preset.label}
-              href={`?start=${preset.start}&end=${preset.end}`}
+              href={address(preset.start, preset.end)}
               className={cn(buttonVariants({ variant: active ? "default" : "outline", size: "sm" }))}
             >
               {preset.label}
-            </a>
+            </Link>
           );
         })}
       </div>
@@ -86,7 +93,9 @@ export function DateRange({
         <PopoverContent className="w-auto p-0" align="end">
           <Calendar
             mode="range"
-            numberOfMonths={2}
+            showOutsideDays={false}
+            weekStartsOn={1}
+            numberOfMonths={months}
             defaultMonth={parseDay(start)}
             selected={range}
             onSelect={setRange}

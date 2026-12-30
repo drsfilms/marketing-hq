@@ -217,11 +217,11 @@ export function LineChart({
                 <circle cx={marker.x} cy={marker.y} r="3.5" className="fill-card stroke-emerald-400" strokeWidth="2" />
               </g>
             ) : null}
-            {[0, Math.floor((data.length - 1) / 2), data.length - 1].map((index) => {
+            {[...new Set([0, Math.floor((data.length - 1) / 2), data.length - 1])].map((index) => {
               const mark = points[index];
               const day = data[index];
               if (!mark || !day) return null;
-              const anchor = index === 0 ? "start" : index === data.length - 1 ? "end" : "middle";
+              const anchor = data.length === 1 ? "middle" : index === 0 ? "start" : index === data.length - 1 ? "end" : "middle";
               return (
                 <text
                   key={day.day}
@@ -326,11 +326,11 @@ export function AreaChart({
                 </div>
               </foreignObject>
             ) : null}
-            {[0, Math.floor((data.length - 1) / 2), data.length - 1].map((index) => {
+            {[...new Set([0, Math.floor((data.length - 1) / 2), data.length - 1])].map((index) => {
               const mark = points[index];
               const day = data[index];
               if (!mark || !day) return null;
-              const anchor = index === 0 ? "start" : index === data.length - 1 ? "end" : "middle";
+              const anchor = data.length === 1 ? "middle" : index === 0 ? "start" : index === data.length - 1 ? "end" : "middle";
               return (
                 <text key={day.day} x={mark.x} y={height - 8} textAnchor={anchor} className="fill-muted-foreground text-[11px]">
                   {shortDay(day.day)}
@@ -606,6 +606,15 @@ function heatColor(value: number, max: number): string {
   return `rgba(52, 211, 153, ${strength})`;
 }
 
+/** A grid with more weeks than the screen has room for scrolls inside its card, and starts at the newest. */
+function WeekScroll({ weeks, children }: { weeks: number; children: ReactNode }) {
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (ref.current) ref.current.scrollLeft = ref.current.scrollWidth;
+  }, [weeks]);
+  return <div ref={ref} className="overflow-x-auto pb-1">{children}</div>;
+}
+
 function HeatLegend({ max }: { max: number }) {
   const steps = [0, 0.35, 0.6, 0.85, 1];
   return (
@@ -649,28 +658,30 @@ export function CalendarHeatmap({
   if (inRange.length === 0) return <Empty height="h-28" message="No days in this window" />;
   const max = Math.max(...inRange.map((cell) => cell.value ?? 0), 0);
   const weekday = ["M", "T", "W", "T", "F", "S", "S"];
-  let lastMonth = "";
-  const months = weeks.map((week) => {
-    const show = week.label !== lastMonth;
-    lastMonth = week.label;
-    return show ? week.label : "";
-  });
+  // A name needs the room of two weeks.
+  const changes = weeks.map((week, index) => week.label !== weeks[index - 1]?.label);
+  const months = weeks.map((week, index) => (changes[index] && !changes[index + 1] && (index === 0 || index < weeks.length - 1) ? week.label : ""));
+  const many = weeks.length > 20;
 
   return (
     <div ref={host} className="relative flex w-full flex-col gap-2" role="img" aria-label={label}>
+      <WeekScroll weeks={weeks.length}>
       <div
-        className="grid w-max max-w-full gap-1"
-        style={{ gridTemplateColumns: `1.25rem repeat(${weeks.length}, 1rem)` }}
+        className={`grid ${many ? "gap-0.5" : "gap-1"}`}
+        style={{
+          gridTemplateColumns: `1.25rem repeat(${weeks.length}, minmax(0.5rem, 1fr))`,
+          maxWidth: `${1.25 + weeks.length * (many ? 1.125 : 1.5)}rem`,
+        }}
       >
         <span />
         {months.map((month, index) => (
-          <span key={`${month}-${index}`} className="truncate text-[10px] text-muted-foreground">
+          <span key={`${month}-${index}`} className="w-0 whitespace-nowrap text-[10px] text-muted-foreground">
             {month}
           </span>
         ))}
         {weekday.map((name, row) => (
           <div key={`${name}-${row}`} className="contents">
-            <span className="flex items-center text-[10px] text-muted-foreground">{row % 2 === 0 ? name : ""}</span>
+            <span className="flex h-0 items-center self-center text-[10px] text-muted-foreground">{row % 2 === 0 ? name : ""}</span>
             {weeks.map((week) => {
               const cell = week.cells[row];
               if (!cell) return <span key={`${week.label}-${row}`} />;
@@ -679,8 +690,8 @@ export function CalendarHeatmap({
                   key={cell.day}
                   className={
                     cell.missing
-                      ? "size-4 rounded-[3px] ring-1 ring-inset ring-border"
-                      : "size-4 rounded-[3px]"
+                      ? "aspect-square w-full rounded-[3px] ring-1 ring-inset ring-border"
+                      : "aspect-square w-full rounded-[3px]"
                   }
                   style={{
                     backgroundColor:
@@ -704,6 +715,7 @@ export function CalendarHeatmap({
           </div>
         ))}
       </div>
+      </WeekScroll>
       <HeatLegend max={max} />
       {tip ? <HoverTip tip={tip} /> : null}
     </div>
@@ -812,23 +824,25 @@ export function MatrixHeatmap({
     .map(([name]) => name);
   const weeks = [...new Set(data.map((row) => row.week.slice(0, 10)))].sort();
   const lookup = new Map(data.map((row) => [`${row.label}|${row.week.slice(0, 10)}`, row.value]));
+  const every = Math.ceil(weeks.length / 8);
   const max = Math.max(0, ...labels.flatMap((name) => weeks.map((week) => lookup.get(`${name}|${week}`) ?? 0)));
 
   return (
     <div ref={host} className="relative flex w-full flex-col gap-2" role="img" aria-label={label}>
+      <WeekScroll weeks={weeks.length}>
       <div
-        className="grid w-full gap-1"
-        style={{ gridTemplateColumns: `minmax(5.5rem, 8rem) repeat(${weeks.length}, minmax(0, 1fr))` }}
+        className={`grid w-full ${every > 1 ? "gap-x-0.5 gap-y-1" : "gap-1"}`}
+        style={{ gridTemplateColumns: `minmax(5.5rem, 8rem) repeat(${weeks.length}, minmax(${every > 1 ? "0.375rem" : "2.25rem"}, 1fr))` }}
       >
-        <span />
-        {weeks.map((week) => (
-          <span key={week} className="truncate text-center text-[10px] text-muted-foreground">
-            {shortDay(week)}
+        <span className="sticky left-0 bg-card" />
+        {weeks.map((week, index) => (
+          <span key={week} className={`whitespace-nowrap text-[10px] text-muted-foreground ${every > 1 ? "w-0" : "text-center"}`}>
+            {index % every === 0 && (every === 1 || index < weeks.length - every / 2) ? shortDay(week) : ""}
           </span>
         ))}
         {labels.map((name) => (
           <div key={name} className="contents">
-            <span className="truncate pr-2 text-xs text-foreground">{name}</span>
+            <span className="sticky left-0 flex items-center bg-card pr-2 text-xs text-foreground" title={name}><span className="truncate">{name}</span></span>
             {weeks.map((week) => {
               const value = lookup.get(`${name}|${week}`) ?? 0;
               return (
@@ -847,6 +861,7 @@ export function MatrixHeatmap({
           </div>
         ))}
       </div>
+      </WeekScroll>
       <HeatLegend max={max} />
       {tip ? <HoverTip tip={tip} /> : null}
     </div>
