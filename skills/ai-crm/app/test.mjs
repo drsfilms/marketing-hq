@@ -670,10 +670,11 @@ console.log("\n# lookups: the cheap source first, a backup behind it, nothing gu
   const person = async (email, name) => (await act("create_record", { type: "people", fields: { email, name } }, ctx)).id;
   const paid = (from) => world.calls.slice(from).map((c) => c.kind).filter((k) => k.includes("/"));
   world.monid = ({ provider, endpoint, body, query }) => {
-    if (provider === "reversecontact") return { ann1: { data: { person: { linkedinUrl: "https://www.linkedin.com/in/ann1", currentPositionTitle: "Head of Ops", currentCompanyName: "Wideco Inc" } } }, moved: { data: { person: { currentPositionTitle: "VP", currentCompanyName: "Elsewhere" } } } }[body.email.split("@")[0]] ?? null;
+    if (provider === "reversecontact") return { ann1: { data: { person: { linkedinUrl: "https://www.linkedin.com/in/ann1", currentPositionTitle: "Head of Ops", currentCompanyName: "Wideco Inc" } } }, moved: { data: { person: { currentPositionTitle: "VP", currentCompanyName: "Elsewhere" } } },
+      two: { data: { person: { currentPositionTitle: "Cofounder", currentCompanyName: "Arc", experience: [{ title: "Cofounder", companyName: "Arc", startEndDate: { end: null } }, { title: "Driver", companyName: "Wideco Inc", startEndDate: { end: "2020-01-01" } }, { title: "CEO", companyName: "Wideco Inc", startEndDate: { end: null } }] } } } }[body.email.split("@")[0]] ?? null;
     if (provider === "apollo" && endpoint === "/people/match") return query.email.startsWith("unknown") ? { person: null } : { person: { title: "Buyer", linkedin_url: "https://www.linkedin.com/in/b", organization: { name: "Newplace", primary_domain: "newplace.test" } } };
     if (provider === "datalegion") return { matches: [{ company: { name: "Wideco", industry: "Logistics", size: "51-200", headquarters: { city: "Reno", state: "NV", country: "US" } } }] };
-    if (provider === "dataforseo") return { items: [{ title: "Wideco raises $5M", url: "https://news.test/1", source: "News", timestamp: "2 days ago", snippet: "Funding" }, { title: "Old", url: "https://news.test/2", timestamp: "3 years ago" }, { title: "Bad link", url: "javascript:alert(1)" }] };
+    if (provider === "crawl4ai") return { rows: [{ title: "Wideco raises $5M", url: "https://news.test/1", source: "News", published: "2 days ago", snippet: "Funding" }, { title: "Old", url: "https://news.test/2", published: "3 years ago" }, { title: "Bad link", url: "javascript:alert(1)" }] };
     return null;
   };
   let from = world.calls.length;
@@ -696,6 +697,9 @@ console.log("\n# lookups: the cheap source first, a backup behind it, nothing gu
   ok(!!q3 && !(await db.byId("people", p3)).gone, "another employer by name only is a question, not a fact");
   await act("answer_ask", { id: q3.id, answer: "Yes, they left" }, ctx);
   ok((await db.byId("people", p3)).gone, "the person's yes marks them as gone");
+  const p5 = await person("two@wideco.test", "Tia Two");
+  await enrichPerson(p5);
+  ok((await db.byId("people", p5)).title === "CEO" && !(await db.one(`SELECT 1 AS x FROM asks WHERE rec_id = ? AND kind = 'person_left'`, p5)), "of several jobs at once, the one the address belongs to counts");
   world.down.add("reversecontact"); from = world.calls.length;
   const p4 = await person("bea@wideco.test", "Bea Four");
   await enrichPerson(p4);
@@ -703,10 +707,10 @@ console.log("\n# lookups: the cheap source first, a backup behind it, nothing gu
   ok(paid(from).at(-1) === "apollo /people/match" && (await db.byId("people", p4)).gone && !!(await db.one(`SELECT 1 AS x FROM signals WHERE person_id = ? AND type = 'person_left'`, p4)), "when the first source is down the backup answers; an employer with its own web address is a fact", paid(from).join());
   const news = await findNews("Wideco", { ref: "t-news" });
   ok(news.length === 1 && news[0].title === "Wideco raises $5M", "old news and odd links are left out", JSON.stringify(news));
-  world.down.add("dataforseo"); from = world.calls.length;
+  world.down.add("crawl4ai"); from = world.calls.length;
   await findNews("Wideco", { ref: "t-news-2" }).catch(() => {});
-  world.down.delete("dataforseo");
-  ok(paid(from).some((k) => k.startsWith("crawl4ai")), "news has a backup too", paid(from).join());
+  world.down.delete("crawl4ai");
+  ok(paid(from).some((k) => k.startsWith("litescrape")), "news has a backup too", paid(from).join());
   ok(isFresh("2 hours ago") && isFresh("3 weeks ago") && !isFresh("5 months ago") && isFresh("") && !isFresh("2020-01-01"), "how old a news item is");
   from = world.calls.length;
   await withBudget(0.001, {}, () => findNews("Wideco", { ref: "t-news-3" })).catch(() => {});

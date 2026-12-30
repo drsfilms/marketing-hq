@@ -49,7 +49,7 @@ export const TOOLS = {
   /** { handle } → { user } */
   instagram_profile: { usd: 0.0006, maxUsd: 0.0022, price: ["everyinfra", "/instagram/profile", 0.000556], run: async ({ handle }, ask) => ({ user: await ask(instagramProfile(handle)) }) },
   /** { q } → { organic: [{ link, title }] } */
-  web_search: { usd: 0.002, maxUsd: 0.0023, price: ["dataforseo", "/serp/google-organic", 0.002], run: async ({ q }, ask) => ({ organic: ((await ask(webSearch({ q }))) ?? []).map((r) => ({ link: r.url, title: r.title })) }) },
+  web_search: { usd: 0.0004, maxUsd: 0.0028, price: ["crawl4ai", "/web/serp", 0.00043], run: async ({ q }, ask) => ({ organic: ((await ask(webSearch({ q }))) ?? []).map((r) => ({ link: r.url, title: r.title })) }) },
   /** { question } → { answer, citations } */
   web_answer: { usd: 0.005, maxUsd: 0.0058, price: ["exa", "/answer", 0.005], run: ({ question }, ask) => ask(answer(question)) },
   /** { domains, titles, startedWithin, limit } → { people }. Billed per person found. */
@@ -93,7 +93,7 @@ function organization(c: Company | null): Record<string, unknown> | null {
   if (!c) return null;
   if (first(c.raw, "primary_domain", "organization_headcount_six_month_growth", "latest_funding_stage")) return c.raw;
   return {
-    name: c.name, primary_domain: c.domain, website_url: c.website, linkedin_url: c.linkedin, industry: c.industry, short_description: c.description, estimated_num_employees: c.employees,
+    name: c.name, primary_domain: c.domain, website_url: c.website, linkedin_url: c.linkedin, industry: c.industry, short_description: c.description, estimated_num_employees: c.employees ?? (parseInt(c.size ?? "", 10) || undefined), company_size: c.size,
     founded_year: c.founded, city: c.city, state: c.state, country: c.country, source: "datalegion",
   };
 }
