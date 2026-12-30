@@ -4,6 +4,7 @@ import { pathToFileURL } from "node:url";
 // "does not provide an export named 'Migrator'".
 import { Migrator, type Migration, type MigrationProvider } from "kysely/migration";
 import { destroyDb, initDb } from "./index";
+import * as decisions from "../migrations/0002_decisions";
 import * as google_ads from "../migrations/0001_google_ads";
 
 // Migrations are imported here, not read off disk. The Next standalone server
@@ -11,6 +12,7 @@ import * as google_ads from "../migrations/0001_google_ads";
 // same list. Kysely records applied names in kysely_migration.
 const migrations: Record<string, Migration> = {
   "0001_google_ads": google_ads,
+  "0002_decisions": decisions,
 };
 
 class InCodeMigrationProvider implements MigrationProvider {

@@ -1,7 +1,7 @@
 import type { BlockReason } from "./guards";
 import { assertNameList } from "./name-list";
 import type { ClientConfig } from "./types";
-import { normKey } from "./types";
+import { words } from "./types";
 
 export type BrandKind = "generic" | "own_brand" | "competitor_brand";
 
@@ -41,10 +41,7 @@ function isBrandKind(value: string | undefined): value is BrandKind {
 }
 
 export function tokenize(text: string): string[] {
-  return normKey(text)
-    .replace(/[^\p{L}\p{N}]+/gu, " ")
-    .split(" ")
-    .filter(Boolean);
+  return words(text).split(" ").filter(Boolean);
 }
 
 function tokenMatchesName(token: string, needle: string): boolean {

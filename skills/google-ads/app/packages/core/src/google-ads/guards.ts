@@ -1,5 +1,5 @@
 import type { CampaignRole, ClientConfig } from "./types";
-import { campaignId, normKey } from "./types";
+import { campaignId, words } from "./types";
 
 export type BlockReason =
   | "brand_protection"
@@ -56,11 +56,10 @@ export function addNegativeScopeError(
 export function blocksTargetKeyword(
   term: string,
   targetKeyword: string,
+  matchType: "EXACT" | "PHRASE",
 ): boolean {
-  const a = normKey(term);
-  const b = normKey(targetKeyword);
-  if (a === b) return true;
-  return a.length > 0 && b.length > 0 && (a.includes(b) || b.includes(a));
+  const a = words(term), b = words(targetKeyword);
+  return !!a && (matchType === "EXACT" ? a === b : (" " + b + " ").includes(" " + a + " "));
 }
 
 export function budgetStepExceeded(

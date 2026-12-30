@@ -1,4 +1,4 @@
-import { normKey, type ClientConfig } from "./types";
+import { normKey, words, type ClientConfig } from "./types";
 
 export const SITE_KEYWORDS_TOOL = "rankedKeywords";
 export const KEYWORD_IDEAS_TOOL = "keywordIdeas";
@@ -36,7 +36,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function tokenCount(term: string): number {
-  return normKey(term)
+  return words(term)
     .split(" ")
     .filter(Boolean).length;
 }
@@ -54,19 +54,18 @@ export function landingHost(client: ClientConfig): string {
 
 export function researchTarget(client: ClientConfig, override?: string): string {
   const explicit = (override ?? client.seed.target).trim();
-  if (explicit) return explicit.replace(/^https?:\/\//, "").replace(/\/.*$/, "");
+  if (explicit) return explicit.replace(/^https?:\/\//i, "").replace(/^www\./i, "").replace(/\/.*$/, "");
   return landingHost(client);
 }
 
 export function brandTokens(client: ClientConfig): Set<string> {
   const tokens = new Set<string>();
   const add = (value: string) => {
-    const key = normKey(value);
+    const key = words(value);
     if (key) tokens.add(key);
   };
   add(client.display_name);
   add(client.promotion.brand_headline);
-  add(client.client_key);
   client.promotion.brand_terms.forEach(add);
   const host = landingHost(client);
   if (host) {
@@ -82,7 +81,7 @@ export function brandTokens(client: ClientConfig): Set<string> {
 }
 
 function isBrandOnly(term: string, brands: Set<string>): boolean {
-  return brands.has(normKey(term));
+  return brands.has(words(term));
 }
 
 function readNumber(value: unknown): number | null {
@@ -197,9 +196,9 @@ export function filterResearchKeywords(
     if (isBrandOnly(term, brands)) continue;
     if (options?.dropUnknownVolume && !row.volumeKnown) continue;
     if (row.volumeKnown && row.searchVolume < minVolume) continue;
-    const existing = picked.get(term);
+    const existing = picked.get(words(term));
     if (!existing || row.searchVolume > existing.searchVolume) {
-      picked.set(term, { ...row, term });
+      picked.set(words(term), { ...row, term });
     }
   }
   return [...picked.values()].sort((a, b) => {
@@ -214,8 +213,8 @@ export function ideaSeedKeywords(client: ClientConfig): string[] {
   const add = (raw: string) => {
     const term = normKey(raw);
     if (tokenCount(term) < MIN_TOKENS || tokenCount(term) > 6) return;
-    if (brands.has(term)) return;
-    if (seeds.includes(term)) return;
+    if (brands.has(words(term))) return;
+    if (seeds.some((seed) => words(seed) === words(term))) return;
     seeds.push(term);
   };
   add(client.product_one_liner);
@@ -232,7 +231,7 @@ function mergeKeywords(
 ): ResearchKeyword[] {
   const picked = new Map<string, ResearchKeyword>();
   for (const row of [...primary, ...extra]) {
-    if (!picked.has(row.term)) picked.set(row.term, row);
+    if (!picked.has(words(row.term))) picked.set(words(row.term), row);
   }
   return [...picked.values()].sort((a, b) => {
     if (b.searchVolume !== a.searchVolume) return b.searchVolume - a.searchVolume;

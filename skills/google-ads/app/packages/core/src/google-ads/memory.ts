@@ -1,6 +1,7 @@
 import { getDb } from "../db/index";
+const clientKey = "default";
+
 export async function memoryGet(
-  clientKey: string,
   keys?: string[],
 ): Promise<{ key: string; value: string; updatedAt: string }[]> {
   let query = getDb()
@@ -19,7 +20,6 @@ export async function memoryGet(
 }
 
 export async function memorySet(
-  clientKey: string,
   key: string,
   value: string,
 ): Promise<{ key: string; updatedAt: string }> {

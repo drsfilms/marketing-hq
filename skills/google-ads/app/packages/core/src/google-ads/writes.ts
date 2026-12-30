@@ -15,16 +15,16 @@ import {
   type WriteResult,
 } from "./guards";
 import { forCampaign, type Keywords, type Group } from "./keywords";
-import type { listSearchTerms } from "./scoreboard";
+import type { testingTotals } from "./scoreboard";
 import { copyReady } from "./settings";
-import { campaignId, normKey, type ClientConfig } from "./types";
+import { campaignId, normKey, words, type ClientConfig } from "./types";
 
 // Build the whole change before asking Google to validate or apply it.
 export interface Draft {
   keywords: Keywords;
   groups: Group[];
   budgets: { campaignId: string; daily: number; resourceName: string }[];
-  terms: typeof listSearchTerms;
+  terms: typeof testingTotals;
   prepare: (operations: unknown[]) => void;
 }
 
@@ -41,14 +41,18 @@ function uniqueHeadlines(texts: string[]): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
   for (const raw of texts) {
-    const text = raw.slice(0, 30).trim();
-    if (!text) continue;
+    const text = raw.trim();
+    if (!text || text.length > 30) continue;
     const key = text.toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);
     out.push(text);
   }
   return out;
+}
+
+function descriptions(client: ClientConfig) {
+  return client.promotion.descriptions.filter((text) => text.length <= 90).slice(0, 2).map((text) => ({ text }));
 }
 
 export const RSA_MAX_HEADLINES = 15;
@@ -101,19 +105,18 @@ export async function addNegative(
     if (input.matchType !== "EXACT" || !ads.groups.some((g) => g.id === input.adGroupId && g.campaignId === campaign && g.status === "ENABLED")) {
       return refuse("invalid_scope", input.dryRun, "Winners needs an enabled group and EXACT.");
     }
-    const keywords = forCampaign(ads.keywords, campaign, "positives");
-    const targets = keywords.positives.filter(
-      (row) => row.adGroupId === input.adGroupId,
-    );
-    if (targets.some((row) => blocksTargetKeyword(input.term, row.term))) {
-      return refuse("blocks_target_keyword", input.dryRun);
-    }
+  }
+  const targets = forCampaign(ads.keywords, campaign, "positives").positives;
+  if (targets.some((row) => row.status === "ENABLED" && row.adGroupStatus === "ENABLED" &&
+    (input.scope === "campaign" || row.adGroupId === input.adGroupId) &&
+    blocksTargetKeyword(input.term, row.term, input.matchType))) {
+    return refuse("blocks_target_keyword", input.dryRun);
   }
 
   const existing = forCampaign(ads.keywords, campaign, "negatives");
   const already = existing.negatives.some(
     (row) =>
-      row.term.toLowerCase() === input.term.toLowerCase() &&
+      words(row.term) === words(input.term) &&
       row.matchType === input.matchType &&
       (input.scope === "campaign"
         ? row.scope === "campaign"
@@ -198,22 +201,21 @@ export async function removeNegative(
   };
 }
 
-export type LoadBlockedTerms = (clientKey: string) => Promise<string[]>;
+export type LoadBlockedTerms = () => Promise<string[]>;
 
-async function defaultLoadBlockedTerms(clientKey: string): Promise<string[]> {
+async function defaultLoadBlockedTerms(): Promise<string[]> {
   const { memoryGet } = await import("./memory");
-  const items = await memoryGet(clientKey, ["blocked_terms"]);
+  const items = await memoryGet(["blocked_terms"]);
   return parseBlockedTerms(items[0]?.value ?? "");
 }
 
 async function loadBlockedPromoteTerms(
-  clientKey: string,
   loadBlocked?: LoadBlockedTerms,
 ): Promise<
   { ok: true; terms: string[] } | { ok: false; blocked: "blocked_terms_unreadable" | "blocked_terms_invalid"; error: string }
 > {
   try {
-    const terms = await (loadBlocked ?? defaultLoadBlockedTerms)(clientKey);
+    const terms = await (loadBlocked ?? defaultLoadBlockedTerms)();
     return { ok: true, terms };
   } catch (error) {
     const message =
@@ -250,7 +252,7 @@ export async function promoteSearchTerm(
   const existing = forCampaign(ads.keywords, winners);
   if (
     existing.positives.some(
-      (row) => row.term.toLowerCase() === input.term.toLowerCase(),
+      (row) => words(row.term) === words(input.term),
     )
   ) {
     return {
@@ -262,7 +264,7 @@ export async function promoteSearchTerm(
   }
   if (
     existing.negatives.some(
-      (row) => row.term.toLowerCase() === input.term.toLowerCase(),
+      (row) => words(row.term) === words(input.term),
     )
   ) {
     return refuse(
@@ -272,21 +274,12 @@ export async function promoteSearchTerm(
     );
   }
 
-  if (forCampaign(ads.keywords, testing).negatives.some((row) => normKey(row.term) === normKey(input.term))) {
+  if (forCampaign(ads.keywords, testing).negatives.some((row) => words(row.term) === words(input.term))) {
     return refuse("invalid_scope", input.dryRun, "Already a Testing negative.");
   }
 
-  const converters = await ads.terms(client, {
-    campaign: "testing",
-    lookbackDays: 30,
-    sort: "conversions",
-    conversions: "converters",
-    limit: 100,
-  });
-  const match = converters.find(
-    (row) => row.term.toLowerCase() === input.term.toLowerCase(),
-  );
-  if (!match || match.conversions < client.thresholds.min_conversions) {
+  const match = await ads.terms(client, input.term);
+  if (!match || match.conversions <= 0 || match.conversions < client.thresholds.min_conversions) {
     return refuse(
       "below_threshold",
       input.dryRun,
@@ -301,10 +294,7 @@ export async function promoteSearchTerm(
     );
   }
 
-  const loaded = await loadBlockedPromoteTerms(
-    client.client_key,
-    input.loadBlocked,
-  );
+  const loaded = await loadBlockedPromoteTerms(input.loadBlocked);
   if (!loaded.ok) {
     return refuse(loaded.blocked, input.dryRun, loaded.error);
   }
@@ -319,7 +309,7 @@ export async function promoteSearchTerm(
 
   if (!copyReady(client)) return refuse("invalid_scope", input.dryRun, "Missing ad copy.");
   const customer = cid(client);
-  const headlineSource = brandGuard.useTermAsHeadline
+  const headlineSource = brandGuard.useTermAsHeadline && input.term.length <= 30
     ? [input.term, client.promotion.brand_headline, ...client.promotion.headline_pool]
     : [client.promotion.brand_headline, ...client.promotion.headline_pool];
   const headlines = rsaHeadlineAssets(headlineSource);
@@ -371,11 +361,7 @@ export async function promoteSearchTerm(
             finalUrls: [client.promotion.landing_page_url],
             responsiveSearchAd: {
               headlines,
-              descriptions: client.promotion.descriptions
-                .slice(0, 2)
-                .map((text) => ({
-                  text: text.slice(0, 90),
-                })),
+              descriptions: descriptions(client),
             },
           },
         },
@@ -428,7 +414,11 @@ export async function pauseAdGroup(
 export async function rebalanceBudgets(
   ads: Draft,
   client: ClientConfig,
-  input: { testingDaily: number; winnersDaily: number; dryRun: boolean; restoring?: boolean },
+  input: {
+    testingDaily: number; winnersDaily: number; dryRun: boolean;
+    start?: { testingDaily: number; winnersDaily: number };
+    restore?: { testingDaily: number; winnersDaily: number };
+  },
 ): Promise<WriteResult> {
   const testing = campaignId(client, "testing");
   const winners = campaignId(client, "winners");
@@ -446,29 +436,24 @@ export async function rebalanceBudgets(
     rows.find((item) => item.campaignId === id)?.daily ?? 0;
   const brandDaily = brand ? current(brand) : 0;
 
-  if (
-    (!input.restoring && input.testingDaily + input.winnersDaily > current(testing) + current(winners) + 1e-6) ||
-    budgetCapExceeded(
-      input.testingDaily,
-      input.winnersDaily,
-      brandDaily,
-      client.budget.max_total_daily_budget,
-    )
-  ) {
+  const { testingDaily, winnersDaily, restore, start } = input;
+  if (restore && (testingDaily !== restore.testingDaily || winnersDaily !== restore.winnersDaily)) {
+    return refuse("invalid_scope", input.dryRun, "Only the previous amounts can be restored.");
+  }
+  const rises = testingDaily + winnersDaily > current(testing) + current(winners) + 1e-6;
+  const cut = testingDaily <= current(testing) && winnersDaily <= current(winners) &&
+    (testingDaily < current(testing) || winnersDaily < current(winners));
+  if ((!restore && rises) || (!cut && budgetCapExceeded(testingDaily, winnersDaily, brandDaily, client.budget.max_total_daily_budget))) {
     return refuse("budget_cap", input.dryRun);
   }
-  if (
-    budgetStepExceeded(
-      current(testing),
-      input.testingDaily,
-      client.budget.max_daily_shift_pct,
-    ) ||
-    budgetStepExceeded(
-      current(winners),
-      input.winnersDaily,
-      client.budget.max_daily_shift_pct,
-    )
-  ) {
+
+  const step = client.budget.max_daily_shift_pct;
+  // Undo measures the original move, including a full cut made yesterday.
+  const exceeded = restore
+    ? budgetStepExceeded(restore.testingDaily, current(testing), step) || budgetStepExceeded(restore.winnersDaily, current(winners), step)
+    : budgetStepExceeded(start?.testingDaily ?? current(testing), testingDaily, step) ||
+      budgetStepExceeded(start?.winnersDaily ?? current(winners), winnersDaily, step);
+  if (exceeded) {
     return refuse("budget_step", input.dryRun);
   }
 
@@ -538,10 +523,10 @@ export async function seedTestingKeywords(
 
   const existing = forCampaign(ads.keywords, testing);
   const existingPositives = new Set(
-    existing.positives.map((row) => normKey(row.term)),
+    existing.positives.map((row) => words(row.term)),
   );
   const existingNegatives = new Set(
-    existing.negatives.map((row) => normKey(row.term)),
+    existing.negatives.map((row) => words(row.term)),
   );
 
   const skipped: SeedSkip[] = [];
@@ -553,16 +538,16 @@ export async function seedTestingKeywords(
       skipped.push({ term: raw, reason: "invalid keyword text" });
       continue;
     }
-    if (seen.has(term)) {
+    if (seen.has(words(term))) {
       skipped.push({ term, reason: "duplicate in batch" });
       continue;
     }
-    seen.add(term);
-    if (existingPositives.has(term)) {
+    seen.add(words(term));
+    if (existingPositives.has(words(term))) {
       skipped.push({ term, reason: "already a Testing positive" });
       continue;
     }
-    if (existingNegatives.has(term)) {
+    if (existingNegatives.has(words(term))) {
       skipped.push({ term, reason: "blocked by a Testing negative" });
       continue;
     }
@@ -640,9 +625,7 @@ export async function seedTestingKeywords(
               finalUrls: [client.promotion.landing_page_url],
               responsiveSearchAd: {
                 headlines,
-                descriptions: client.promotion.descriptions
-                  .slice(0, 2)
-                  .map((text) => ({ text: text.slice(0, 90) })),
+                descriptions: descriptions(client),
               },
             },
           },

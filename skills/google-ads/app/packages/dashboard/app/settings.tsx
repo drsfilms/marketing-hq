@@ -1,5 +1,6 @@
 "use client";
 
+import { editSetting } from "./edits";
 import { useState } from "react";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
@@ -8,7 +9,7 @@ import { api, ConfirmButton, Note, Section, useAction, type Props } from "./shar
 
 const labels: Record<string, string> = {
   daily: "Run daily at 8 am New York time · up to $1 a run", models: "Models in order, one per line",
-  client_key: "Client key", display_name: "Brand name", product_one_liner: "Product in one line",
+  display_name: "Brand name", product_one_liner: "Product in one line",
   "google_ads.customer_id": "Customer ID", "google_ads.login_customer_id": "Manager ID (optional)",
   "campaigns.testing_campaign_id": "Testing", "campaigns.winners_campaign_id": "Winners", "campaigns.brand_protection_campaign_id": "Brand (read-only)",
   "writes.mode": "Write mode", "relevance.product_context": "Which searches are relevant?",
@@ -51,13 +52,13 @@ export function Settings({ state, reload }: Props) {
   return <div className="space-y-4">
     {groups.map((group) => <Section key={group} title={title(group)} about={
       group === "account" ? "Use one account per app. Save the ID and sync before choosing campaigns." :
-      group === "writes" ? `Off validates only. Ask waits for review. Auto applies changes except budget increases. WRITES_LIVE is ${state.writesLive ? "on" : "off, so all changes only validate"}.` :
-      group === "budget" ? "Use the account currency. Shares add up to 1. A shift of 0.1 means 10%." :
+      group === "writes" ? `Off validates only. Ask waits for review. Budget increases and removal of negatives added outside the app need approval even in Auto. WRITES_LIVE is ${state.writesLive ? "on" : "off, so all changes only validate"}.` :
+      group === "budget" ? "Use the account currency. Shares add up to 1. A shift of 0.1 means 10% of the opening amount each account day." :
       group === "promotion" ? "Use at least three distinct headlines and two descriptions. Safe copy allows competitor bids without using the term in headlines." : undefined}>
       <fieldset disabled={!!busy} className="grid min-w-0 gap-4 sm:grid-cols-2">
         {fields.filter((f) => f.name === group).map(({ path, key, value }) => {
           const label = labels[path] ?? title(key);
-          const change = (v: string | boolean) => setEdits((old) => ({ ...old, [path]: v }));
+          const change = (v: string | boolean) => setEdits((old) => editSetting(old, path, v));
           const shown = edits[path] ?? (Array.isArray(value) ? value.join("\n") : value);
           const options = group === "campaigns" ? state.campaigns.map((c) => [c.id, c.name + " · " + c.id]) :
             key === "testing_ad_group_id" ? state.groups.filter((g) => g.status === "ENABLED" && g.campaignId === (edits["campaigns.testing_campaign_id"] ?? state.settings.campaigns.testing_campaign_id)).map((g) => [g.id, g.name]) :

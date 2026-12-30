@@ -15,7 +15,7 @@ async function dispatch(req: Request): Promise<Response> {
       try { body = JSON.parse(text); } catch { return Response.json({ error: "body must be JSON" }, { status: 400 }); }
     }
   }
-  return handleApi(req.method, url, body);
+  return handleApi(req.method, url, body, req.headers.get("x-forwarded-email")?.trim().toLowerCase() || "service");
 }
 
 export const GET = dispatch;

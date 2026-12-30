@@ -44,6 +44,8 @@ printf %s "$AI_GATEWAY_TOKEN" | $RUN secret $APP AI_GATEWAY_TOKEN
 printf %s "$MONID_API_KEY" | $RUN secret $APP MONID_API_KEY
 ```
 
+Reviews need AI Gateway. If Overview lists `CLOUDFLARE_ACCOUNT_ID`, set the Cloudflare account ID for the Worker.
+
 Only the database is required to start. Skip the manager ID for direct access and the developer token if Google does
 not require it. Only the paid research backup uses Monid. Never print or commit a secret. Turn on Cloudflare Access for
 the Worker. Until then it answers 403. Another account needs its own deploy, slug and database.
@@ -77,14 +79,14 @@ Send only changed settings. Sync and review return a run ID. A manual review use
 
 ## First keywords
 
-Use **From account**, paste a list, or enter a website. Keyword Planner accepts the website alone or with up to 20 phrases.
+**From account** lists enabled Testing keywords. You can also paste a list or enter a website. Keyword Planner accepts the website alone or with up to 20 phrases.
 If the result is thin, ask before pressing **DataForSEO**. It checks the domain's ranking keywords, tries related ideas
-when there are fewer than ten rows and checks intent with a model. Nothing calls the paid backup automatically.
+when there are fewer than ten rows, including none, and checks intent in batches of 25. Nothing calls the paid backup automatically.
 
 Review the list with the user. Suggestions need at least two words. Website results need known volume, at least 10 searches
 by default. Keep only terms the user wants to pay for. The first 25 eligible terms go to Testing as PHRASE by default.
 The app skips duplicates and existing positives and negatives. It uses the selected enabled group or the first enabled
-group. If there is none, it creates Discovery and a responsive search ad in the same request. Sync again after applying.
+group. Changing Testing clears the group selection. If there is no enabled group, it creates Discovery and a responsive search ad in the same request. Sync again after applying.
 
 | What | Call |
 | --- | --- |
@@ -103,16 +105,22 @@ Google Ads access. Set `WRITES_LIVE` to `"true"` in `app.json` and deploy again 
 | --- | --- |
 | `off` or deploy lock off | Google validates the request. Nothing changes. |
 | `ask` | Each change waits for a person. Start here. |
-| `auto` | Changes within the limits apply immediately. Any increase to either budget still waits for a person. |
+| `auto` | Budget increases and removing a negative the app did not add still need approval. Other changes within the limits apply immediately. |
 
-On **Changes**, read the reason and exact request. Approval checks the guards and live resources again. A changed proposal
-is refused. Undo can remove an added negative, resume a paused group or restore previous budgets within the same limits.
-An undo is itself a change. In ask mode approve it separately.
+On **Changes**, read the reason and exact request. Approval checks the guards and live resources again. It uses the
+saved brand verdict for the same term and checks the current name lists. A changed plan or failed guard ends the proposal.
+A temporary read failure, an old sync or an exhausted run limit leaves it waiting. Check the error before approving again.
+
+Undo can remove an added negative, resume a paused group or restore the exact previous budgets. In ask mode approve
+the undo separately. A drop in serving does not prevent a resume or budget restore. The agent skips a change a person
+declined or undid for 30 days. **Propose again** lets a person request a fresh check. It waits for approval even in auto.
+The page shows who approved, refused, requested undo or checked a change. Calls without an email show `service`.
 
 | What | Call |
 | --- | --- |
-| See decisions | `GET /api/changes` |
+| Newest 200 decisions plus all waiting and unknown | `GET /api/changes` |
 | Approve or refuse | `POST /api/changes/<id>/approve` or `/refuse` |
+| Propose a declined or undone change again | `POST /api/changes/<id>/reconsider` |
 | Request undo | `POST /api/changes/<id>/undo` |
 | After a person verified an unknown result in Google Ads | `POST /api/changes/<id>/checked` |
 
@@ -128,21 +136,30 @@ US dollars for app calls. Google bills ad spend separately in the account curren
 | --- | --- | --- |
 | Sync, account keywords, Keyword Planner, validation | Google Ads API | 0 |
 | Review including brand and intent checks | AI Gateway, BEST by default with backups | 1 per run |
-| Recheck a promotion on approval | AI Gateway | 1 per run |
+| Approve a promotion with a saved verdict | Google Ads API | 0 |
+| Propose a promotion again or check an older proposal without a verdict | AI Gateway | 1 per run |
 | Paid website backup including intent | Monid DataForSEO and AI Gateway | 0.25 per run |
 | All paid calls together | `DAILY_LIMIT_USD` | 3 per rolling 24 hours |
 
-A daily review alone has a limit of $30 over 30 days. The app estimates model costs from token counts. Set a spending
-limit at AI Gateway too. Check **Runs** for usage, including failed runs.
+A daily review alone has a limit of $30 over 30 days. Use models with known prices. The client counts reported usage
+and the maximum cost of requests that went unanswered. The app estimates the cost of answers without usage.
+Set a spending limit at AI Gateway too. Check **Runs** for usage, including failed runs.
 
 ## Rules
 
 - The agent can read notes, numbers, health and keywords, check intent, add or remove negatives, promote, pause a Winners
   group and rebalance. It has no keyword research or seed tool. It cannot create campaigns or pause the last Winners group.
-- A promotion needs Testing conversions under the CPA bar. Own names and blocked terms are refused. Competitors are refused
+- A promotion uses all 30 days of spend and conversions for that term across Testing, including groups with no conversions.
+  The total must meet the minimum conversions and CPA limits. Search terms over 30 characters stay out of headlines.
+  Own names and blocked terms are refused. Competitors are refused
   by default. With `safe_copy` the keyword can be used without putting it in a headline. Check ignored names on Overview.
-- The agent cannot raise the combined daily budget. The cap includes Brand. The default step is 10% per campaign.
-- Missing, failed or stale reports block writes. The age limit is 12 hours. A fresh sync cannot hide old campaign numbers.
+- A negative cannot block an enabled target. EXACT matches the whole term. PHRASE matches consecutive words.
+  A spike needs zero conversions, at least half the waste threshold yesterday and more than twice the average of
+  earlier days with spend. A new term only needs the floor and zero conversions.
+- The agent cannot raise the combined daily budget. The cap includes Brand. A cut with no increase is allowed above
+  the cap. The default step is 10% of each opening budget per account day. Undo measures the original change.
+- Writes need all reports synced in the last 12 hours through yesterday in the account time zone. No impressions
+  is a warning. Three complete days without rows block writes if an enabled campaign spent in the seven days before them.
 
 ## Limits
 

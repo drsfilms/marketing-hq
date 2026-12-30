@@ -48,6 +48,7 @@ const coreEnvSchema = z.object({
   // Cloud: a Worker secret. Local and tests omit it and use embedded PGlite.
   DATABASE_URL: z.string().optional(),
   PGLITE_DIR: z.string().optional(),
+  CLOUDFLARE_ACCOUNT_ID: z.string().optional(),
   WRITES_LIVE: z.string().default("false"),
   GOOGLE_ADS_LOGIN_CUSTOMER_ID: z.string().optional(),
   DAILY_LIMIT_USD: z.coerce.number().min(0).max(1000).default(3),

@@ -1,10 +1,9 @@
+import { coreEnv } from "../config";
 import { getScoreboard, dailySpend } from "./scoreboard";
 import { getServingHealth } from "./health";
 import { freshness, stateRows } from "./sync";
 import { connectionProblems, copyReady, roles } from "./settings";
-import type { ClientConfig } from "./types";
-
-import type { CampaignRole } from "./types";
+import { hasPrice, priceWarning, type CampaignRole, type ClientConfig } from "./types";
 import type { ScoreboardRow } from "./scoreboard";
 
 export type KpiTotals = {
@@ -72,6 +71,8 @@ export async function overview(s: ClientConfig) {
   const groups = await stateRows(source, "adGroups");
   const keywords = await stateRows(source, "keywords");
   const missing = connectionProblems(s);
+  if (!s.models.every(hasPrice)) missing.push(priceWarning);
+  if (!coreEnv().CLOUDFLARE_ACCOUNT_ID) missing.push("Set CLOUDFLARE_ACCOUNT_ID for AI Gateway.");
   if (!sync.account) missing.push("Sync the account.");
   else if (sync.stale) missing.push("Sync again. Some reports are old or incomplete.");
   if (!s.display_name || !s.product_one_liner || !s.relevance.product_context) missing.push("Enter the name, product and search intent in Settings.");
@@ -82,10 +83,10 @@ export async function overview(s: ClientConfig) {
   if (!keywords.some((k) => k.campaignId === s.campaigns.testing_campaign_id && !k.negative && k.status === "ENABLED" && k.adGroupStatus === "ENABLED")) {
     missing.push("Add the first keywords to an enabled Testing group.");
   }
-  const { rows } = await getScoreboard(s, [7, 30], "campaign");
+  const { rows } = await getScoreboard(s, [7, 30], "campaign", 0, sync);
   const periods = await Promise.all([7, 30].map(async (days) => ({
-    days, now: totalsForWindow(rows, days), before: totalsForWindow((await getScoreboard(s, [days], "campaign", days)).rows, days),
+    days, now: totalsForWindow(rows, days), before: totalsForWindow((await getScoreboard(s, [days], "campaign", days, sync)).rows, days),
   })));
   return { missing, sync, campaigns, groups, periods, breakdown: campaignBreakdown(rows), daily: await dailySpend(source, sync.through),
-    health: await getServingHealth(s) };
+    health: await getServingHealth(s, sync) };
 }

@@ -16,17 +16,17 @@ import { parseClientConfig } from "./google-ads/types";
 
 // The page and app.mjs call use the same addresses.
 class NotFound extends Error {}
-export async function handleApi(method: string, url: URL, input: unknown): Promise<Response> {
+export async function handleApi(method: string, url: URL, input: unknown, actor = "service"): Promise<Response> {
   try {
     const path = url.pathname.replace(/^\/api\//, "").replace(/\/$/, "");
-    return Response.json(await route(method, path, input, url.searchParams));
+    return Response.json(await route(method, path, input, url.searchParams, actor));
   } catch (e) {
     const error = e instanceof z.ZodError ? e.issues.map((i) => i.path.join(".") + " " + i.message).join(". ") : messageOf(e);
     return Response.json({ error }, { status: e instanceof NotFound ? 404 : 400 });
   }
 }
 
-async function route(method: string, path: string, body: unknown, query: URLSearchParams) {
+async function route(method: string, path: string, body: unknown, query: URLSearchParams, actor: string) {
   switch (`${method} ${path}`) {
     case "GET health": return { ok: true };
     case "GET busy": return { busy: (await spending()).running > 0 };
@@ -46,7 +46,7 @@ async function route(method: string, path: string, body: unknown, query: URLSear
     case "PUT blocked-terms": {
       const { value } = z.strictObject({ value: z.string().max(16000) }).parse(body);
       parseBlockedTerms(value);
-      return withRun({ kind: "blocked terms" }, async () => memorySet((await loadClient()).client_key, "blocked_terms", value));
+      return withRun({ kind: "blocked terms" }, async () => memorySet("blocked_terms", value));
     }
   }
   const run = path.match(/^runs\/(\d{1,9})$/);
@@ -54,10 +54,10 @@ async function route(method: string, path: string, body: unknown, query: URLSear
     const found = await getRun(Number(run[1]));
     if (found) return found;
   }
-  const change = path.match(/^changes\/(\d{1,9})\/(approve|refuse|undo|checked)$/);
+  const change = path.match(/^changes\/(\d{1,9})\/(approve|refuse|undo|checked|reconsider)$/);
   if (method === "POST" && change) {
-    const decision = z.enum(["approve", "refuse", "undo", "checked"]).parse(change[2]);
-    return withRun({ kind: decision }, (r) => review(r, Number(change[1]), decision));
+    const decision = z.enum(["approve", "refuse", "undo", "checked", "reconsider"]).parse(change[2]);
+    return withRun({ kind: decision }, (r) => review(r, Number(change[1]), decision, actor));
   }
   throw new NotFound("Not found.");
 }
@@ -72,7 +72,7 @@ export async function state() {
   const spent = await spending();
   return {
     settings, mode: mode(s), writesLive: live(), price: RESEARCH_LIMIT,
-    blocked: (await memoryGet(s.client_key, ["blocked_terms"]))[0]?.value ?? "",
+    blocked: (await memoryGet(["blocked_terms"]))[0]?.value ?? "",
     note: formatDroppedNameListNote(s.nameListDrops), ...await overview(s), runs: await listRuns(),
     spent: { ...spent, limit24h: coreEnv().DAILY_LIMIT_USD },
   };

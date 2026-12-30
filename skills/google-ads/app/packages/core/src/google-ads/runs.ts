@@ -9,6 +9,7 @@ export interface RunEvent {
 }
 
 export interface Run {
+  kind: string;
   id: number;
   budget: Budget;
   operations: number;
@@ -51,7 +52,7 @@ export async function withRun<T>(what: { kind: string; limitUsd?: number; onStar
   const beat = setInterval(() => void save().catch(() => {}), HEARTBEAT);
   try {
     budget.limit = Math.min(what.limitUsd ?? 1, await left());
-    const result = await work({ id, budget, emit, operations: 0, writes: 0 });
+    const result = await work({ id, kind: what.kind, budget, emit, operations: 0, writes: 0 });
     await save({ status: "done", result: json(result ?? null) });
     return result;
   } catch (error) {

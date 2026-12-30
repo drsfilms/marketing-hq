@@ -8,11 +8,17 @@ import type { Database } from "./types";
 // process uses embedded PGlite, so tests and a local run need no Postgres.
 const globalForDb = globalThis as unknown as { __appDb?: Kysely<Database>; __appDbOpening?: Promise<Kysely<Database>> };
 
+export function createPool(connectionString: string) {
+  const pool = new Pool({ connectionString, max: 8 });
+  pool.on("error", (error) => console.error("Idle Postgres connection dropped.", error.message));
+  return pool;
+}
+
 async function open(): Promise<Kysely<Database>> {
   const url = coreEnv().DATABASE_URL;
   if (url) {
     return new Kysely<Database>({
-      dialect: new PostgresDialect({ pool: new Pool({ connectionString: url, max: 8 }) }),
+      dialect: new PostgresDialect({ pool: createPool(url) }),
     });
   }
   const { openPglite } = await import("./pglite");

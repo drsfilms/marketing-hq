@@ -3,10 +3,9 @@ import { connected } from "@app/client/google-ads";
 import { coreEnv } from "../config";
 import { getDb } from "../db/index";
 import { json } from "./runs";
-import { clientConfigSchema, parseClientConfig, type ClientConfig } from "./types";
+import { clientConfigSchema, storedConfigSchema, parseClientConfig, type ClientConfig } from "./types";
 
 export const DEFAULTS: ClientConfig = {
-  client_key: "default",
   display_name: "",
   product_one_liner: "",
   google_ads: {
@@ -95,7 +94,7 @@ function merge(base: unknown, patch: unknown, path = ""): unknown {
 
 export async function loadSettings(db = getDb()) {
   const row = await db.selectFrom("google_ads_settings").select("data").where("id", "=", 1).executeTakeFirstOrThrow();
-  return clientConfigSchema.parse(merge(DEFAULTS, row.data));
+  return storedConfigSchema.parse(merge(DEFAULTS, row.data));
 }
 
 export const loadClient = async () => parseClientConfig(await loadSettings());
@@ -107,12 +106,12 @@ export async function saveSettings(patch: unknown) {
   if (!plain(patch)) throw new Error("Settings must be an object.");
   return getDb().transaction().execute(async (tx) => {
     const row = await tx.selectFrom("google_ads_settings").select("data").where("id", "=", 1).forUpdate().executeTakeFirstOrThrow();
-    const current = clientConfigSchema.parse(merge(DEFAULTS, row.data));
+    const current = storedConfigSchema.parse(merge(DEFAULTS, row.data));
     const next = clientConfigSchema.parse(merge(current, patch));
-    if (current.google_ads.customer_id !== next.google_ads.customer_id || current.client_key !== next.client_key) {
+    if (current.google_ads.customer_id !== next.google_ads.customer_id) {
       const account = await tx.selectFrom("google_ads_state").select("source").where("report", "=", "account").executeTakeFirst();
       const busy = await tx.selectFrom("google_ads_runs").select("id").where("status", "=", "running").executeTakeFirst();
-      if (account || busy) throw new Error("One account per app. Keep the customer and client key after sync.");
+      if (account || busy) throw new Error("One account per app. Keep the customer ID after sync.");
     }
     const ids = roles.map((r) => next.campaigns[`${r}_campaign_id`]).filter(Boolean);
     if (new Set(ids).size !== ids.length) throw new Error("Pick three different campaigns.");
@@ -151,6 +150,6 @@ export function connectionProblems(s: ClientConfig) {
 
 export function copyReady(s: ClientConfig) {
   const p = s.promotion;
-  return Boolean(p.landing_page_url && p.brand_headline && p.descriptions.length >= 2 &&
+  return Boolean(p.landing_page_url && p.brand_headline && p.descriptions.filter((text) => text.length <= 90).length >= 2 &&
     new Set([p.brand_headline, ...p.headline_pool].map((h) => h.toLowerCase())).size >= 3);
 }

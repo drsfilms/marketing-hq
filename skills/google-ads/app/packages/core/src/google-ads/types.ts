@@ -1,6 +1,11 @@
+import { BEST, FAST } from "@app/client";
 import { z } from "zod";
 import { keepNameShaped, type DroppedNameList } from "./name-list";
 
+// priceOf uses the highest rate for unknown names. Keep only the priced models.
+const priced = new Set([...FAST, ...BEST, "openai/gpt-6.2-sol"]);
+export const hasPrice = (model: string) => priced.has(model);
+export const priceWarning = "Choose models with a known price in Settings.";
 const id = z.string().trim().regex(/^(?:\d+(?:-\d+)*)?$/).transform((v) => v.replace(/-/g, "")).pipe(z.string().regex(/^([1-9]\d{0,19})?$/));
 const customer = z.string().trim().transform((v) => v.replace(/[- ]/g, "")).pipe(z.string().regex(/^(\d{10})?$/, "Use ten digits."));
 const text = z.string().trim().max(4000);
@@ -15,8 +20,7 @@ const campaignIdsSchema = z.object({
   brand_protection_campaign_name: text,
 });
 
-export const clientConfigSchema = z.object({
-  client_key: text.min(1).max(100),
+export const storedConfigSchema = z.object({
   display_name: text,
   product_one_liner: text,
   google_ads: z.object({
@@ -84,6 +88,11 @@ export const clientConfigSchema = z.object({
   }),
 });
 
+// Old settings must still open so a person can replace an unpriced model.
+export const clientConfigSchema = storedConfigSchema.refine((s) => s.models.every(hasPrice), {
+  path: ["models"], message: priceWarning,
+});
+
 export type ClientConfig = z.infer<typeof clientConfigSchema>;
 export type LoadedClientConfig = ClientConfig & {
   nameListDrops: DroppedNameList[];
@@ -91,7 +100,7 @@ export type LoadedClientConfig = ClientConfig & {
 export type CampaignRole = "testing" | "winners" | "brand";
 
 export function parseClientConfig(raw: unknown): LoadedClientConfig {
-  const parsed = clientConfigSchema.parse(raw);
+  const parsed = storedConfigSchema.parse(raw);
   const competitor = keepNameShaped(
     parsed.promotion.competitor_names,
     "competitor_names",
@@ -132,6 +141,10 @@ export function campaignRole(
   if (id === client.campaigns.winners_campaign_id) return "winners";
   if (id === client.campaigns.brand_protection_campaign_id) return "brand";
   return "other";
+}
+
+export function words(value: string): string {
+  return value.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
 }
 
 export function normKey(value: string): string {

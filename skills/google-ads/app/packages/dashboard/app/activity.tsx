@@ -59,13 +59,20 @@ export function Changes({ state, reload }: Props) {
         <strong>#{r.id} · {r.tool.replaceAll("_", " ")}</strong><span className="text-muted-foreground">{when(r.created_at)} · Run #{r.run_id}</span></div>
       <p className="break-words">{[r.input.campaign, r.input.term, r.input.matchType, r.input.adGroupId, r.input.resourceName,
         Array.isArray(r.input.terms) && r.input.terms.join(", "), r.input.reason].filter(Boolean).join(" · ")}</p>
+      {r.approved_by && <p className="break-words">Approved by {r.approved_by}</p>}
+      {r.refused_by && <p className="break-words">Refused by {r.refused_by}</p>}
+      {r.undo_by && <p className="break-words">Undo requested by {r.undo_by}</p>}
+      {r.checked_by && <p className="break-words">Checked by {r.checked_by}</p>}
       {r.plan?.previous && <p>Testing {r.plan.previous.testingDaily} → {String(r.input.testingDaily)} · Winners {r.plan.previous.winnersDaily} → {String(r.input.winnersDaily)}</p>}
       {r.result?.error != null && <p className="break-words">{String(r.result.error)}</p>}
       <details><summary className="cursor-pointer text-muted-foreground">Request and result</summary>
         <pre className="mt-2 max-h-80 overflow-auto whitespace-pre-wrap break-all rounded-md bg-muted p-3 text-xs">{JSON.stringify({ input: r.input, plan: r.plan, result: r.result }, null, 2)}</pre></details>
       {r.status === "waiting" && <div className="flex gap-2">
-        <ConfirmButton size="sm" disabled={disabled} question={state.mode === "off" ? "Validate only?" : "Apply now?"} onConfirm={() => decide(r.id, "approve")}>Approve{r.tool === "promote_search_term" && " · up to $1"}</ConfirmButton>
+        <ConfirmButton size="sm" disabled={disabled} question={state.mode === "off" ? "Validate only?" : "Apply now?"} onConfirm={() => decide(r.id, "approve")}>Approve{r.tool === "promote_search_term" && !r.plan?.brand && " · up to $1"}</ConfirmButton>
         <Button size="sm" variant="outline" disabled={disabled} onClick={() => decide(r.id, "refuse")}>Refuse</Button></div>}
+      {!r.undo_of && (r.status === "undone" || (r.status === "refused" && (r.refused_by || r.result?.reason === "Declined by a person."))) &&
+        <ConfirmButton variant="outline" size="sm" disabled={disabled} question={state.mode === "off" ? "Validate only?" : "Create a new proposal?"}
+          onConfirm={() => decide(r.id, "reconsider")}>Propose again{r.tool === "promote_search_term" && " · up to $1"}</ConfirmButton>}
       {r.status === "applied" && !r.undo_of && ["add_negative", "pause_ad_group", "rebalance_budgets"].includes(r.tool) &&
         <ConfirmButton variant="outline" size="sm" disabled={disabled} question="Request undo?" onConfirm={() => decide(r.id, "undo")}>Undo</ConfirmButton>}
       {r.status === "unknown" && <div className="space-y-2"><p>Check Google Ads. Writes stay blocked until you have checked the result.</p>

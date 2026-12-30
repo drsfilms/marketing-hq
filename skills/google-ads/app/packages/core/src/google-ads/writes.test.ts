@@ -35,8 +35,8 @@ function rsaHeadlineTexts(operations: unknown[]): string[] {
 function draft(term: string, onPrepare: (ops: unknown[]) => void): Draft {
   return {
     keywords: { positives: [], negatives: [] }, groups: [], budgets: [], prepare: onPrepare,
-    terms: async () => [{ term, campaign: "testing", campaignId: "1", adGroupId: "10", adGroupName: "group",
-      spend: 50, clicks: 10, impressions: 100, conversions: 2, cpa: 25 }],
+    terms: async (_, requested) => requested === term ? {
+      spend: 50, clicks: 10, impressions: 100, conversions: 2, cpa: 25 } : undefined,
   };
 }
 
@@ -175,4 +175,20 @@ describe("promoteSearchTerm brand guard", () => {
     assert.equal(result.ok, false);
     assert.equal(result.blocked, "blocked_terms_invalid");
   });
+});
+
+it("keeps long search terms out of headlines and never clips ad copy", async () => {
+  const term = "a long search term with several words";
+  const client = sampleClient();
+  client.promotion.descriptions.push("another description");
+  client.promotion.descriptions.unshift("word ".repeat(17) + "unfinished");
+  client.promotion.headline_pool.push("some headline words " + "unfinished".repeat(2));
+  let ops: any[] = [];
+  const result = await promoteSearchTerm(draft(term, (rows) => { ops = rows; }), client, {
+    term, dryRun: true, loadBlocked: async () => [], judge: async () => ({ kind: "generic", confidence: 1, reason: "" }),
+  });
+  assert.equal(result.ok, true);
+  assert.deepEqual(rsaHeadlineTexts(ops), ["Sample", "Heading one", "Heading two"]);
+  const ad = ops.find((row) => row.adGroupAdOperation).adGroupAdOperation.create.ad.responsiveSearchAd;
+  assert.deepEqual(ad.descriptions.map((d: any) => d.text), ["Description one", "Description two"]);
 });

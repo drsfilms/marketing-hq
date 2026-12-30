@@ -33,6 +33,7 @@ export function Overview({ state: s, reload }: Props) {
       </div>
       <div className="mt-3 space-y-2 text-sm">
         <Note note={note} />
+        {sync.warnings.map((text, i) => <p key={i} className="break-words text-amber-700 dark:text-amber-400">{text}</p>)}
         {latest && <a href="#runs" className="block underline underline-offset-4">Run #{latest.id} · {latest.kind} · {latest.status}</a>}
         {latest?.error && <Note note={{ ok: false, text: latest.error }} />}
         {s.note && <Note note={{ ok: false, text: s.note }} />}

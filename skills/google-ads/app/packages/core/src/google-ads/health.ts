@@ -1,4 +1,5 @@
 import { getScoreboard, type ScoreboardRow } from "./scoreboard";
+import type { freshness } from "./sync";
 import type { ClientConfig } from "./types";
 import { campaignId } from "./types";
 
@@ -59,7 +60,7 @@ function assess(
   };
 }
 
-export async function getServingHealth(client: ClientConfig): Promise<{
+export async function getServingHealth(client: ClientConfig, sync?: Awaited<ReturnType<typeof freshness>>): Promise<{
   testing: CampaignHealth;
   winners: CampaignHealth;
 }> {
@@ -68,7 +69,7 @@ export async function getServingHealth(client: ClientConfig): Promise<{
   const board = await getScoreboard(
     client,
     [recentDays, baselineDays],
-    "campaign",
+    "campaign", 0, sync,
   );
   const recent = board.rows.filter((row) => row.windowDays === recentDays);
   const baseline = board.rows.filter((row) => row.windowDays === baselineDays);

@@ -1,23 +1,26 @@
 import * as google from "@app/client/google-ads";
 import { isDeepStrictEqual as same } from "node:util";
-import type { Selectable } from "kysely";
+import { sql, type Selectable } from "kysely";
 import { getDb } from "../db/index";
 import type { Database } from "../db/types";
+import type { BrandVerdict } from "./brand-guard";
+import { localDay } from "./dates";
 import { getServingHealth } from "./health";
 import { changes, manual } from "./inputs";
 import { keywords } from "./keywords";
 import { judge } from "./model";
 import { json, messageOf, type Run } from "./runs";
-import { getScoreboard, listSearchTerms, waste } from "./scoreboard";
+import { getScoreboard, testingTotals, waste } from "./scoreboard";
 import { connectionProblems, loadClient, loadSettings, mode, roles } from "./settings";
-import { freshness } from "./sync";
-import { normKey, parseClientConfig, type LoadedClientConfig } from "./types";
+import { freshness, stateRows } from "./sync";
+import { normKey, parseClientConfig, words, type LoadedClientConfig } from "./types";
 import { addNegative, pauseAdGroup, promoteSearchTerm, rebalanceBudgets, removeNegative, seedTestingKeywords, type Draft } from "./writes";
 
 type Action = Selectable<Database["google_ads_actions"]>;
 type Amounts = { testingDaily: number; winnersDaily: number };
 export type Plan = {
   validateOnly?: boolean;
+  brand?: { term: string; verdict: BrandVerdict };
   campaigns: string[]; statuses: string[]; operations: unknown[]; previous?: Amounts; resources?: string[]; increase?: boolean;
   negative?: { term: string; matchType: string | null };
 };
@@ -25,18 +28,24 @@ const schemas = { ...changes, ...manual };
 type Tool = keyof typeof schemas;
 
 export function listChanges() {
-  return getDb().selectFrom("google_ads_actions").selectAll().orderBy("id", "desc").execute();
+  const actions = getDb().selectFrom("google_ads_actions");
+  return actions.selectAll().where((eb) => eb.or([
+    eb("status", "in", ["waiting", "unknown"]), eb("id", "in", actions.select("id").orderBy("id", "desc").limit(200)),
+  ])).orderBy("id", "desc").execute();
 }
 async function action(id: number) {
   return getDb().selectFrom("google_ads_actions").selectAll().where("id", "=", id).executeTakeFirstOrThrow();
 }
+
+// Only a failed guard or a changed proposal ends a review before sending.
+class Refusal extends Error {}
 
 function reserve(run: Run, s: LoadedClientConfig, count: number) {
   if (run.operations + count > s.agent.max_api_operations_per_run) throw new Error("api_budget");
   run.operations += count;
 }
 
-async function guards(run: Run, s: LoadedClientConfig, tool: Tool, input: Record<string, unknown>) {
+async function guards(run: Run, s: LoadedClientConfig, tool: Tool, input: Record<string, unknown>, undo: boolean) {
   const source = s.google_ads.customer_id;
   const problems = connectionProblems(s);
   if (problems.length) throw new Error(problems.join(" "));
@@ -45,28 +54,48 @@ async function guards(run: Run, s: LoadedClientConfig, tool: Tool, input: Record
   if (sync.stale || !sync.account) throw new Error("data_stale");
   const unresolved = await getDb().selectFrom("google_ads_actions").select("id").where("status", "in", ["unknown", "sending"]).executeTakeFirst();
   if (unresolved) throw new Error(`Check change #${unresolved.id} in Google Ads first. Its result is unknown.`);
-  if (sync.account.status !== "ENABLED") throw new Error("Check the account status.");
-  const health = await getServingHealth(s);
+  if (sync.account.status !== "ENABLED") throw new Refusal("Check the account status.");
+  if (undo && (tool === "resume_ad_group" || tool === "rebalance_budgets")) return;
+  const health = await getServingHealth(s, sync);
   const target = tool === "seed_testing_keywords" ? "testing" : input.campaign;
   if ((!health.testing.healthy && target !== "winners") || (!health.winners.healthy && target !== "testing")) {
-    throw new Error("safeguard — check serving health.");
+    throw new Refusal("safeguard — check serving health.");
   }
 }
 
+async function accountZone(source: string) {
+  return (await stateRows(source, "account"))[0].timeZone;
+}
+
+async function openingAmounts(source: string, resources: string[], current: Amounts): Promise<Amounts> {
+  const zone = await accountZone(source);
+  const applied = await getDb().selectFrom("google_ads_actions").select("plan")
+    .where("source", "=", source).where("tool", "=", "rebalance_budgets").where("status", "in", ["applied", "undone"])
+    .where(sql<boolean>`timezone(${zone}, applied_at)::date = ${localDay(zone)}::date`).orderBy("applied_at").orderBy("id").execute();
+  const first = new Map<string, number>();
+  for (const { plan } of applied) {
+    if (!plan?.previous || !plan.resources) continue;
+    const [testing, winners] = plan.resources;
+    if (!first.has(testing)) first.set(testing, plan.previous.testingDaily);
+    if (!first.has(winners)) first.set(winners, plan.previous.winnersDaily);
+  }
+  return { testingDaily: first.get(resources[0]) ?? current.testingDaily, winnersDaily: first.get(resources[1]) ?? current.winnersDaily };
+}
+
 // Only these live reads can supply the resources used by a write.
-async function prepare(run: Run, s: LoadedClientConfig, tool: Tool, input: Record<string, unknown>, undo?: Action) {
+async function prepare(run: Run, s: LoadedClientConfig, tool: Tool, input: Record<string, unknown>, undo?: Action, cached?: Plan["brand"]) {
   const source = s.google_ads.customer_id;
   const ids = roles.map((r) => s.campaigns[`${r}_campaign_id`]);
-  if (ids.some((id) => !id) || new Set(ids).size !== 3) throw new Error("campaigns_not_configured");
-  if (undo && (!same(ids, undo.plan?.campaigns) || undo.status !== "applied")) throw new Error("The original change or campaigns changed.");
+  if (ids.some((id) => !id) || new Set(ids).size !== 3) throw new Refusal("campaigns_not_configured");
+  if (undo && (!same(ids, undo.plan?.campaigns) || undo.status !== "applied")) throw new Refusal("The original change or campaigns changed.");
   reserve(run, s, 2);
   const campaigns = await google.campaigns(source);
   const assigned = ids.map((id) => campaigns.find((c) => c.id === id));
-  if (assigned.some((c) => !c || c.status === "REMOVED")) throw new Error("Check the three campaigns.");
-  if (assigned.slice(0, 2).some((c) => c?.channelType !== "SEARCH")) throw new Error("Testing and Winners must be Search campaigns.");
+  if (assigned.some((c) => !c || c.status === "REMOVED")) throw new Refusal("Check the three campaigns.");
+  if (assigned.slice(0, 2).some((c) => c?.channelType !== "SEARCH")) throw new Refusal("Testing and Winners must be Search campaigns.");
   const plan: Plan = { campaigns: ids, operations: [], statuses: assigned.map((c) => c!.status) };
   const draft: Draft = {
-    keywords: { positives: [], negatives: [] }, groups: [], budgets: [], terms: listSearchTerms,
+    keywords: { positives: [], negatives: [] }, groups: [], budgets: [], terms: testingTotals,
     prepare: (ops) => { plan.operations = ops; },
   };
   const dryRun = mode(s) === "off";
@@ -83,21 +112,27 @@ async function prepare(run: Run, s: LoadedClientConfig, tool: Tool, input: Recor
       case "add_negative": {
         const args = changes.add_negative.parse(input);
         const result = await addNegative(draft, s, { ...args, dryRun });
-        if (result.ok && !result.error && !(await waste(s, args))) throw new Error("The search terms do not meet the waste threshold.");
+        if (result.ok && !result.error && !(await waste(s, args))) throw new Refusal("The search terms do not meet the waste threshold.");
         return result;
       }
       case "remove_negative": {
         const args = changes.remove_negative.parse(input);
         const row = draft.keywords.negatives.find((n) => n.resourceName === args.resourceName);
-        if (!row || !args.resourceName.startsWith(`customers/${source}/`)) throw new Error("Check the negative in Google Ads.");
-        if (undo && (normKey(String(undo.input.term)) !== normKey(row.term) || undo.input.matchType !== row.matchType)) throw new Error("The negative changed.");
+        if (!row || !args.resourceName.startsWith(`customers/${source}/`)) throw new Refusal("Check the negative in Google Ads.");
+        if (undo && (normKey(String(undo.input.term)) !== normKey(row.term) || undo.input.matchType !== row.matchType)) throw new Refusal("The negative changed.");
         const owner = row.scope === "campaign" ? "campaignCriteria/" + row.campaignId : "adGroupCriteria/" + row.adGroupId;
-        if (!args.resourceName.startsWith(`customers/${source}/${owner}~`)) throw new Error("Wrong negative owner.");
+        if (!args.resourceName.startsWith(`customers/${source}/${owner}~`)) throw new Refusal("Wrong negative owner.");
         plan.negative = { term: row.term, matchType: row.matchType };
         return removeNegative(draft, s, { ...args, dryRun });
       }
       case "promote_search_term":
-        return promoteSearchTerm(draft, s, { ...changes.promote_search_term.parse(input), dryRun, judge: judge(run.budget) });
+        return promoteSearchTerm(draft, s, { ...changes.promote_search_term.parse(input), dryRun,
+          judge: async (client, term) => {
+            const verdict = cached?.term === term ? cached.verdict : await judge(run.budget)(client, term);
+            if (verdict) plan.brand = { term, verdict };
+            return verdict;
+          },
+        });
       case "pause_ad_group":
       case "resume_ad_group": {
         const args = schemas[tool].parse(input);
@@ -107,7 +142,7 @@ async function prepare(run: Run, s: LoadedClientConfig, tool: Tool, input: Recor
           const row = rows.find((r) => r.campaign === "winners" && r.adGroupId === args.adGroupId);
           const limits = s.winners_guardrails;
           if (!row || row.spend < limits.demote_min_spend || (row.cpa != null && row.cpa <= limits.target_cpa * limits.demote_cpa_multiple)) {
-            throw new Error("The group does not meet the pause threshold.");
+            throw new Refusal("The group does not meet the pause threshold.");
           }
         }
         return result;
@@ -124,73 +159,115 @@ async function prepare(run: Run, s: LoadedClientConfig, tool: Tool, input: Recor
         draft.budgets = assigned.map((c, i) => {
           const b = budgets.find((b) => b.id === c?.budgetId);
           if (!b || !b.amount || b.amount !== c?.budgetAmount || b.period !== "DAILY" || b.status !== "ENABLED" ||
-            b.resourceName !== `customers/${source}/campaignBudgets/${b.id}` || !/^\d+$/.test(b.id)) throw new Error("Check the live daily budgets.");
+            b.resourceName !== `customers/${source}/campaignBudgets/${b.id}` || !/^\d+$/.test(b.id)) throw new Refusal("Check the live daily budgets.");
           if (i < 2 && (b.explicitlyShared || b.referenceCount !== 1 || campaigns.filter((x) => x.budgetId === b.id).length !== 1)) {
-            throw new Error("Cannot change a shared budget.");
+            throw new Refusal("Cannot change a shared budget.");
           }
           return { campaignId: ids[i], daily: b.amount, resourceName: b.resourceName };
         });
         plan.resources = draft.budgets.map((b) => b.resourceName);
         const [t, w] = draft.budgets;
         plan.previous = { testingDaily: t.daily, winnersDaily: w.daily };
-        if (undo && (!same(undo.plan?.resources, plan.resources) || t.daily !== undo.input.testingDaily || w.daily !== undo.input.winnersDaily)) {
-          throw new Error("Budgets changed after this change.");
+        if (undo && (!undo.plan?.previous || !same(undo.plan.resources, plan.resources) || t.daily !== undo.input.testingDaily || w.daily !== undo.input.winnersDaily)) {
+          throw new Refusal("Budgets changed after this change.");
         }
         plan.increase = args.testingDaily > t.daily || args.winnersDaily > w.daily;
-        return rebalanceBudgets(draft, s, { ...args, dryRun, restoring: !!undo });
+        const start = undo ? undefined : await openingAmounts(source, plan.resources, plan.previous);
+        return rebalanceBudgets(draft, s, { ...args, dryRun, start, restore: undo?.plan?.previous });
       }
     }
   };
   const result = await build();
-  if (!result.ok || result.error || !plan.operations.length) throw new Error([result.blocked, result.error].filter(Boolean).join(" ") || "Nothing to change.");
+  if (!result.ok || result.error || !plan.operations.length) {
+    const reason = [result.blocked, result.error].filter(Boolean).join(" ") || "Nothing to change.";
+    if (result.blocked === "classifier_unavailable" || result.blocked === "blocked_terms_unreadable") throw new Error(reason);
+    throw new Refusal(reason);
+  }
   return { plan, result };
 }
 
-async function settle(row: Action, status: string, result: Record<string, unknown>, plan?: Plan) {
+function decisionKey(input: Action["input"]) {
+  const { reason, term, ...rest } = input;
+  if (rest.scope === "campaign") delete rest.adGroupId;
+  return { ...rest, term: typeof term === "string" ? words(term) : term };
+}
+
+async function checkDeclined(row: Action, plan: Plan) {
+  const recent = await getDb().selectFrom("google_ads_actions").select(["input", "updated_at", "plan"])
+    .where("source", "=", row.source).where("tool", "=", row.tool)
+    .where(sql<boolean>`(status = 'undone' or (status = 'refused' and
+      (refused_by is not null or result->>'reason' = 'Declined by a person.')))`)
+    .where("updated_at", ">", sql<Date>`now() - interval '30 days'`).orderBy("updated_at", "desc").execute();
+  const found = recent.find((r) => same(r.plan?.campaigns, plan.campaigns) && same(decisionKey(r.input), decisionKey(row.input)));
+  if (found) throw new Refusal("A person declined this on " + localDay(await accountZone(row.source), found.updated_at) + ".");
+}
+
+async function addedHere(row: Action, plan: Plan) {
+  // Both operations create the negative first. Verify its identity as well as its name.
+  const additions = await getDb().selectFrom("google_ads_actions").select(["tool", "input"])
+    .where("source", "=", row.source).where("status", "=", "applied").where("tool", "in", ["add_negative", "promote_search_term"])
+    .where(sql<boolean>`result->'resourceNames'->>0 = ${row.input.resourceName}`).execute();
+  return additions.some(({ tool, input }) => (tool === "promote_search_term" ? "EXACT" : input.matchType) === plan.negative?.matchType &&
+    normKey(String(input.term)) === normKey(plan.negative?.term ?? ""));
+}
+
+async function settle(row: Action, status: string, result: Record<string, unknown>, plan?: Plan, actor?: string) {
   await getDb().transaction().execute(async (tx) => {
-    await tx.updateTable("google_ads_actions").set({ status, result: json(result), updated_at: new Date(), ...(plan && { plan: json(plan) }) })
+    await tx.updateTable("google_ads_actions").set({
+      status, result: json(result), updated_at: new Date(), ...(plan && { plan: json(plan) }),
+      ...(status === "applied" && { applied_at: new Date() }),
+      ...(actor && status === "refused" && { refused_by: actor }),
+      ...(actor && status === "checked" && { checked_by: actor }),
+    })
       .where("id", "=", row.id).where("status", "=", row.status).returning("id").executeTakeFirstOrThrow();
     if (row.undo_of && status === "applied") {
-      await tx.updateTable("google_ads_actions").set({ status: "undone", updated_at: new Date() })
+      await tx.updateTable("google_ads_actions").set({ status: "undone", undo_by: row.undo_by, updated_at: new Date() })
         .where("id", "=", row.undo_of).where("status", "=", "applied").returning("id").executeTakeFirstOrThrow();
     }
   });
   return { ...result, id: row.id, status, applied: status === "applied" };
 }
 
-export async function propose(run: Run, s: LoadedClientConfig, tool: Tool, data: unknown, undoOf?: number) {
+export async function propose(run: Run, s: LoadedClientConfig, tool: Tool, data: unknown, undoOf?: number, undoBy?: string) {
   const input = schemas[tool].parse(data);
   const row = await getDb().insertInto("google_ads_actions").values({
-    run_id: run.id, tool, source: s.google_ads.customer_id, input: json(input), status: "checking", undo_of: undoOf,
+    run_id: run.id, tool, source: s.google_ads.customer_id, input: json(input), status: "checking", undo_of: undoOf, undo_by: undoBy,
   }).returningAll().executeTakeFirstOrThrow();
   return execute(run, s, row);
 }
 
-async function execute(run: Run, s: LoadedClientConfig, row: Action) {
+async function execute(run: Run, s: LoadedClientConfig, row: Action, approver?: string) {
   const approving = row.status === "waiting";
   const source = s.google_ads.customer_id, tool = row.tool as Tool;
   const validateOnly = mode(s) === "off";
   let pending = row;
   try {
-    if (row.source !== source || !Object.hasOwn(schemas, tool)) throw new Error("Wrong customer or action.");
-    await guards(run, s, tool, row.input);
-    const { plan, result } = await prepare(run, s, tool, row.input, row.undo_of ? await action(row.undo_of) : undefined);
-    if (approving && !same(row.plan, plan)) throw new Error("The live state or the proposed change has changed.");
+    if (row.source !== source || !Object.hasOwn(schemas, tool)) throw new Refusal("Wrong customer or action.");
+    await guards(run, s, tool, row.input, !!row.undo_of);
+    const { plan, result } = await prepare(run, s, tool, row.input, row.undo_of ? await action(row.undo_of) : undefined, row.plan?.brand);
+    if (approving) {
+      // Proposals saved before verdicts were recorded still need the full check.
+      const { brand, ...request } = plan;
+      if (!same(row.plan, row.plan?.brand ? plan : request)) throw new Refusal("The live state or the proposed change has changed.");
+    }
+    const agent = run.kind === "agent" || run.kind === "daily";
+    if (agent) await checkDeclined(row, plan);
+    const needsReview = agent && tool === "remove_negative" && !await addedHere(row, plan);
     const waiting = await getDb().selectFrom("google_ads_actions").select(["id", "plan", "undo_of"]).where("status", "=", "waiting")
       .where("id", "!=", row.id).execute();
     if (waiting.some((w) => same(w.plan?.operations, plan.operations) || (row.undo_of && w.undo_of === row.undo_of))) throw new Error("Already waiting for review.");
-    await guards(run, s, tool, row.input);
+    await guards(run, s, tool, row.input, !!row.undo_of);
     if (!same(s, await loadClient())) throw new Error("Settings changed. Review again.");
     reserve(run, s, plan.operations.length);
     run.writes++;
-    if (!approving && !validateOnly && (mode(s) === "ask" || plan.increase)) return settle(row, "waiting", result, plan);
+    if (!approving && !validateOnly && (mode(s) === "ask" || run.kind === "reconsider" || plan.increase || needsReview)) return settle(row, "waiting", result, plan);
 
     // Commit the exact request before sending. Never hold a transaction across a network call.
     pending = await getDb().transaction().execute(async (tx) => {
       await tx.selectFrom("google_ads_runs").select("id").where("id", "=", run.id).where("status", "=", "running").forUpdate().executeTakeFirstOrThrow();
       await tx.selectFrom("google_ads_settings").select("id").where("id", "=", 1).forUpdate().executeTakeFirstOrThrow();
       if (!same(s, parseClientConfig(await loadSettings(tx)))) throw new Error("Settings changed. Review again.");
-      return tx.updateTable("google_ads_actions").set({ status: "sending", sending_run: run.id, plan: json({ ...plan, validateOnly }), updated_at: new Date() })
+      return tx.updateTable("google_ads_actions").set({ status: "sending", approved_by: approver, sending_run: run.id, plan: json({ ...plan, validateOnly }), updated_at: new Date() })
         .where("id", "=", row.id).where("status", "=", row.status).returningAll().executeTakeFirstOrThrow();
     });
     const answer = await google.mutate(source, plan.operations, { validateOnly });
@@ -199,7 +276,14 @@ async function execute(run: Run, s: LoadedClientConfig, row: Action) {
     if (!validateOnly && (answer.partialFailureError || names.length !== plan.operations.length)) throw new Error("Incomplete answer. Check Google Ads.");
     return await settle(pending, validateOnly ? "validated" : "applied", { ...result, applied: !validateOnly, resourceNames: names });
   } catch (error) {
-    const sent = (error as { sent?: boolean | null }).sent;
+    const { sent, providerStatus } = error as { sent?: boolean | null; providerStatus?: number };
+    if (approving && pending.status === "sending" && sent === false &&
+        (providerStatus == null || [401, 403, 429].includes(providerStatus))) {
+      return settle(pending, "waiting", { ok: false, error: messageOf(error) }, row.plan!);
+    }
+    if (approving && pending.status === "waiting" && !(error instanceof Refusal)) {
+      return { id: row.id, status: "waiting", ok: false, applied: false, error: messageOf(error) };
+    }
     const unknown = pending.status === "sending" && !validateOnly && sent !== false;
     const outcome = await settle(pending, unknown ? "unknown" : "refused", { ok: false, error: messageOf(error) });
     if ((error as { code?: string }).code === "BUDGET") throw error;
@@ -207,20 +291,26 @@ async function execute(run: Run, s: LoadedClientConfig, row: Action) {
   }
 }
 
-export async function review(run: Run, id: number, decision: "approve" | "refuse" | "undo" | "checked") {
+export async function review(run: Run, id: number, decision: "approve" | "refuse" | "undo" | "checked" | "reconsider", actor: string) {
   const s = await loadClient(), row = await action(id);
-  if (decision === "checked" && row.status === "unknown") return settle(row, "checked", { ...row.result, checked: true });
-  if (decision === "refuse" && row.status === "waiting") return settle(row, "refused", { reason: "Declined by a person." });
-  if (decision === "approve" && row.status === "waiting") return execute(run, s, row);
+  if (decision === "reconsider" && !row.undo_of && (row.status === "undone" ||
+      (row.status === "refused" && (row.refused_by || row.result?.reason === "Declined by a person.")))) {
+    const ids = roles.map((r) => s.campaigns[`${r}_campaign_id`]);
+    if (row.source !== s.google_ads.customer_id || !same(ids, row.plan?.campaigns)) throw new Error("The campaigns changed.");
+    return propose(run, s, row.tool as Tool, row.input);
+  }
+  if (decision === "checked" && row.status === "unknown") return settle(row, "checked", { ...row.result, checked: true }, undefined, actor);
+  if (decision === "refuse" && row.status === "waiting") return settle(row, "refused", { reason: "Declined by a person." }, undefined, actor);
+  if (decision === "approve" && row.status === "waiting") return execute(run, s, row, actor);
   if (decision !== "undo" || row.status !== "applied" || row.undo_of) throw new Error("This change is no longer available.");
   const reason = `Undo #${id}`;
   switch (row.tool) {
     case "add_negative":
-      return propose(run, s, "remove_negative", { reason, campaign: row.input.campaign, resourceName: (row.result?.resourceNames as string[])?.[0] }, id);
+      return propose(run, s, "remove_negative", { reason, campaign: row.input.campaign, resourceName: (row.result?.resourceNames as string[])?.[0] }, id, actor);
     case "pause_ad_group":
-      return propose(run, s, "resume_ad_group", { reason, campaign: "winners", adGroupId: row.input.adGroupId }, id);
+      return propose(run, s, "resume_ad_group", { reason, campaign: "winners", adGroupId: row.input.adGroupId }, id, actor);
     case "rebalance_budgets":
-      return propose(run, s, "rebalance_budgets", { reason, ...row.plan?.previous }, id);
+      return propose(run, s, "rebalance_budgets", { reason, ...row.plan?.previous }, id, actor);
     default: throw new Error("This change cannot be undone.");
   }
 }

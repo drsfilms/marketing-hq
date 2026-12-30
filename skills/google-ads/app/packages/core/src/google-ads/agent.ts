@@ -38,10 +38,10 @@ const tools = (Object.keys(schemas) as Tool[]).map((name) => {
 
 async function execute(run: Run, s: LoadedClientConfig, name: Tool, args: unknown) {
   switch (name) {
-    case "memory_get": return { items: await memoryGet(s.client_key, read[name].parse(args).keys) };
+    case "memory_get": return { items: await memoryGet(read[name].parse(args).keys) };
     case "memory_set": {
       const { key, value } = read[name].parse(args);
-      return memorySet(s.client_key, key, value);
+      return memorySet(key, value);
     }
     case "get_scoreboard": {
       const { windows, groupBy } = read[name].parse(args);
