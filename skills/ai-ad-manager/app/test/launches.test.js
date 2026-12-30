@@ -427,9 +427,9 @@ test("Approval and delivery",async t=>{
   });
 
   await t.test("Launch settlement by target and send outcome",async t=>{
-    const clone=()=>stage({type:"clone_adset",sourceTargeting:{},sourceAdSetId:"1",newName:"Copy",
-      includeAudiences:[{id:"8"}],dailySpendCap:5000,adIds:["31"]});
-    const get=id=>({id,name:"Same",account_id:"11",targeting:{}});
+    const clone=(extra={})=>stage({type:"clone_adset",sourceTargeting:{},sourceAdSetId:"1",newName:"Copy",
+      includeAudiences:[{id:"8"}],dailySpendCap:5000,adIds:["31"],...extra});
+    const get=id=>({id,name:"Same",account_id:"11",targeting:{},campaign_id:"7",created_time:new Date().toISOString()});
     t.mock.method(meta,"get",async id=>get(id));
     for (const lost of ["1/copies","42","refused"]) await t.test("Finish a copy after "+lost,async t=>{
       const calls=[];
@@ -470,6 +470,57 @@ test("Approval and delivery",async t=>{
       assert.equal(calls[0][1].targeting.targeting_automation.advantage_audience,0);
       assert.equal(calls[0][1].daily_spend_cap,5000);
       assert.ok(out.launch.package.results.every(r=>r.state==="ok"));
+    });
+    await t.test("Review verifies the copied ad set before settling a lost copy",async t=>{
+      const l=await clone({targetCampaignId:"7"});
+      t.mock.method(meta,"post",async()=>{throw Object.assign(Error("Lost"),{sent:null});});
+      await approve(l,502);
+      const created=offset=>new Date(new Date(l.created_at).getTime()+offset).toISOString();
+      t.mock.method(meta,"get",async (id,{fields})=>{
+        for(const key of ["campaign_id","created_time","account_id","targeting"]) assert.ok(fields.split(",").includes(key));
+        const set=get(id);
+        if(id==="51") return {...set,created_time:created(-61000)};
+        if(id==="52") return {id,account_id:"11",campaign_id:"7",created_time:created(0),adset_id:"1"};
+        if(id==="53") return {...set,account_id:"12"};
+        if(id==="54") return {...set,campaign_id:"8"};
+        if(id==="55") throw Error("Read failed");
+        if(id==="56") return {...set,created_time:null};
+        return {...set,created_time:created(-60000)};
+      });
+      for(const [adId,reason] of [["1",/source/i],["51",/older|before/i],["52",/ad set/i],
+        ["53",/account/i],["54",/campaign/i],["55",/read|verify/i],["56",/creation|created/i]]){
+        const denied=await review(l,{status:"applied",adId},400);
+        assert.match(denied.error,reason);
+        assert.equal((await db.getLaunch(l.id)).status,"unknown");
+        const {rows:[action]}=await pool.query("SELECT status,reviewed_by FROM ad_actions WHERE launch_id=$1",[l.id]);
+        assert.deepEqual(action,{status:"unknown",reviewed_by:null});
+      }
+      await review(l,{status:"applied",adId:"57"});
+      const done=await db.getLaunch(l.id);
+      assert.equal(done.external_id,"57");
+      assert.deepEqual(done.package.results.map(r=>r.state),["ok","not_sent","not_sent"]);
+    });
+    await t.test("Finishing a copy keeps distinct ids for two ads with the same name",async t=>{
+      const l=await clone({adIds:["31","32"]});
+      let repairing=false;
+      const copies=[];
+      t.mock.method(meta,"post",async edge=>{
+        if(edge==="1/copies") return {copied_adset_id:"61"};
+        if(edge==="61") return {success:true};
+        copies.push(edge);
+        if(edge==="31/copies") return {copied_ad_id:"62"};
+        if(!repairing) throw Object.assign(Error("Limit"),{sent:false});
+        return {copied_ad_id:"63"};
+      });
+      await approve(l);
+      repairing=true;
+      t.mock.method(meta,"all",async edge=>{
+        assert.equal(edge,"61/ads");
+        return [get("62")];
+      });
+      const {launch}=await post(path(l)+"/copy-missing-ads",{});
+      assert.deepEqual(copies,["31/copies","32/copies","32/copies"]);
+      assert.deepEqual(require("../src/launches").ads(launch).map(r=>r.adId),["62","63"]);
     });
     await t.test("A retry holds targets across branches until rejection or failure",async()=>{
       const root=await stage({targets:three});

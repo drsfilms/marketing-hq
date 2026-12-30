@@ -147,17 +147,17 @@ async function review(id,{status,adId},actor) {
     const pause=a.target_id?.startsWith("pause:");
     const r=l.package.results.find(t=>t.state==="unknown" && (!a.target_id || t.target===a.target_id));
     const complete=l.status==="unknown" && r || pause && l.parent_id && l.status==="pushed";
+    if (r && status==="applied" && creates(a)) {
+      if (!adId || !(a.source==="reddit"?/^[\w-]+$/:/^\d+$/).test(adId)) throw Error("Enter the confirmed ad id");
+      if (l.channel==="meta" && r.target==="container") await require("./meta").checkCopiedSet(l,adId);
+    }
     await ownedTransaction(async tx=>{
       await settle(tx);
       if (!complete) {
         if (direct) throw Error("Already reviewed");
         return;
       }
-      if (r) {
-        if (status==="applied" && creates(a) &&
-            (!adId || !(a.source==="reddit"?/^[\w-]+$/:/^\d+$/).test(adId))) throw Error("Enter the confirmed ad id");
-        settleTarget(l,r,{...a,status},adId);
-      }
+      if (r) settleTarget(l,r,{...a,status},adId);
       await save(l,"pushing",{},tx);
     });
     if (!complete) return [{id}];

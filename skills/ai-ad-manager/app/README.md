@@ -127,7 +127,9 @@ landing pages, headlines, descriptions and total daily budget cap before enablin
 The app blocks writes when required reports are missing, failed or older than 12 hours. It records the action before
 sending. A lost answer blocks more writes to the account. Check the platform, including the object id, status and time.
 In Account settings mark the action applied or failed only after confirming the result. Enter the confirmed id
-when an ad or copy was created. For Reddit, only POST needs an id. Google keyword batches and Meta setup
+when an ad or copy was created. For a lost Meta copy, the app checks that the id is a different ad set in the
+selected account and any specified destination campaign, created no more than a minute before the launch.
+For Reddit, only POST needs an id. Google keyword batches and Meta setup
 need no id. Confirming an upload or creative leaves the target failed and ready to retry.
 Reviewing a revision can pause old ads. An interrupted launch or core negative without an open action has its own
 review in Settings. Unsent negatives go back to pending.

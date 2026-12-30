@@ -1711,6 +1711,29 @@ function setupPatch(pkg) {
   };
 }
 
+async function checkCopiedSet(launch,id) {
+  const p=launch.package;
+  if (!require("./guards").isMetaId(id) || (typeof id==="number" && !Number.isSafeInteger(id)))
+    throw Error("Enter the exact copied ad set id");
+  if (BigInt(id)===BigInt(p.sourceAdSetId)) throw Error("That is the source ad set. Enter the copy's id.");
+  let set;
+  try {
+    // Ads also have campaign_id, created_time and account_id. Only ad sets have targeting.
+    set=await graphGet(id+"?fields=campaign_id,created_time,account_id,targeting");
+  } catch {
+    throw Error("Could not read the copy from Meta. Check the ad set id and access.");
+  }
+  if (!set?.campaign_id || !set.targeting || typeof set.targeting!=="object" || set.adset_id)
+    throw Error("Meta did not confirm that this id belongs to an ad set");
+  if (p.account!==accountId() || "act_"+set.account_id!==p.account)
+    throw Error("The ad set must belong to the selected account used for this launch");
+  if (p.targetCampaignId && String(set.campaign_id)!==String(p.targetCampaignId))
+    throw Error("The ad set is outside the destination campaign");
+  const created=Date.parse(set.created_time);
+  if (!Number.isFinite(created)) throw Error("Meta did not return a valid creation time for this ad set");
+  if (created<new Date(launch.created_at).getTime()-60000) throw Error("The ad set is older than this launch");
+}
+
 async function setupAdSet(id,patch) {
   if (!patch || !id) throw Error("Missing ad set or approved setup");
   return writes.track({targetId:"setup"},()=>graphPost(String(id),patch));
@@ -1899,7 +1922,7 @@ module.exports = {
   listAdsInAdSet,
   listCustomAudiences,
   listSavedAudiences,
-  duplicateAdSet, setupPatch, setupAdSet, copyAdsIntoAdSet,
+  duplicateAdSet, setupPatch, checkCopiedSet, setupAdSet, copyAdsIntoAdSet,
   pagesInfo,
   instagramInfo,
   placementPlan,
