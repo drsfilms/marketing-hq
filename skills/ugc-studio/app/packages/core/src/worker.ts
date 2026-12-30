@@ -2,17 +2,17 @@
 // Background worker. Two queues in Postgres:
 //   projects  website → research → scripts (2 at a time)
 //   videos    script x avatar → MP4 (VIDEO_LANES at a time, default 10; the paid steps are remote waits)
-// Heavy local work (ffmpeg, the python word fixer) runs one at a time: the container has
-// half a CPU and 512 MB. A job whose heartbeat goes stale (worker restart) is queued again and resumes
+// Heavy local work (ffmpeg, the python word fixer) runs one at a time: the container has one CPU. A job whose heartbeat goes stale (worker restart) is queued again and resumes
 // from its saved files; paid tool calls replay for free through their idempotency keys.
 import { readFileSync, existsSync, readdirSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { pool, q, one, setProject, setVideo, logVideo } from "./db/sql";
-import { semaphore, sleep } from "./tools";
+import { Budget } from "@app/client";
+import { semaphore, sleep, working } from "./tools";
 import * as store from "./storage";
 import { renderVideo, BAD_TAKE } from "./render";
-import { fetchSite, product as productBrief, reddit, insights as findInsights } from "./research";
+import { readSite, product as productBrief, reddit, insights as findInsights } from "./research";
 import { writeScripts } from "./writer";
 import { APP } from "./media";
 import { backfill, makeThumb } from "./links";
@@ -24,58 +24,70 @@ export const heavy = semaphore(Number(coreEnv().HEAVY_LANES || 1));
 let stop = false, started = false;
 const active = { videos: 0, projects: 0 };
 
+// Dollars for one website: about 0.25 is expected (the brief, the Reddit threads, 10 scripts).
+export const RESEARCH_USD = 0.25, RESEARCH_LIMIT = 0.75;
+const scriptsLimit = (n) => 0.25 + 0.05 * n;
+
 // ---------- research project ----------
 export async function processProject(p) {
   const beat = setInterval(() => pool.query("UPDATE projects SET heartbeat_at = now() WHERE id = $1", [p.id]).catch(() => {}), 60_000);
+  const budget = new Budget(RESEARCH_LIMIT), before = p.usd || 0;
+  const spent = () => ({ usd: before + budget.usd });
   try {
-    let prod = p.product, credits = p.credits || 0;
+    let prod = p.product;
     if (!prod) {
       await setProject(p.id, { stage: "reading the website" });
-      const site = await fetchSite(p.url);
-      const r = await productBrief(p.url, site);
-      prod = r.data; credits += r.credits;
-      await setProject(p.id, { product: prod, brand: prod.brand, credits });
+      const site = await readSite(p.url, { budget });
+      prod = (await productBrief(p.url, site, budget)).data;
+      await setProject(p.id, { product: prod, brand: prod.brand, ...spent() });
     }
     let corpusKey = `projects/${p.id}/corpus.md`, threads = p.threads;
     if (!(await store.exists(corpusKey))) {
       await setProject(p.id, { stage: `searching Reddit (${(prod.queries || []).length} searches)` });
-      const r = await reddit(prod.queries || [], { key: `ugc-p${p.id}` });
+      const r = await reddit(prod.queries || [], { key: `ugc-p${p.id}`, budget });
       await store.putBuffer(corpusKey, Buffer.from(r.corpus), "text/markdown");
-      threads = r.threads; credits += r.calls * 0.22;
-      await setProject(p.id, { threads, credits });
+      threads = r.threads;
+      await setProject(p.id, { threads, ...spent() });
     }
     let ins = p.insights;
     if (!ins) {
       await setProject(p.id, { stage: `finding pains + desired outcomes in ${threads} threads` });
       const tmp = join("/tmp", `corpus-${p.id}.md`);
       await store.getFile(corpusKey, tmp);
-      const r = await findInsights(p.url, prod, readFileSync(tmp, "utf8"));
-      ins = r.data; credits += r.credits;
-      await setProject(p.id, { insights: ins, credits });
+      ins = (await findInsights(p.url, prod, readFileSync(tmp, "utf8"), budget)).data;
+      await setProject(p.id, { insights: ins, ...spent() });
     }
     const have = await one("SELECT count(*)::int n FROM scripts WHERE project_id = $1", [p.id]);
-    if (p.n > 0 && have.n === 0) await addScripts(p.id, p.n, p.styles);
+    if (p.n > 0 && have.n === 0) await addScripts(p.id, p.n, p.styles, "", budget);
     await setProject(p.id, { status: "done", stage: null, error: null });
   } catch (e) {
     await setProject(p.id, { status: "error", stage: null, error: String(e.message || e).slice(0, 1000) });
-  } finally { clearInterval(beat); }
+  } finally {
+    clearInterval(beat);
+    await setProject(p.id, spent());
+  }
 }
 
-export async function addScripts(projectId, n, styles, extra = "") {
+export async function addScripts(projectId, n, styles, extra = "", budget = new Budget(scriptsLimit(n))) {
   const p = await one("SELECT * FROM projects WHERE id = $1", [projectId]);
   await setProject(projectId, { stage: `writing ${n} scripts` });
   const av = p.avatar_id ? await one("SELECT persona FROM avatars WHERE id = $1", [p.avatar_id]) : null;
   const avoid = (await q("SELECT text FROM scripts WHERE project_id = $1", [projectId])).map((s) => s.text.split(".")[0]);
-  const r = await writeScripts({ url: p.url, product: p.product, insights: p.insights, n, styles, speaker: av && av.persona, extra, avoid });
+  const before = budget.usd;
+  let scripts;
+  try {
+    scripts = await writeScripts({ url: p.url, product: p.product, insights: p.insights, n, styles, speaker: av && av.persona, extra, avoid, budget });
+  } finally {
+    await pool.query("UPDATE projects SET usd = usd + $2, stage = NULL WHERE id = $1", [projectId, budget.usd - before]);
+  }
   const ids = [];
-  for (const s of r.scripts) {
+  for (const s of scripts) {
     ids.push((await one(`INSERT INTO scripts (project_id, style, angle, pain, persona, text, words, fits, claims, brand)
       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10) RETURNING id`, [projectId, s.style, s.angle, s.pain, s.persona, s.text, s.words, s.fits, JSON.stringify(s.claims), p.brand])).id);
   }
   // Research started from a board: the new scripts become rows on that board.
   if (p.board_id && ids.length) await pool.query("UPDATE boards SET script_ids = script_ids || $2::jsonb, updated_at = now() WHERE id = $1", [p.board_id, JSON.stringify(ids)]);
-  await pool.query("UPDATE projects SET credits = credits + $2, stage = NULL WHERE id = $1", [projectId, r.credits]);
-  return r.scripts.length;
+  return scripts.length;
 }
 
 // ---------- video ----------
@@ -106,7 +118,7 @@ async function processVideo(v) {
       await logVideo(v.id, "canceled");
       return;
     }
-    const msg = String(e.message || e);
+    const msg = String(e.message || e) + (e.code === "BUDGET" ? ". A new take gets a new limit." : "");
     await setVideo(v.id, { status: "error", stage: null, error: msg.slice(0, 1000) });
     await logVideo(v.id, "error: " + msg.slice(0, 1500));
   } finally {
@@ -157,7 +169,7 @@ export function startWorker() {
     .then(() => pool.query("UPDATE projects SET status = 'queued' WHERE status = 'running'"))
     .finally(loop);
   // Small JPEGs for older avatars + videos (one at a time, after the seed has had a head start).
-  setTimeout(() => backfill(heavy).catch((e) => console.error("backfill:", e && e.message)), 20_000);
+  setTimeout(() => working(backfill(heavy)).catch((e) => console.error("backfill:", e && e.message)), 20_000);
 }
 export function stopWorker() { stop = true; }
 
@@ -172,14 +184,21 @@ export async function releaseFinishedHolders({ stale = true } = {}) {
 }
 export const workerStats = () => ({ ...active });
 
-// ---------- boot: built-in avatars + the shared voice ----------
-export const SEED_VOICE_ID = "Voice3f1a8bc91792169825";
-export async function seed() {
+// Is there work that a sleeping container would lose?
+export async function busy() {
+  const r = await one(`SELECT (SELECT count(*) FROM videos WHERE status IN ('queued', 'running'))::int
+    + (SELECT count(*) FROM projects WHERE status IN ('queued', 'running'))::int AS n`);
+  return r.n > 0 || (globalThis.__ugcWork || 0) > 0;
+}
+
+// ---------- boot: built-in avatars + the shared voice (cloned on its first use, voice.ts) ----------
+export const seed = () => working(plant());
+async function plant() {
   const v = await one("SELECT count(*)::int n FROM voices");
   if (!v.n) {
     const ref = join(APP, "seed", "voice-ref.mp3");
     const key = existsSync(ref) ? await store.putFile("voices/default/voice-ref.mp3", ref) : null;
-    await pool.query("INSERT INTO voices (id, name, voice_id, ref_key) VALUES ('default', 'Default voice', $1, $2) ON CONFLICT DO NOTHING", [SEED_VOICE_ID, key]);
+    await pool.query("INSERT INTO voices (id, name, voice_id, ref_key) VALUES ('default', 'Default voice', NULL, $1) ON CONFLICT DO NOTHING", [key]);
   }
   // Built-in avatars: app/seed/avatars/<slug>/avatar.jpg + avatar.json. Each is added once, so a new folder shows up
   // on the next deploy and an avatar someone removed stays removed. avatar.json "version" (default 1) is part of the
@@ -199,7 +218,7 @@ export async function seed() {
       [old.id, key, meta.persona || "", JSON.stringify(meta.tags || [])]); }
     else id = (await one(`INSERT INTO avatars (name, persona, tags, voice, image_key) VALUES ($1,$2,$3::jsonb,'default',$4) RETURNING id`,
       [meta.name, meta.persona || "", JSON.stringify(meta.tags || []), key])).id;
-    await makeThumb(id, key, heavy).catch((e) => console.error(`thumb ${slug}:`, e.message));
+    await makeThumb(id, key, heavy, join(dir, slug, "avatar.jpg")).catch((e) => console.error(`thumb ${slug}:`, e.message));
   }
   // The first test avatar (Maria, Oct 2026) is the same look as 01-latina-wavy: hide it, keep its videos.
   await pool.query("UPDATE avatars SET archived = true WHERE image_key = 'avatars/seed-maria.jpg'");

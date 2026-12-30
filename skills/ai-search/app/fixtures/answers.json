@@ -1,0 +1,138 @@
+{
+ "gemini": {
+  "text": "For a small ecommerce brand, choosing a marketing dashboard comes down to balancing cost, setup time, and how cleanly it connects your ad spend (Meta, Google, TikTok) with your actual store revenue (Shopify, WooCommerce).\n\nThe best tools are categorized below by budget and technical comfort level so you can find the right fit.\n\n1. The Best Free / Low-Cost Route (DIY & Customizable)\n\nLooker Studio (formerly Google Data Studio) + Coupler.io or Supermetrics\n\nBest for: Founders who want complete control over how their data looks without paying heavy monthly SaaS fees.\n\nHow it works: Looker Studio is entirely free to use as a visualization layer. However, it doesn't natively pull Facebook or TikTok ads easily without a connector. You use a tool like Coupler.io (very budget-friendly) or Supermetrics to pipe data from Meta Ads, Google Ads, and Shopify into a Google Sheet or directly into Looker Studio.\n\nPros: Highly customizable; you can build exact views for Blended ROAS, CPA, and daily spend; free reporting canvas.\n\nCons: Requires manual setup; if an API breaks or an ad account updates its schema, you may have to fix the data mappings yourself.\n\n2. The Best Plug-and-Play Dashboard (Fastest Setup)\n\nDatabox\n\nBest for: Small teams that want pre-built ecommerce templates up and running in less than an hour.\n\nHow it works: Databox has native, pre-built integrations with Shopify, Meta Ads, Google Analytics 4, and Google Ads. You log in, select a pre-made \"Ecommerce Ad Performance\" template, and your metrics populate automatically.\n\nPros: Incredible template library; allows you to pull metrics from multiple sources into a single block; offers a functional free tier and intuitive mobile apps.\n\nCons: Deep historical analysis or complex data-blending (like custom attribution modeling) requires higher-tier paid plans.\n\n3. The Best Specialized E-commerce & Attribution Platforms (For Scaling Brands)\n\nIf you are moving past the early stages and find that Meta and Shopify are reporting completely different numbers due to iOS privacy changes, specialized DTC analytics platforms are worth the investment:\n\nTriple Whale / Polar Analytics:\n\nBest for: Shopify-first brands that need an accurate \"Blended ROAS\" and want to stop guessing how Meta, TikTok, and Google overlap.\n\nWhy consider them: They automatically stitch together your ad spend with store profit margins, offering a clean dashboard showing your actual Contribution Margin (CM) rather than inflated platform metrics.\n\nCons: Significantly more expensive than general dashboard tools (usually starting around $100–$300+/month).\n\nSummary Recommendation\n\nIf you have a tight budget and don't mind spending an afternoon building it: Go with Looker Studio + Coupler.io. You’ll get a professional dashboard for a fraction of the cost.\n\nIf you want zero headaches and automated templates immediately: Go with Databox. It bridges Shopify and ad platforms smoothly without requiring a background in data engineering.\n\nIf tracking attribution accuracy (post-iOS privacy) is your biggest headache: Invest in Polar Analytics or Triple Whale to see true profitability out of the box.\n\nThe video below walks through setting up unified ecommerce analytics dashboards to track performance cleanly:",
+  "sources": [
+   {
+    "url": "https://supermetrics.com/blog/marketing-dashboard-software#:~:text=Custom%20by%20quote%20%7C%2014%2Dday%20Growth%20trial%2C,Free%20client%20reporting%20%7C%20Google%2Dbuilt%20connectors%20free%3B",
+    "label": "The 5 best marketing dashboard software platforms (2026)"
+   },
+   {
+    "url": "https://supermetrics.com/blog/marketing-dashboard-software#:~:text=Marketing%20Hub%20Professional%20%24890%2Fmo%20(3%20seats)%3B%20Enterprise,200%20scheduled%20deliveries%20in%20Pro%20%7C%20Free%3B",
+    "label": "The 5 best marketing dashboard software platforms (2026)"
+   },
+   {
+    "url": "https://www.domo.com/learn/article/finding-the-perfect-dashboard-tool-for-your-small-business#:~:text=The%20interface%20is%20intentionally%20simple%2C%20prioritizing%20clarity,fewer%20customization%20options%20for%20complex%20use%20cases.",
+    "label": "Dashboard Tools for Small Business: Top Picks in 2026 - Domo"
+   },
+   {
+    "url": "https://databox.com/dashboard-examples/e-commerce-ads-performance-google-ads-facebook-ads-shopify-dashboard-template",
+    "label": "Shopify Ecommerce Dashboard for Google & Facebook Ads - Databox"
+   },
+   {
+    "url": "https://www.domo.com/learn/article/finding-the-perfect-dashboard-tool-for-your-small-business#:~:text=Key%20features%20include%20goal%20tracking%2C%20automated%20reporting%2C,KPI%20tracking%20and%20you%20want%20fast%20time%2Dto%2Dvalue.",
+    "label": "Dashboard Tools for Small Business: Top Picks in 2026 - Domo"
+   },
+   {
+    "url": "https://www.domo.com/learn/article/finding-the-perfect-dashboard-tool-for-your-small-business#:~:text=Databox%20also%20offers%20a%20free%20tier%20for,limited%20than%20some%20competitors.%20*%203.%20Klipfolio.",
+    "label": "Dashboard Tools for Small Business: Top Picks in 2026 - Domo"
+   },
+   {
+    "url": "https://ask-luca.com/blogs/ecommerce-analytics-dashboard#:~:text=Luca%20AI%2C%20Best%20for%20AI%20reasoning%20over,analytics.%20Cometly%2C%20Best%20for%20server%2Dside%20multi%2Dtouch%20attribution.",
+    "label": "12 Best Ecommerce Analytics Dashboard Tools: How They Handle"
+   }
+  ]
+ },
+ "aimode": {
+  "text": "Building a marketing dashboard for a small e-commerce brand comes down to balancing cost, speed-to-launch, and true ad-to-revenue attribution.\n\nTop Tools at a Glance\n\nTool\nBest For\nPrice Range\nKey Pros\nKey Cons\nGoogle Looker Studio\nBudget-conscious teams & Google ecosystem\nFree ($0)\n• 100% free\n• Native Google Ads / GA4 connectors\n• Requires third-party connectors for Meta/TikTok (paid)\n• Steeper learning curve\nTriple Whale\nShopify-first brands obsessed with true attribution\n$100+/mo+\n• Purpose-built for e-commerce\n• First-party/pixel-less tracking & P&L views\n• Expensive for very small startup budgets\nDatabox\nMobile-first KPI tracking & automated alerts\nFree tier / $47+/mo\n• Fast setup with 100+ integrations\n• Great mobile app and alert triggers\n• Limited deep data transformation\nGlew.io\nOut-of-the-box Shopify & ad intelligence\n$79+/mo\n• Pre-built e-commerce & ad dashboards\n• Fast setup (hours, not weeks)\n• Lower analytical ceiling for custom modeling\nBuilt-in (Shopify Analytics)\nPure simplicity for single-channel stores\nIncluded with Shopify\n• Zero setup required\n• Directly ties sales to basic traffic\n• Weak multi-touch ad attribution (Meta/TikTok)\n\nDeep Dive into the Top Options\n\n1. Google Looker Studio (Best Free / DIY Option)\n\nHow it works: Pulls data from GA4, Google Ads, YouTube, and Search Console natively for free. For Meta, TikTok, or Amazon Ads, you use affordable third-party connectors (like Coupler.io or Supermetrics).\n\nWhy it fits small brands: You pay $0 for the software itself, and you can build deeply customized, multi-page reports.\n\nThe catch: You have to build the layout yourself, and paying for multiple data connectors can start creeping up in cost.\n\nGet started: Explore templates on Google Looker Studio.\n\n2. Triple Whale or Northbeam (Best E-Commerce-Specific Attribution)\n\nHow it works: Directly hooks into Shopify, Meta Ads, Google Ads, and TikTok Ads to give you a unified P&L, customer lifetime value (LTV) cohorts, and blended MER (Marketing Efficiency Ratio).\n\nWhy it fits small brands: Standard ad managers (like Meta Ads Manager) lie or overlap on attribution. These tools tell you if your actual bank account is growing based on ad spend.\n\nThe catch: Pricey for early-stage stores just testing the waters with a tiny ad budget.\n\n3. Databox (Best for KPI Tracking & Alerts)\n\nHow it works: Connects to over 100+ marketing, sales, and e-commerce platforms with pre-built template galleries.\n\nWhy it fits small brands: You can set up real-time mobile alerts (e.g., \"Ping me if Facebook Cost Per Acquisition (CPA) spikes above $35\").\n\nThe catch: Deeper custom data manipulation or complex data blending requires higher-tier plans.\n\nGet started: Check out Databox.\n\n4. Glew.io (Best Fast-Setup Plug-and-Play)\n\nHow it works: Plugs straight into Shopify, WooCommerce, Klaviyo, Meta, and Google Ads, spitting out ready-to-use executive dashboards immediately.\n\nWhy it fits small brands: You don’t need a data analyst; it tells you your product profitability, customer repeat rates, and channel ROI out of the box.\n\nThe catch: Less flexible if you want to write custom SQL or slice data in idiosyncratic ways.\n\nWhich Route Should You Take?\n\nIf you have zero budget and some time: Use Google Looker Studio + a cheap data connector for Meta/TikTok.\nIf you want a polished dashboard in 20 minutes without building widgets: Go with Databox or Glew.io.\nIf you are spending $5k+/month on paid ads and flying blind on true profit: Invest in Triple Whale.\n\nTo help narrow down the best fit, tell me:\n\nWhich e-commerce platform are you using (Shopify, WooCommerce, Wix, etc.)?\nWhere are you running ads (Meta, Google, TikTok, Amazon)?\nRoughly how much monthly ad spend are you managing right now?",
+  "sources": [
+   {
+    "url": "https://www.basedash.com/blog/best-ecommerce-analytics-tools-compared-2026",
+    "label": "Best ecommerce analytics tools in 2026 - Basedash"
+   },
+   {
+    "url": "https://clicksgeek.com/marketing-analytics-dashboard/",
+    "label": "9 Best Marketing Analytics Dashboards for Growth 2026 - Clicks Geek"
+   },
+   {
+    "url": "https://www.ecommboardroom.com/best-dashboard-for-ecommerce",
+    "label": "Best E-commerce Dashboards: 5 Top Tools & Examples (2026)"
+   }
+  ]
+ },
+ "aio": {
+  "text": "Choosing the right tool to build a marketing dashboard for a small ecommerce brand depends on your budget, how much time you want to spend on setup, and whether your stack leans heavily into Google, Microsoft, or specialized attribution platforms.\n\nTop Tools for Small Ecommerce Brands\n\nGoogle Looker Studio (Free)\n\nBest for: Budget-conscious brands heavily invested in the Google ecosystem.\nWhy it fits: It is completely free and connects natively with Google Ads, GA4, Google Sheets, and YouTube. You can pull in Facebook, TikTok, or Shopify data using free or low-cost community connectors.\nTrade-off: Requires a bit of manual setup and has limited data-modeling capability compared to enterprise tools.\n\nDatabox (Paid plans start around $72/month)\n\nBest for: Brands managing multiple ad channels that want fast, pre-built visual dashboards.\nWhy it fits: Offers over 100 integrations (Meta Ads, Google Ads, Klaviyo, Shopify, GA4) with drag-and-drop report building and mobile access. Pre-built templates get you up and running in minutes.\nTrade-off: Not designed for deep, raw data manipulation or complex data warehousing.\n\nDashThis (Paid plans start around $45/month)\n\nBest for: Marketers who want automated, hands-off reporting without a steep learning curve.\nWhy it fits: Built specifically for marketing reporting, it features one-click integrations for Meta Ads, Google Ads, and analytics, automated PDF/email exports, and built-in AI insights.\nTrade-off: Lower level of deep custom visualization compared to BI tools.\n\nMicrosoft Power BI (Free desktop / Pro from ~$14/user/month)\n\nBest for: Brands with a bit of technical comfort or existing Microsoft 365 workflows.\nWhy it fits: Combines powerful data modeling, cross-channel blending (Ads, Shopify, CRM, and finance), and low cost. It scales easily as your brand grows.\nTrade-off: Steeper learning curve and requires learning data formulas (DAX) for custom metrics.\n\nTriple Whale (Tiered pricing based on store revenue)\n\nBest for: Direct-to-consumer (DTC) ecommerce brands wanting native attribution and AI analytics.\nWhy it fits: It bypasses basic ad-platform metrics by centralizing Shopify sales, Meta Ads, Snapchat, X, Klaviyo, and ShipStation into unified boards with first-party attribution and AI agents.\nTrade-off: More expensive than standard reporting-only dashboard tools.\n\nComparison at a Glance\n\nTool\nBest For\nEase of Use\nStarting Cost\nLooker Studio\nGoogle Ads / GA4 / Budget users\nMedium\nFree\nDatabox\nMulti-channel fast setups\nHigh\n~$72/month\nDashThis\nAutomated, simple client/team reports\nHigh\n~$45/month\nPower BI\nDeep data modeling & scaling\nMedium\nFree / ~$14 user/mo\nTriple Whale\nDTC ecommerce attribution & AI insights\nMedium-High\nCustom / Tiered\n\nIf you'd like to narrow this down, tell me:\n\nWhat ad and store platforms are you using right now (e.g., Shopify + Meta + Google Ads)?\nDo you prefer a free/low-cost DIY route or an all-in-one automated tool?",
+  "sources": [
+   {
+    "url": "https://www.youtube.com/watch?v=Q5PHhK_N4P8",
+    "label": "How to Build Marketing Dashboards (Fast) with DashThis"
+   },
+   {
+    "url": "https://www.wonderworksdigital.com.au/insights/marketing-custom-analytics-dashboard-comparison",
+    "label": "Marketing dashboards that make sense: How to create a ..."
+   }
+  ]
+ },
+ "chatgpt": {
+  "text": "For a small ecommerce brand, I'd focus on tools that combine Meta Ads, Google Ads, TikTok Ads, Shopify and GA4 into one dashboard, without requiring a data analyst to maintain everything.\n\nMy recommendation: start with Looker Studio or Triple Whale. The right choice depends on whether you want to build your own dashboards or have ecommerce reporting largely done for you.\n\n## 7 best tools to consider\n\nBest overall for Shopify\n\n1. Triple Whale\n\nCombines Shopify sales, advertising performance, attribution and profitability reporting.\n\n- Meta, Google, TikTok and Shopify data\n- ROAS, CAC, MER and profit metrics\n- Ecommerce-focused dashboards\n\nPricing: Free tier available; paid plans for more advanced analytics.\n\n[Website](https://www.triplewhale.com/?utm_source=chatgpt.com)\n\nBest free option\n\n2. Looker Studio\n\nBuild completely customised marketing dashboards using charts, tables and scorecards.\n\n- Google Ads and GA4 integrations\n- Shopify and Meta through third-party connectors\n- Custom reporting and automated sharing\n- No-code dashboard building\n\nPricing: Free; connectors may cost extra.\n\n[Website](https://lookerstudio.google.com/?utm_source=chatgpt.com)\n\n3. Databox\n\nGreat for simple, attractive KPI dashboards.\n\n- Multiple marketing data sources\n- Revenue and advertising scorecards\n- Mobile-friendly dashboards\n- Automated reporting\n\nPricing: Free tier; paid plans available.\n\n[Website](https://databox.com/?utm_source=chatgpt.com)\n\n4. Supermetrics\n\nBest for pulling advertising data into Google Sheets, Looker Studio or data warehouses.\n\n- Meta Ads\n- Google Ads\n- TikTok Ads\n- Automated data transfers\n\nPricing: Paid, with entry plans around €49/month.\n\n[Website](https://supermetrics.com/?utm_source=chatgpt.com)\n\n5. Polar Analytics\n\nBest for growing ecommerce businesses wanting deeper business intelligence.\n\n- Marketing and sales reporting\n- Customer lifetime value\n- Profitability analytics\n- Multiple channel integrations\n\nPricing: Premium, with plans aimed at larger brands.\n\n[Website](https://www.polaranalytics.com/?utm_source=chatgpt.com)\n\n6. Madgicx\n\nParticularly useful if Meta Ads is your primary acquisition channel.\n\n- Cross-channel reporting\n- Ad performance analysis\n- Creative performance insights\n- AI-powered recommendations\n\nPricing: Entry plans around $45/month.\n\n[Website](https://madgicx.com/?utm_source=chatgpt.com)\n\n7. Windsor.ai\n\nGood budget-friendly option for connecting advertising platforms to reporting tools.\n\n- Hundreds of marketing connectors\n- Meta, Google and TikTok data\n- Data exports into dashboards\n- Flexible reporting setup\n\nPricing: Free tier and paid plans.\n\n[Website](https://windsor.ai/?utm_source=chatgpt.com)\n\nTool comparisons informed by current 2026 reporting guides. [11 Best Dashboards for E-commerce Ad Analytics](https://d2xrkcrwqy6han.cloudfront.net/blog/ecommerce-ad-analytics-dashboards)[Best Reporting Tools for Meta, Google, TikTok and Shopify](https://madgicx.com/blog/reporting-tools-meta-google-tiktok-shopify)[Cross-Channel Analytics for Shopify: Meta + Google Ads Tools](https://datadrew.io/blog/acquisition-analytics-tools-shopify/)[Best GA4 Reporting Tools for Ecommerce Teams](https://mixedmetrics.com/blog/best-ga4-reporting-tools-ecommerce)\n\n## What I'd actually build for a small ecommerce brand\n\nRather than creating dozens of dashboards, I'd create one central marketing performance dashboard with five sections.\n\n## Marketing performance overview\n\nExample dashboard layout · illustrative numbers\n\nRevenue\n\n# $48,250\n\n+18% vs previous period\n\nAd spend\n\n# $12,500\n\nAcross all channels\n\nMER\n\n# 3.86x\n\nTotal revenue / ad spend\n\nNew customer CAC\n\n# $32.50\n\nAcquisition cost\n\n1. Channel performance\n\n| Channel | Spend | Revenue |\n| --- | --- | --- |\n| Meta Ads | $7,000 | $25,000 |\n| Google Ads | $3,500 | $15,000 |\n| TikTok Ads | $2,000 | $8,250 |\n\n2. Advertising efficiency\n\n- ROAS by platform\n- Cost per purchase\n- CPM, CPC and CTR\n- Conversion rate\n\n3. Creative performance\n\n- Best-performing ads\n- Best hooks and angles\n- Video vs static performance\n- Creative fatigue\n\n4. Ecommerce performance\n\n- Revenue and orders\n- Average order value\n- New vs returning customers\n- Product-level sales\n\n5. Profitability\n\n- Gross profit\n- Ad spend\n- Shipping and fulfilment\n- Contribution margin\n\nOne important distinction: don't rely exclusively on platform-reported ROAS. Meta and Google can both claim credit for the same purchase. Use Shopify revenue and blended MER as an additional reality check.\n\n## My recommended starting stack\n\n| Job | Tool |\n| --- | --- |\n| Dashboard | Looker Studio |\n| Ad data integration | Windsor.ai or Supermetrics |\n| Website analytics | GA4 |\n| Ecommerce data | Shopify |\n| Profit tracking | Shopify + cost data |\n\nThis is a good starting point without committing to an expensive analytics platform.\n\n## A few questions to narrow it down\n\nI'd like to recommend the best combination rather than have you pay for tools you don't need.",
+  "sources": [
+   {
+    "url": "https://www.triplewhale.com/",
+    "label": "Website"
+   },
+   {
+    "url": "https://lookerstudio.google.com/",
+    "label": "Website"
+   },
+   {
+    "url": "https://databox.com/",
+    "label": "Website"
+   },
+   {
+    "url": "https://supermetrics.com/",
+    "label": "Website"
+   },
+   {
+    "url": "https://www.polaranalytics.com/",
+    "label": "Website"
+   },
+   {
+    "url": "https://madgicx.com/",
+    "label": "Website"
+   },
+   {
+    "url": "https://windsor.ai/",
+    "label": "Website"
+   },
+   {
+    "url": "https://mixedmetrics.com/blog/best-ga4-reporting-tools-ecommerce",
+    "label": "Best GA4 Reporting Tools for Ecommerce Teams"
+   },
+   {
+    "url": "https://d2xrkcrwqy6han.cloudfront.net/blog/ecommerce-ad-analytics-dashboards",
+    "label": "11 Best Dashboards for E-commerce Ad Analytics"
+   },
+   {
+    "url": "https://madgicx.com/blog/reporting-tools-meta-google-tiktok-shopify",
+    "label": "Best Reporting Tools for Meta, Google, TikTok and Shopify"
+   },
+   {
+    "url": "https://datadrew.io/blog/acquisition-analytics-tools-shopify/",
+    "label": "Cross-Channel Analytics for Shopify: Meta + Google Ads Tools"
+   },
+   {
+    "url": "https://medium.com/%40alexandramarch99/looker-studio-for-data-analysis-6df1b143585f",
+    "label": ""
+   },
+   {
+    "url": "https://pickyourapp.com/es/products/databox",
+    "label": ""
+   },
+   {
+    "url": "https://seeklogo.com/vector-logo/637761/supermetrics",
+    "label": ""
+   },
+   {
+    "url": "https://www.polaranalytics.com/post/ai-tools-for-ecommerce",
+    "label": ""
+   },
+   {
+    "url": "https://www.techjockey.com/detail/madgicx/",
+    "label": ""
+   },
+   {
+    "url": "https://www.trustpilot.com/review/windsor.ai",
+    "label": ""
+   }
+  ]
+ }
+}

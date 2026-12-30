@@ -1,13 +1,10 @@
-// graphed exec --project <slug> --account <act_…> -- node smoke.mjs
-// Starts a second copy of the app on :3999 with AVE_WORKERS=off (pages and API only: it takes no background work
-// and leaves renders, transcriptions and sandboxes of the live app alone), checks the private + share-link routes,
-// the project scoping and the agent API, then cleans up. The live app does the one test transcription.
-import { spawn, execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { db, migrate, upsertProject, signGet } from "./lib.mjs";
+// A check of a built image against a real Postgres, free: docker run --rm -e DATABASE_URL=… -e NO_WORKER=1 <image> node smoke.mjs
+// Starts a copy of the app on :3999 without its workers (nothing is transcribed or rendered), checks the private and
+// share-link routes, the project scoping, uploads and the agent API with made-up projects, then deletes them.
+import { execFileSync, spawn } from "node:child_process";
+import { db, migrate, upsertProject } from "./lib.mjs";
 import { TOOLS } from "./agent.mjs";
-const srv = spawn("node", ["server.mjs"], { env: { ...process.env, PORT: "3999", AVE_WORKERS: "off" }, stdio: "inherit" });
+const srv = spawn("node", ["server.mjs"], { env: { ...process.env, PORT: "3999", NO_WORKER: "1", PUBLIC_URL: "http://127.0.0.1:3999" }, stdio: "inherit" });
 await new Promise((r) => setTimeout(r, 4000));
 const B = "http://127.0.0.1:3999";
 const ok = (c, m) => { console.log(c ? "PASS" : "FAIL", m); if (!c) process.exitCode = 1; };
@@ -32,12 +29,8 @@ try {
   ok(meta.segments === 4 && meta.has_edit === true, `project meta: ${meta.segments} segment files`);
   ok(meta.rendered === false, "an imported video is not a cloud render (Download MP4 works for it)");
   ok((await (await fetch(B + P + "/hls/index.m3u8")).text()).startsWith("#EXTM3U"), "playlist from Postgres");
-  const r = await fetch(B + P + "/hls/init.mp4", { redirect: "manual" });
-  ok(r.status === 302, `init.mp4 -> ${r.status}`);
-  if (process.env.GRAPHED_STORAGE_ENDPOINT) {
-    const seg = await fetch(r.headers.get("location"), { headers: { Range: "bytes=0-15" } });
-    ok(seg.status === 404 || seg.ok, `signed init.mp4 link reaches storage (${seg.status}; the made-up video has no files)`);
-  }
+  ok((await fetch(B + P + "/hls/init.mp4")).status === 404 && (await fetch(B + P + "/hls/other.mp4")).status === 404, "a segment that is not in storage -> 404");
+  ok(/ffmpeg version/.test(String(execFileSync("ffmpeg", ["-version"]))), "ffmpeg is in the image");
 
   // share link: off -> 404, on -> works for this project only, rotate kills the old one
   const on = await post(`/api/projects/${SLUG}/share`, { on: true });
@@ -79,7 +72,7 @@ try {
   const left = await (await fetch(B + P + "/api/comments")).json();
   ok(!left.some((x) => x.id === c.id || x.id === rep.id), "cleanup: delete cascades to replies");
 
-  // new project with source files only: 2-part browser-style multipart upload through presigned URLs
+  // new project with source files only: a browser-style upload in 2 parts
   const np = await post("/api/projects", { title: "Smoke Sources Test" });
   ok(np.slug === "smoke-sources-test", `new project ${np.slug}`);
   const npMeta = await (await fetch(B + `/p/${np.slug}/api/project`)).json();
@@ -89,19 +82,17 @@ try {
   ok(src.id > 0 && src.parts === 2, `source #${src.id}: ${src.parts} parts of ${src.part_size}`);
   const { urls } = await post(`/api/sources/${src.id}/parts`, { parts: [1, 2] });
   for (const n of [1, 2]) {
-    const r = await fetch(urls[n], { method: "PUT", body: buf.subarray((n - 1) * src.part_size, Math.min(size, n * src.part_size)) });
+    const r = await fetch(B + urls[n], { method: "PUT", body: buf.subarray((n - 1) * src.part_size, Math.min(size, n * src.part_size)) });
     ok(r.ok, `PUT part ${n} -> ${r.status}`);
   }
   const done = await post(`/api/sources/${src.id}/complete`, {});
   ok(done.ok && done.bytes === size, `complete: ${done.bytes} bytes`);
-  const fr = await fetch(B + `/api/sources/${src.id}/file`, { redirect: "manual" });
-  const got = await fetch(fr.headers.get("location"), { headers: { Range: "bytes=0-9" } });
-  ok(fr.status === 302 && got.ok && (await got.arrayBuffer()).byteLength === 10, `source file via presigned GET ${got.status}`);
+  const got = await fetch(B + `/api/sources/${src.id}/file`, { headers: { Range: "bytes=0-9" } });
+  ok(got.status === 206 && (await got.arrayBuffer()).byteLength === 10, `source file with a byte range ${got.status}`);
   const srcs = await (await fetch(B + `/api/projects/${np.slug}/sources`)).json();
   ok(srcs.length === 1 && srcs[0].status === "ready" && srcs[0].label === "Alex camera", "source listed ready");
   const prompt = await (await fetch(B + `/api/projects/${np.slug}/agent-prompt`)).text();
   ok(prompt.includes(`#${src.id} Alex camera: Alex cam.bin`) && prompt.includes("add-video.mjs"), "agent prompt lists the source key");
-  ok((await (await fetch(B + "/api/agent-prompt")).text()).includes("add-video.mjs"), "new-video agent prompt");
   ok((await (await fetch(B + "/api/projects")).json()).find((p) => p.slug === np.slug)?.sources === 1, "project list counts sources");
 
   // ---- agent API: token, REST, MCP, @agent queue ----
@@ -150,34 +141,8 @@ try {
   await fetch(B + `/api/projects/${np.slug}/agent-token`, { method: "POST" });
   ok((await A("get_project")).status === 401, "New token: old token stops working");
 
-  // ---- transcribe a source on upload (real Graphed transcription, a 4 s clip: under 1 credit) ----
-  let audioUrl;
-  if (process.env.GRAPHED_STORAGE_ENDPOINT && !process.env.SKIP_TX) {
-    const mp3 = `${tmpdir()}/smoke-voice.mp3`;
-    execFileSync("ffmpeg", ["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=220:duration=4", "-ac", "1", mp3]);
-    const data = readFileSync(mp3);
-    const vs = await post(`/api/projects/${np.slug}/sources`, { file_name: "Sam mic.mp3", size: data.length, content_type: "audio/mpeg", label: "Sam" });
-    const { urls: u1 } = await post(`/api/sources/${vs.id}/parts`, { parts: [1] });
-    await fetch(u1[1], { method: "PUT", body: data });
-    await post(`/api/sources/${vs.id}/complete`, {});
-    let st;
-    for (let i = 0; i < 60; i++) {
-      st = (await (await fetch(B + `/api/projects/${np.slug}/sources`)).json()).find((x) => x.id === vs.id);
-      if (["done", "failed", "skipped"].includes(st.tx_status)) break;
-      await new Promise((r) => setTimeout(r, 5000));
-    }
-    ok(st.tx_status === "done", `source transcribed on upload: ${st.tx_status} ${st.tx_error || ""} (${st.tx_words} words; a tone has none)`);
-    const tr = await (await fetch(B + `/api/sources/${vs.id}/transcript`)).json();
-    ok(tr.speakers?.[0] === "Sam", `source transcript speaker = label (${tr.speakers})`);
-    audioUrl = await signGet(`videos/${np.slug}/sources/${vs.id}-audio.mp3`);
-    ok((await fetch(audioUrl, { headers: { Range: "bytes=0-9" } })).ok, "the audio made for the transcript is in storage");
-  }
-
   const delNp = await (await fetch(B + `/api/projects/${np.slug}`, { method: "DELETE" })).json();
   ok(delNp.ok === true, `delete project: ${delNp.removed} storage keys cleared`);
-  if (audioUrl) { const a = await fetch(audioUrl, { headers: { Range: "bytes=0-9" } }); ok(a.status === 404 || a.status === 403, `delete project removes the audio made from a source (${a.status})`); }
-  const gone = await fetch(fr.headers.get("location"), { headers: { Range: "bytes=0-9" } });
-  ok(gone.status === 404 || gone.status === 403, `delete project removes the source file (${gone.status})`);
 
   const del = await (await fetch(B + `/api/projects/${SLUG}`, { method: "DELETE" })).json();
   ok(del.ok, "delete test project");
@@ -187,4 +152,5 @@ await db.query(`delete from comments where asset = any($1)`, [[SLUG, OTHER]]).ca
 await db.query(`delete from projects where slug = any($1)`, [[SLUG, OTHER, "smoke-sources-test"]]).catch(() => {});
 await db.end();
 srv.kill();
+console.log(process.exitCode ? "SMOKE FAILED" : "SMOKE ALL PASS");
 process.exit();

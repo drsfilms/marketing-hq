@@ -1,4 +1,4 @@
-/* shadcn/ui tokens (new-york, light only), Graphed orange skin #ff7700, ink #131316. Same shell as clay-tables:
+/* shadcn/ui tokens (new-york, light only), orange skin #ff7700, ink #131316. Same shell as clay-tables:
      sidebar (pages + campaigns) | topbar | toolbar | one scroll area | footer. Every long list is virtualized. */
   :root {
     color-scheme: light;
@@ -213,3 +213,13 @@
   .weight { font-weight: 400; }
   .pair { display: flex; gap: 16px; }
   .shot { width: 96px; aspect-ratio: 9/16; object-fit: cover; border-radius: 10px; border: 1px solid var(--border); }
+
+  /* Phone: the sidebar becomes a strip above the page. */
+  @media (max-width: 760px) {
+    #app { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); height: 100dvh; }
+    main { min-width: 0; }
+    aside { border-right: 0; border-bottom: 1px solid var(--border); max-height: 34vh; }
+    .sb-head span, .sb-foot { display: none; }
+    .topbar { height: auto; min-height: 56px; flex-wrap: wrap; padding: 8px 12px; }
+    .gfoot > span:nth-child(n + 3) { display: none; }
+  }

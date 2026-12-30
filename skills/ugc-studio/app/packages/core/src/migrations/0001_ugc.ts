@@ -12,6 +12,7 @@ async function apply(db: Kysely<Database>): Promise<void> {
     .addColumn("id", "text", (col) => col.primaryKey())
     .addColumn("name", "text", (col) => col.notNull())
     .addColumn("voice_id", "text")
+    .addColumn("backup_id", "text")
     .addColumn("ref_key", "text")
     .addColumn("status", "text", (col) => col.notNull().defaultTo("ready"))
     .addColumn("error", "text")
@@ -47,7 +48,7 @@ async function apply(db: Kysely<Database>): Promise<void> {
     .addColumn("insights", "jsonb")
     .addColumn("threads", "integer")
     .addColumn("error", "text")
-    .addColumn("credits", "double precision", (col) => col.notNull().defaultTo(0))
+    .addColumn("usd", "double precision", (col) => col.notNull().defaultTo(0))
     .addColumn("created_at", "timestamptz", (col) => col.notNull().defaultTo(sql`now()`))
     .addColumn("updated_at", "timestamptz", (col) => col.notNull().defaultTo(sql`now()`))
     .addColumn("heartbeat_at", "timestamptz")
@@ -81,13 +82,15 @@ async function apply(db: Kysely<Database>): Promise<void> {
     .addColumn("script", "text", (col) => col.notNull())
     .addColumn("brand", "text")
     .addColumn("avatar_id", "integer", (col) => col.notNull())
-    .addColumn("engine", "text", (col) => col.notNull().defaultTo("seedance"))
+    .addColumn("engine", "text", (col) => col.notNull().defaultTo("scene"))
     .addColumn("status", "text", (col) => col.notNull().defaultTo("queued"))
     .addColumn("stage", "text")
     .addColumn("words", "integer")
     .addColumn("secs", "double precision")
-    .addColumn("est_credits", "double precision")
-    .addColumn("credits", "double precision", (col) => col.notNull().defaultTo(0))
+    .addColumn("est_usd", "double precision")
+    .addColumn("limit_usd", "double precision")
+    .addColumn("usd", "double precision", (col) => col.notNull().defaultTo(0))
+    .addColumn("model", "text")
     .addColumn("keys", "jsonb", (col) => col.notNull().defaultTo(sql`'{}'::jsonb`))
     .addColumn("report", "jsonb", (col) => col.notNull().defaultTo(sql`'{}'::jsonb`))
     .addColumn("steps", "jsonb", (col) => col.notNull().defaultTo(sql`'{}'::jsonb`))
@@ -111,6 +114,14 @@ async function apply(db: Kysely<Database>): Promise<void> {
     .addColumn("avatar_ids", "jsonb", (col) => col.notNull().defaultTo(sql`'[]'::jsonb`))
     .addColumn("created_at", "timestamptz", (col) => col.notNull().defaultTo(sql`now()`))
     .addColumn("updated_at", "timestamptz", (col) => col.notNull().defaultTo(sql`now()`))
+    .execute();
+
+  // When a clip was sent to HeyGen: it takes 20 an hour (films.ts).
+  await db.schema
+    .createTable("films")
+    .ifNotExists()
+    .addColumn("id", "serial", (col) => col.primaryKey())
+    .addColumn("at", "timestamptz", (col) => col.notNull().defaultTo(sql`now()`))
     .execute();
 
   await db.schema.alterTable("videos").addColumn("steps", "jsonb", (col) => col.notNull().defaultTo(sql`'{}'::jsonb`).ifNotExists()).execute();

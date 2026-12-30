@@ -76,3 +76,7 @@ export type Finder = "anymailfinder" | "datalegion" | "outbound" | "hunter" | "a
 export const EMAIL: Record<Finder, (p: Who) => Route<FoundEmail | null> | null>;
 export function findEmail(p: Who, order?: Finder[]): Route<FoundEmail | null>[];
 export function findPhone(p: Who): Route<{ phone: string; status?: string } | null>[];
+
+export interface Speech { words: Array<{ word: string; start?: number; end?: number; speaker?: string }>; seconds: number; language?: string }
+/** Speech word by word, times in seconds. `url` must be reachable for the providers; `seconds` is the recording's length. */
+export function transcribe(o: { url: string; seconds: number; language?: string; speakers?: boolean; fillers?: boolean }): Route<Speech>[];

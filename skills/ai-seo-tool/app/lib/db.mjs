@@ -1,4 +1,4 @@
-// Postgres. In the cloud DATABASE_URL points at the project's database. Locally (no
+// Postgres. On Cloudflare DATABASE_URL points at the app's database. Locally (no
 // DATABASE_URL) an embedded PGlite database in ./.data is used, so the app and tests run with
 // no server to install.
 import pg from "pg";
@@ -37,8 +37,8 @@ export async function migrate() {
       location    int  NOT NULL DEFAULT 2840,
       language    text NOT NULL DEFAULT 'en',
       about       text NOT NULL DEFAULT '',
-      gsc_schema  text, gsc_site text,
-      ga4_schema  text, ga4_property text,
+      gsc_site    text,
+      ga4_property text,
       rank_depth  int  NOT NULL DEFAULT 20,
       weekly_audit boolean NOT NULL DEFAULT false,   -- recurring paid work: off until the user turns it on
       weekly_ai    boolean NOT NULL DEFAULT false,
@@ -47,21 +47,21 @@ export async function migrate() {
     -- Every paid call is cached here. Re-opening a result is free.
     CREATE TABLE IF NOT EXISTS lookups (
       key        text PRIMARY KEY,
-      tool       text NOT NULL,
-      input      jsonb NOT NULL,
+      what       text NOT NULL,
       result     jsonb,
-      credits    double precision NOT NULL DEFAULT 0,
+      usd        double precision NOT NULL DEFAULT 0,
       fetched_at timestamptz NOT NULL DEFAULT now()
     );
-    CREATE TABLE IF NOT EXISTS credit_log (
+    -- One row per paid call, in US dollars.
+    CREATE TABLE IF NOT EXISTS spending (
       id         bigserial PRIMARY KEY,
       project_id int,
       job_id     bigint,
-      tool       text NOT NULL,
-      credits    double precision NOT NULL,
+      what       text NOT NULL,
+      usd        double precision NOT NULL,
       at         timestamptz NOT NULL DEFAULT now()
     );
-    CREATE INDEX IF NOT EXISTS credit_log_at ON credit_log(at);
+    CREATE INDEX IF NOT EXISTS spending_at ON spending(at);
     -- Every research run (domain, keywords, serp, gap, audit, ai, rank) is a job; its result is kept.
     CREATE TABLE IF NOT EXISTS jobs (
       id          bigserial PRIMARY KEY,
@@ -73,7 +73,7 @@ export async function migrate() {
       progress    text NOT NULL DEFAULT '',
       result      jsonb,
       error       text,
-      credits     double precision NOT NULL DEFAULT 0,
+      usd         double precision NOT NULL DEFAULT 0,
       created_at  timestamptz NOT NULL DEFAULT now(),
       started_at  timestamptz,
       finished_at timestamptz,
@@ -141,8 +141,5 @@ export async function migrate() {
       created_at timestamptz NOT NULL DEFAULT now(),
       last_used_at timestamptz
     );
-    -- Databases made before the defaults changed.
-    ALTER TABLE projects ALTER COLUMN weekly_audit SET DEFAULT false;
-    ALTER TABLE projects ALTER COLUMN weekly_ai SET DEFAULT false;
   `);
 }

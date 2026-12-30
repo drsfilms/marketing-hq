@@ -4,14 +4,14 @@
 //   prompts — write more prompts for a topic
 //   brief  — content brief for a prompt you lose
 import { pool, q, one } from "./db.mjs";
-import { call, chat, chatJson, FAST_MODEL, WRITE_MODEL } from "./tools.mjs";
+import { Budget, lanes, readText, write } from "./tools.mjs";
 import { ENGINES, ask, engineFits, countryOf } from "./engines.mjs";
 import { checkCode } from "./devtools.mjs";
 import { match, enrich, cleanDomain, isBranded } from "./analyze.mjs";
-import { detect, searchConsole } from "./warehouse.mjs";
+import { detect, searchConsole } from "./google.mjs";
 import { opportunities } from "./metrics.mjs";
 import { researchKeywords } from "./keywords.mjs";
-import { fitToCap, rotateSlot } from "./budget.mjs";
+import { answersUsd, estimate, fitToCap, rotateSlot, spendingLimit, spentToday } from "./budget.mjs";
 import { mine, variants, profiles, comparePages, traceClaims, buildOutreach, workOutreach, addPromptRows, qtypeOf, funnelOf, readThreads, recheckOutreach, codeSources, researchIdeas, docsAudit } from "./research.mjs";
 import { watch } from "./watch.mjs";
 import { syncReplies } from "./publish.mjs";
@@ -66,12 +66,11 @@ async function releaseWatch(b, input = {}) {
   return { ...r, queued };
 }
 
-// Re-read saved answers after brands, competitors or facts change (Haiku pass only, no new answers).
+// Re-read saved answers after brands, competitors or facts change (no new answers).
 async function reanalyze(id, input, ctx, progress) {
   const b = await brand(id);
   const rows = await q(`SELECT a.id, a.text, a.sources, a.ok, p.prompt FROM answers a JOIN prompts p ON p.id = a.prompt_id WHERE a.brand_id = $1 AND a.ok AND a.day > current_date - $2::int`, [id, Math.max(1, Math.min(Number(input.days) || 30, 365))]);
   let done = 0, me = 0;
-  const { lanes } = await import("./tools.mjs");
   await lanes(rows, 6, async (r) => {
     const m = match(b, r);
     const e = await enrich(b, r, m, ctx);
@@ -83,12 +82,9 @@ async function reanalyze(id, input, ctx, progress) {
   return { answers: rows.length, mentioned: me };
 }
 
-async function homepage(domain, ctx) {
-  const page = await call("serper:scrape", { url: `https://${domain}/`, includeMarkdown: true }, { ctx, ttlDays: 30 }).catch(() => null);
-  return String((page && (page.markdown || page.text)) || "").slice(0, 8000);
-}
+const homepage = async (domain, ctx) => (await readText(ctx, `https://${domain}/`, 30).catch(() => "")).slice(0, 8000);
 
-// DataForSEO keyword research → candidate prompts with search volume. add: true inserts the picks.
+// Keyword research → candidate prompts with search volume. add: true inserts the picks.
 async function keywordPrompts(id, input, ctx, progress) {
   const b = await brand(id);
   const topics = input.topics || (await q("SELECT name FROM topics WHERE brand_id = $1", [id])).map((t) => t.name).filter((t) => t !== "From Search Console");
@@ -123,12 +119,11 @@ async function setupBrand(id, input, ctx, progress) {
   let b = await brand(id);
   progress("Search Console + GA4");
   const d = await detect(b.domain);
-  await pool.query(`UPDATE brands SET gsc_schema = coalesce(gsc_schema, $2), gsc_site = coalesce(gsc_site, $3), ga4_schema = coalesce(ga4_schema, $4), ga4_property = coalesce(ga4_property, $5) WHERE id = $1`,
-    [id, d.gsc_schema, d.gsc_site, d.ga4_schema, d.ga4_property]);
+  await pool.query(`UPDATE brands SET gsc_site = coalesce(gsc_site, $2), ga4_property = coalesce(ga4_property, $3) WHERE id = $1`, [id, d.gsc_site, d.ga4_property]);
   progress("reading the homepage");
   const text = await homepage(b.domain, ctx);
   progress("about, facts, competitors");
-  const j = await chatJson([{ role: "user", content:
+  const j = await write(ctx, "brand setup",
 `Business: ${b.name} (${b.domain})
 Homepage:
 """
@@ -143,7 +138,7 @@ Return JSON only:
   "topics": ["<4-6 buying topics a customer researches before choosing a product like this, 2-4 words each>"],
   "personas": ["<2-3 buyer roles>"]
 }
-competitors: 5 real companies that sell a similar product to the same buyers.` }], { ctx, max_tokens: 1500, model: FAST_MODEL });
+competitors: 5 real companies that sell a similar product to the same buyers.`, { json: true });
   const about = b.about || String(j.about || "").slice(0, 2000);
   const facts = b.facts || (j.facts || []).map((f) => `- ${f}`).join("\n").slice(0, 4000);
   const aliases = b.aliases.length ? b.aliases : (j.aliases || []).map(String).filter(Boolean).slice(0, 3);
@@ -154,7 +149,7 @@ competitors: 5 real companies that sell a similar product to the same buyers.` }
   let added = 0;
   if (!have.n) {
     const topics = (input.topics && input.topics.length ? input.topics : j.topics || []).slice(0, 6);
-    // Real search demand first: "best X for Y" keywords with volume (DataForSEO, ≈ 15-25 credits).
+    // Real search demand first: "best X for Y" keywords with volume.
     if (input.keywords !== false) {
       const kr = await researchKeywords(b, { count: Number(input.keywordCount) || 20, topics, audiences: j.personas || [] }, ctx, progress).catch((e) => { console.error("keywords", e.message); return { candidates: [] }; });
       added += await addPrompts(b, kr.candidates.filter((c) => c.pick).map((c) => ({ prompt: c.keyword, topic: c.topic || topics[0], intent: c.intent, volume: c.volume, cpc: c.cpc, kd: c.kd })), "keywords");
@@ -162,16 +157,16 @@ competitors: 5 real companies that sell a similar product to the same buyers.` }
     // Then a few conversational prompts per topic: the long questions people ask ChatGPT.
     const per = Math.max(2, Math.round((Number(input.prompts) || 10) / Math.max(1, topics.length)));
     progress(`writing prompts for ${topics.length} topics`);
-    const w = await chatJson([{ role: "user", content:
+    const w = await write(ctx, "writing prompts",
 `Write ${per} prompts per topic that a real buyer would type into ChatGPT while researching a purchase like this. Keep each under 25 words. No years.
 Business: ${b.name} (${b.domain}) — ${about}
 Buyers: ${(j.personas || []).join(", ") || "(infer)"}
 Topics: ${topics.join(" | ")}
 ${promptRules}
-Return JSON only: {"prompts":[{"topic":"<one of the topics>","prompt":"...","persona":"<buyer role>","intent":"commercial|comparison|problem|informational","funnel":"top|middle|bottom"}]}` }], { ctx, max_tokens: 4000, model: FAST_MODEL });
+Return JSON only: {"prompts":[{"topic":"<one of the topics>","prompt":"...","persona":"<buyer role>","intent":"commercial|comparison|problem|informational","funnel":"top|middle|bottom"}]}`, { json: true, maxTokens: 8000 });
     added += await addPrompts(b, (w.prompts || []).filter((p) => p && p.prompt), "ai");
     // Real searches from Search Console: long question-style queries with impressions.
-    if (b.gsc_schema) {
+    if (b.gsc_site) {
       progress("Search Console questions");
       const sc = await searchConsole(b, { days: 90 }).catch(() => null);
       const brandTerms = [cleanDomain(b.domain).split(".")[0], b.name.toLowerCase(), ...b.aliases.map((a) => a.toLowerCase())];
@@ -180,13 +175,13 @@ Return JSON only: {"prompts":[{"topic":"<one of the topics>","prompt":"...","per
       const cands = ((sc && sc.questions) || []).filter((x) => x.query.split(" ").length >= 5 && !/\b[a-z0-9-]+\.(com|io|ai|co|net|org|app)\b/i.test(x.query) && !brandTerms.some((t) => t && x.query.toLowerCase().includes(t))).slice(0, 60);
       let keep = [];
       if (cands.length) {
-        const k = await chatJson([{ role: "user", content:
+        const k = await write(ctx, "picking Search Console questions",
 `Business: ${b.name} (${b.domain}) — ${about}
 Google searches that reached its site:
 ${cands.map((x, i) => `${i}. ${x.query}`).join("\n")}
 
 Pick up to 10 that a potential BUYER of this product would also ask ChatGPT while choosing a tool or service like it: questions about which tool, platform, service or approach to use for the problem this business solves. Skip definitions, how-to questions about other tools, local or one-off lookups, and queries not in the language of the business site. Fewer is fine; return an empty list if none fit.
-Return JSON only: {"keep":[<index>, ...]}` }], { ctx, max_tokens: 300 }).catch(() => ({ keep: [] }));
+Return JSON only: {"keep":[<index>, ...]}`, { json: true }).catch(() => ({ keep: [] }));
         keep = (k.keep || []).map(Number).filter((i) => cands[i]).slice(0, 10).map((i) => cands[i]);
       }
       added += await addPrompts(b, keep.map((x) => ({ prompt: x.query, topic: "From Search Console", intent: "informational" })), "gsc");
@@ -198,14 +193,14 @@ Return JSON only: {"keep":[<index>, ...]}` }], { ctx, max_tokens: 300 }).catch((
 async function writePrompts(id, input, ctx) {
   const b = await brand(id);
   const existing = (await q("SELECT prompt FROM prompts WHERE brand_id = $1 ORDER BY id DESC LIMIT 80", [id])).map((r) => r.prompt);
-  const w = await chatJson([{ role: "user", content:
+  const w = await write(ctx, "writing prompts",
 `Write ${Math.min(Number(input.count) || 10, 30)} new prompts (under 25 words each, no years) for the topic "${input.topic}" that a real buyer would type into ChatGPT.
 Business: ${b.name} (${b.domain}) — ${b.about}
 ${input.persona ? `Buyer: ${input.persona}` : ""}
 Do not repeat these:
 ${existing.slice(0, 40).join("\n")}
 ${promptRules}
-Return JSON only: {"prompts":[{"prompt":"...","persona":"...","intent":"commercial|comparison|problem|informational","funnel":"top|middle|bottom"}]}` }], { ctx, max_tokens: 2500 });
+Return JSON only: {"prompts":[{"prompt":"...","persona":"...","intent":"commercial|comparison|problem|informational","funnel":"top|middle|bottom"}]}`, { json: true });
   const added = await addPrompts(b, (w.prompts || []).map((p) => ({ ...p, topic: input.topic })), "ai");
   return { added };
 }
@@ -219,35 +214,16 @@ export async function runPrompts(id, input, ctx, progress) {
   if (!ps.length) throw new Error("no active prompts");
   // Rotate schedule: today's seventh of the prompts (each prompt once a week).
   if (input.rotate) ps = ps.filter((p) => p.id % 7 === (input.slot ?? rotateSlot()));
-  // Done today = answered, or a real "no answer" (no AI Overview, empty). Errors (batch failures,
-  // timeouts) are retried by the next run. retryFailed also retries the real "no answer" ones.
+  // Done today = answered, or a real "no answer" (no AI Overview, empty). Errors (timeouts,
+  // the spending limit) are retried by the next run. retryFailed also retries the real "no answer" ones.
   // Answers THIS job saved count as done on any date, so a run that crosses midnight UTC and then
   // restarts does not start over.
   const done = new Set((await q(`SELECT prompt_id, engine FROM answers WHERE brand_id = $1
     AND (day = current_date OR job_id = $3::bigint)
     AND (ok OR (NOT $2::boolean AND (error ILIKE 'no AI Overview%' OR error ILIKE 'empty answer%')))`, [id, !!input.retryFailed, ctx.jobId || 0])).map((r) => `${r.prompt_id}:${r.engine}`));
-  // Batches an earlier attempt of THIS job started (the worker restarted): wait on them again.
-  const byId = new Map(ps.map((p) => [p.id, p]));
-  // Also batches of earlier runs of this brand that never finished saving (cloro keeps results 24 h).
-  const open = await q(`SELECT id, run_id, items FROM batches WHERE status = 'started' AND created_at > now() - interval '20 hours'
-    AND (job_id = $1 OR job_id IN (SELECT id FROM jobs WHERE brand_id = $2 AND kind IN ('run','recheck') AND status <> 'running'))
-    ORDER BY id`, [ctx.jobId || 0, id]);
-  const resume = [], inFlight = new Set();
-  for (const r of open) {
-    const all = r.items.map((x) => ({ prompt: byId.get(x.prompt_id) || null, engine: x.engine }));
-    const chunk = all.filter((x) => x.prompt);
-    if (chunk.length !== r.items.length) {
-      // Prompts deleted or not in this run: wait on it only from its own job.
-      continue;
-    }
-    if (ctx.jobId) await pool.query("UPDATE batches SET job_id = $2 WHERE id = $1", [r.id, ctx.jobId]);
-    for (const x of r.items) inFlight.add(`${x.prompt_id}:${x.engine}`);
-    const pend = String(r.run_id).startsWith("pending:");
-    resume.push({ runId: pend ? null : r.run_id, key: pend ? r.run_id.slice(8) : null, chunk });
-  }
   const items = [];
-  for (const p of ps) for (const e of engines) if (engineFits(e, p) && !inFlight.has(`${p.id}:${e}`) && (input.force || !done.has(`${p.id}:${e}`))) items.push({ prompt: p, engine: e });
-  // Scheduled and agent-started runs stay inside the brand's daily credit limit (whole prompts only).
+  for (const p of ps) for (const e of engines) if (engineFits(e, p) && (input.force || !done.has(`${p.id}:${e}`))) items.push({ prompt: p, engine: e });
+  // Scheduled and agent-started runs stay inside the brand's daily limit in dollars (whole prompts only).
   // The limit keeps whole prompts in order, so put the prompts answered longest ago (or never) first: a run cut
   // short today starts tomorrow with the ones left out, not with the same low prompt ids again.
   let dropped = 0;
@@ -259,38 +235,32 @@ export async function runPrompts(id, input, ctx, progress) {
     items.length = 0; items.push(...fit.items);
     if (dropped) progress(`daily limit: ${dropped} answers left for tomorrow`);
   }
-  if (!items.length && !resume.length) return { answers: 0, skipped: ps.length * engines.length, overLimit: dropped };
+  if (!items.length) return { answers: 0, skipped: ps.length * engines.length, overLimit: dropped };
   let saved = 0, failed = 0, me = 0;
   const pending = [];
-  await ask(b, items, ctx, async (item, a) => {
-    // Matching is instant; the Haiku pass runs alongside, at most 6 at a time.
+  const left = await ask(b, items, ctx, async (item, a) => {
+    // Matching is instant; the model that reads the answer runs alongside, at most 6 at a time.
     const job = (async () => {
       const m = a.ok ? match(b, a) : { mentions: [], me: false, me_position: null, me_cited: false };
       const e = a.ok ? await enrich(b, { ...a, prompt: item.prompt.prompt }, m, ctx) : { mentions: [], others: [], sentiment: null, facts: [], me: false, me_position: null, recs: [], me_rec: null, me_top: null, confused: null };
       m.me = e.me; m.me_position = e.me_position;
       // Developer prompts: the packages, versions and API calls the answer tells people to use.
       const code = a.ok && item.prompt.audience === "dev" ? await checkCode(b, a.text).catch(() => []) : [];
-      await pool.query(`INSERT INTO answers (job_id, brand_id, prompt_id, engine, day, ok, text, sources, fanout, entities, mentions, others, me, me_position, me_cited, sentiment, facts, error, at, recs, me_rec, me_top, confused, code, country, model)
-        VALUES ($1,$2,$3,$4,current_date,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,now(),$18,$19,$20,$21,$22,$23,$24)
-        ON CONFLICT (prompt_id, engine, day) DO UPDATE SET job_id=$1, ok=$5, text=$6, sources=$7, fanout=$8, entities=$9, mentions=$10, others=$11, me=$12, me_position=$13, me_cited=$14, sentiment=$15, facts=$16, error=$17, at=now(), recs=$18, me_rec=$19, me_top=$20, confused=$21, code=$22, country=$23, model=$24`,
-        [ctx.jobId, id, item.prompt.id, item.engine, a.ok, String(a.text || "").slice(0, 20000), JSON.stringify(a.sources || []), a.fanout || [], a.entities || [],
-         JSON.stringify(e.mentions), JSON.stringify(e.others), m.me, m.me_position, m.me_cited, e.sentiment, JSON.stringify(e.facts), a.error || null,
-         JSON.stringify(e.recs || []), e.me_rec ?? null, e.me_top ?? null, e.confused || null, JSON.stringify(code), countryOf(item.prompt, b), String(a.model || "").slice(0, 80)]);
+      await pool.query(`INSERT INTO answers (job_id, brand_id, prompt_id, engine, day, ok, text, sources, fanout, mentions, others, me, me_position, me_cited, sentiment, facts, error, at, recs, me_rec, me_top, confused, code, country, model)
+        VALUES ($1,$2,$3,$4,current_date,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,now(),$17,$18,$19,$20,$21,$22,$23)
+        ON CONFLICT (prompt_id, engine, day) DO UPDATE SET job_id=$1, ok=$5, text=$6, sources=$7, fanout=$8, mentions=$9, others=$10, me=$11, me_position=$12, me_cited=$13, sentiment=$14, facts=$15, error=$16, at=now(), recs=$17, me_rec=$18, me_top=$19, confused=$20, code=$21, country=$22, model=$23`,
+        [ctx.jobId, id, item.prompt.id, item.engine, a.ok, a.text.slice(0, 20000), JSON.stringify(a.sources), a.fanout,
+         JSON.stringify(e.mentions), JSON.stringify(e.others), m.me, m.me_position, m.me_cited, e.sentiment, JSON.stringify(e.facts), a.error,
+         JSON.stringify(e.recs || []), e.me_rec ?? null, e.me_top ?? null, e.confused || null, JSON.stringify(code), countryOf(item.prompt, b), a.model]);
       if (a.ok) saved++; else failed++;
       if (m.me) me++;
     })().catch((err) => { failed++; console.error("save answer", err.message); });
     pending.push(job);
     while (pending.length > 6) await pending.shift();
-  }, progress, ctx.stopped, {
-    resume,
-    saving: (key, chunk) => ctx.jobId && pool.query("INSERT INTO batches (job_id, run_id, items, tasks) VALUES ($1,$2,$3,$4)", [ctx.jobId, `pending:${key}`, JSON.stringify(chunk.map((x) => ({ prompt_id: x.prompt.id, engine: x.engine }))), chunk.length]),
-    saved: (runId, chunk, key) => ctx.jobId && pool.query("UPDATE batches SET run_id = $3 WHERE job_id = $1 AND run_id = $2", [ctx.jobId, `pending:${key}`, runId]),
-    // Wait for the answers still being saved before a batch counts as done.
-    finished: async (runId, status) => { if (status === "done") await Promise.all(pending.slice()); return ctx.jobId && pool.query("UPDATE batches SET status = $3, finished_at = now() WHERE job_id = $1 AND run_id = $2", [ctx.jobId, runId, status]); },
-  });
+  }, progress, ctx.stopped);
   await Promise.all(pending);
   if (ctx.stopped && (await ctx.stopped())) throw new Error(`stopped by user after ${saved} answers`);
-  return { answers: saved, failed, mentioned: me, visibility: saved ? Math.round((me / saved) * 100) : 0, engines, prompts: ps.length, overLimit: dropped };
+  return { answers: saved, failed, mentioned: me, visibility: saved ? Math.round((me / saved) * 100) : 0, engines, prompts: ps.length, overLimit: dropped + left };
 }
 
 async function writeBrief(id, input, ctx, progress) {
@@ -300,7 +270,7 @@ async function writeBrief(id, input, ctx, progress) {
   const opp = (await opportunities(b, { days: 30 })).find((o) => o.id === p.id);
   const ans = await q(`SELECT engine, text, sources FROM answers WHERE prompt_id = $1 AND ok ORDER BY day DESC LIMIT 4`, [p.id]);
   progress("writing the brief");
-  const out = await chat(WRITE_MODEL, [{ role: "user", content:
+  const out = await write(ctx, "content brief",
 `You are an AEO (answer engine optimization) strategist. AI assistants answer this buyer prompt without naming ${b.name}.
 
 Prompt: ${p.prompt}
@@ -318,9 +288,36 @@ Write a short content brief in markdown:
 2. The page to create or update on ${b.domain}: title, URL slug, H2 outline, the exact facts and comparisons it must state, FAQ questions (5).
 3. Off-site moves: which cited sites to pitch (review sites, lists, Reddit/YouTube threads) and what to ask for.
 4. How to check it worked (which prompt + engine to watch).
-Plain words. No filler.` }], { ctx, max_tokens: 2500 });
-  const r = await one("INSERT INTO briefs (brand_id, prompt_id, title, body) VALUES ($1,$2,$3,$4) RETURNING *", [id, p.id, p.prompt.slice(0, 200), out.text]);
-  return { briefId: r.id, body: out.text };
+Plain words. No filler.`, { best: true, maxTokens: 8000 });
+  const r = await one("INSERT INTO briefs (brand_id, prompt_id, title, body) VALUES ($1,$2,$3,$4) RETURNING *", [id, p.id, p.prompt.slice(0, 200), out]);
+  return { briefId: r.id, body: out };
+}
+
+// About what a job costs, in dollars. Runs are counted by their answers.
+async function jobCost({ kind, input = {}, brand_id: id }) {
+  const count = async (sql, params) => Number((await one(`SELECT count(*)::int AS n FROM ${sql}`, params)).n);
+  if (kind === "run" || kind === "recheck") {
+    const b = await brand(id);
+    const ids = kind === "run" ? input.promptIds : (await one("SELECT prompt_ids FROM tasks WHERE id = $1", [input.taskId]))?.prompt_ids || [];
+    const ps = await q(`SELECT audience FROM prompts WHERE brand_id = $1 AND active ${ids ? "AND id = ANY($2::int[])" : ""}`, ids ? [id, ids] : [id]);
+    return ps.reduce((s, p) => s + answersUsd(input.engines || b.engines, p), 0);
+  }
+  if (kind === "reanalyze") return estimate(kind, await count("answers WHERE brand_id = $1 AND ok AND day > current_date - $2::int", [id, Number(input.days) || 30]));
+  if (kind === "variants") return estimate(kind, (input.promptIds || []).length);
+  return estimate(kind);
+}
+// The job's spending limit: room for dearer backups, and for a run held to the brand's daily limit never more than what is
+// left of it. A job that starts over goes on from what it has spent.
+async function jobBudget(job) {
+  const spent = Number(job.usd) || 0;
+  let limit = spendingLimit(await jobCost(job));
+  if (job.input?.capped && job.brand_id) {
+    const b = await brand(job.brand_id);
+    if (Number(b.daily_cap)) limit = Math.min(limit, Math.max(0, Number(b.daily_cap) - (await spentToday(b.id))) + spent);
+  }
+  const budget = new Budget(limit);
+  budget.usd = spent;
+  return budget;
 }
 
 export async function enqueue(kind, input, brandId = null) {
@@ -344,6 +341,7 @@ export async function runJob(job) {
   const progress = (s) => { const now = Date.now(); if (now - last < 700) return; last = now; pool.query("UPDATE jobs SET progress = $2, heartbeat_at = now() WHERE id = $1", [job.id, `${s} · ${Math.round(process.memoryUsage().rss / 1e6)} MB`.slice(0, 200)]).catch(() => {}); };
   const beat = setInterval(() => pool.query("UPDATE jobs SET heartbeat_at = now() WHERE id = $1", [job.id]).catch(() => {}), 15000);
   try {
+    ctx.budget = await jobBudget(job);
     const result = await KINDS[job.kind].run(job.input, ctx, progress);
     await pool.query("UPDATE jobs SET status = 'done', result = $2, progress = '', finished_at = now() WHERE id = $1 AND status = 'running'", [job.id, JSON.stringify(result)]);
     return result;
@@ -356,7 +354,7 @@ export async function runJob(job) {
 
 // Claim the next queued job (or one whose worker died: no heartbeat for 3 minutes).
 // Paid answer runs of one brand go one at a time: two at once would read the same missing answers and the same
-// credits left today, then both buy them.
+// money left today, then both spend it.
 const PAID = "('run','recheck')";
 export async function claim() {
   return one(`UPDATE jobs SET status = 'running', started_at = coalesce(started_at, now()), heartbeat_at = now()
@@ -383,7 +381,7 @@ export function startWorker(slots = 3) {
 }
 
 // The daily cron job: per brand schedule (off | daily | weekly | rotate), at most one scheduled run a
-// day, always inside the brand's daily credit limit.
+// day, always inside the brand's daily limit in dollars.
 export async function scheduled(now = new Date()) {
   const out = [];
   for (const b of await q("SELECT * FROM brands WHERE schedule <> 'off' ORDER BY id")) {

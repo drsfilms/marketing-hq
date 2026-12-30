@@ -1,41 +1,64 @@
 ---
 name: ai-video-editor
-description: "When the user wants to edit a podcast or multi-camera video with an agent, or asks to cut a long recording down, apply review notes, or share a review link: a Frame.io / Descript alternative. Deploys a hosted AI Video Editor on Graphed: upload cameras, mics and screen recordings, every file is transcribed word by word, the agent writes the edit (which camera, which takes, what to cut) and the cloud renders it in minutes; reviewers comment on frames, draw on the picture and delete words to cut them, and @agent comments become tasks the agent works. By default ask what the video is for and where the files are. Never upload before the user approves the transcription cost. Also /graphed:ai-video-editor."
+description: "When the user wants to edit a podcast or multi-camera video with an agent, or asks to cut a long recording down, apply review notes, or share a review link: a Frame.io / Descript alternative. Deploys a hosted AI Video Editor on the user's own Cloudflare account: upload cameras, mics and screen recordings, every file is transcribed word by word, the agent writes the edit (which camera, which takes, what to cut) and the cloud renders it in minutes; reviewers comment on frames, draw on the picture and delete words to cut them, and @agent comments become tasks the agent works. By default ask what the video is for and where the files are. Never upload before the user approves the transcription cost."
 argument-hint: "[what to edit, e.g. \"podcast with two cameras in ~/Downloads\" | a review note to apply]"
 ---
 
 # AI Video Editor
 
-A review and editing app the agent deploys into the user's own Graphed project. One Node process serves the
+A review and editing app the agent deploys to the user's own Cloudflare account. One Node process serves the
 pages, the JSON API, the agent API (REST + MCP) and the workers. Postgres holds projects, sources, transcripts,
-comments, edits and renders; project object storage holds every file. The app is private behind the Graphed
-gateway (graphed.com login), except per-video share links the owner turns on and the token-checked agent API.
+comments, edits and renders; R2 holds every file; renders run in short-lived sandboxes next to the app. The app sits
+behind Cloudflare Access, except per-video share links the owner turns on and the agent API, which checks a token.
+Transcripts are billed in US dollars to the Monid wallet, sandbox time to the Cloudflare account.
 
 You (the coding agent) are the editor. The user is the director and the reviewer. This file is how you run the
 whole job. The deeper reference (every tool, the edit document, data, limits) is `app/AGENTS.md`; a deployed app
 also returns it from the `get_guide` tool.
 
-```bash
-<skill-dir>/scripts/deploy.sh --account <act_…>                  # deploy or update (apps/ai-video-editor in the cwd)
-graphed exec --project ai-video-editor --account <act_…> -- node cli.mjs list
-graphed exec --project ai-video-editor --account <act_…> -- node smoke.mjs   # cloud check, under 1 credit
+`<skill-dir>` is this skill's own directory and `<repo>` is the root of the skills repository. The base that every web app
+shares is in `<repo>/shared/web`; its [README](../../shared/web/README.md) explains `app.mjs` and `app.json`.
+
+## Deploy
+
+Check that Node 22.13+ and Docker run, and that wrangler can reach the account (`npx wrangler whoami`). Then follow "First
+deploy of an app" in the [README](../../shared/web/README.md#first-deploy-of-an-app). In short:
+
+```sh
+APP=<skill-dir>/app; RUN="node <repo>/shared/web/app.mjs"
+$RUN test $APP                                     # offline and free; ffmpeg on this machine adds a real render
+$RUN deploy $APP --dry-run
+$RUN deploy $APP                                   # after the user's yes
+printf %s "$DATABASE_URL" | $RUN secret $APP DATABASE_URL
+printf %s "$MONID_API_KEY" | $RUN secret $APP MONID_API_KEY
 ```
 
-Find the account id with `graphed --format json accounts list`. `deploy.sh` copies `<skill-dir>/app/` to
-`apps/<slug>/`, runs the offline tests, and deploys. Re-running it updates the same project; the data stays.
-Flags: `--slug`, `--name`, `--dir`, `--dry-run`.
+Never print a secret or write it into a commit. Turn on Cloudflare Access for the Worker, with a bypass for the paths in
+`publicPaths` of `app.json` only; until then the app answers 403. Running `deploy` again is an update; data stays.
+
+The app's private API works from a terminal, with the Access service token in `CF_ACCESS_CLIENT_ID` and
+`CF_ACCESS_CLIENT_SECRET`:
+
+```sh
+URL=https://<app>
+$RUN call $URL/api/projects                                            # every project
+$RUN call $URL/api/projects '{"title":"<title>","language":"en"}'      # a new one, answers with its slug
+$RUN call $URL/api/projects/<slug>/agent-prompt                        # the token and everything an agent needs
+$RUN call $URL/api/spending                                            # dollars in 30 days, by project
+```
 
 ## How it works (the model to keep in your head)
 
 1. **Sources.** One file per camera, mic or screen recording, each with a label that says who or what it is
    ("Sam cam + mic", "Wide camera", "Screen"). Each file with sound is transcribed on upload
-   (`graphed:transcription`), and every word gets the source's label as its speaker.
+   (three services, the cheapest first, the others as its
+   backups), and every word gets the source's label as its speaker.
 2. **One clock.** Every source sits on one master timeline. `source time = master time + offset_ms`.
    Recordings made in the same room line up by their sound (`sync_sources`). Remote recordings (Riverside,
    Zoom: each person in their own room) share no sound, so you set the offsets yourself.
 3. **The edit is a document, not a video.** A list of clips: master time in, master time out, which source is
    on screen. Leave a stretch out to cut it. You save it with `save_edit`.
-4. **Render.** `render` cuts the edit into 30-second chunks and renders them on up to 4 Modal sandboxes at the
+4. **Render.** `render` cuts the edit into 30-second chunks and renders them in up to 8 sandboxes at the
    same time. Each sandbox first downloads the sources it needs to local disk. Every piece and every chunk is
    checked for its exact length; a short one is tried again and never published. The result is a new version.
 5. **Review.** People watch the version, comment, and delete words in the script. A comment that starts with
@@ -53,23 +76,24 @@ edit goes bad, and both are cheap to get right at the start.
    - Where are the raw files, and **who or what is on each file**? You need one line per file.
    - Was it recorded in one room, or remotely with each person on their own machine? (This decides sync.)
    - Anything that must stay in or come out?
-2. **Deploy** (once per account). Give the user the URL.
-3. **Make the project and get its agent token.**
-   `graphed exec --project <slug> --account <act_…> -- node cli.mjs new "<title>"` prints the project slug, the
-   review URL and the agent token (`ave_…`). Keep the token out of commits, logs and chat.
+2. **Deploy** (once). Give the user the URL.
+3. **Make the project and get its agent token.** Create it on the page (**New project**) or with the API call above, with
+   the language people speak in it (left out, it is detected). `agent-prompt` has the agent token (`ave_…`). Keep the
+   token out of commits, logs and chat.
 4. **Say the transcription cost, then upload.** Transcription starts by itself when a file lands, so the
-   approval comes first. Add up the length of every file that has sound (`ffprobe`), times 0.144 credits per
-   second (1 credit = 1¢; one hour of one mic ≈ 520 credits ≈ $5.20). Files with no sound cost nothing.
+   approval comes first. Add up the length of every file that has sound (`ffprobe`), times the price of an hour:
+   $0.10 when the project's language is English, $0.06 for any other, and up to $0.22 when a backup service has to do it.
+   Files with no sound cost nothing.
    **Upload only after the user says yes:**
    ```bash
-   AVE_TOKEN=<ave_…> node apps/<slug>/scripts/upload-sources.mjs --site <app url> \
+   AVE_TOKEN=<ave_…> node <skill-dir>/app/scripts/upload-sources.mjs --site <app url> \
      "<path>=<label>" "<path>=<label>" …
    ```
-   Uploads resume: if one stops, run it again with `"<path>=#<source id>"` for that file. Storage returns 524s
-   and drops connections on big files; the script retries each part 8 times. The user can also drop files on
+   Uploads resume: if one stops, run it again with `"<path>=#<source id>"` for that file. The script tries each
+   part 8 times. The user can also drop files on
    the project page.
 5. **Wait for the transcripts.** `get_project` shows `tx_status` per source: `done`, `skipped` (no sound) or
-   `failed` (use the Transcribe button, or upload again). About 5 minutes per hour of audio.
+   `failed` (use the Transcribe button: parts of a long recording that were done are not paid for again).
 6. **Put the sources on one clock.**
    - Same room: `sync_sources`, then `get_edit`. A `sync_score` above about 10 is sure. Under about 6, do not
      trust it.
@@ -92,9 +116,10 @@ edit goes bad, and both are cheap to get right at the start.
    - For a remote podcast, `audio` lists both people's camera files (each carries its own mic). Set `gain_db`
      when one person is much quieter.
 8. **`save_edit`, then `render`.** `save_edit` checks every clip against its source and names the bad field.
-   `render` returns at once; poll `render_status` every 15–30 s. Expect about 4 minutes for a one-hour video
-   (about 1 minute per sandbox to start and download sources, then about 15 s per chunk, 32 at a time). A render
-   costs about $1–2 of sandbox time per hour of video (estimate: the tool does not report real cost yet).
+   `render` returns at once; poll `render_status` every 15–30 s. Each sandbox starts, downloads the
+   sources its chunks need and renders two chunks at a time. The render reports its sandbox time in dollars (`stats.usd`,
+   worked out from the list price of about $0.40 an hour for one sandbox).
+   Two minutes of 1080p took one minute on 4 CPUs in a local run, so expect about 5 minutes and $0.30 for a one-hour video.
 9. **Report.** Give the review URL, the version, the length, what you kept and cut, the offsets you used, and
    what you are not sure about. Say what is not done: nobody has watched it yet, loudness is not normalized,
    cuts are hard cuts.
@@ -156,11 +181,11 @@ own sound. The version's script is built from the source transcripts, so a rende
 
 ## Costs
 
-| Step | Credits (1 credit = 1¢) |
+| Step | Price |
 |---|---|
-| Transcribe a source | 0.144 per second of audio (1 hour ≈ 520) |
-| Render | About 100–200 per hour of video, sandbox time (estimate) |
-| A new version after notes | Only the changed chunks, plus about a minute of sandbox start |
+| Transcribe a source | $0.06 to $0.10 an hour of sound, up to $0.22 with a backup service |
+| Render | Sandbox time on Cloudflare, about $0.30 for a one-hour 1080p video (estimate from a local run) |
+| A new version after notes | Only the changed chunks, plus the sandbox start and the source download |
 | Review, comments, script cuts | Free |
 
 ## Rules that keep you out of trouble
@@ -172,7 +197,7 @@ own sound. The version's script is built from the source transcripts, so a rende
 - **Small first.** On a long video, render a 2–3 minute edit first (a few clips), have the user look at sync
   and framing, then render the full cut. The second render reuses nothing from a different edit, but it costs
   little and catches a wrong offset before it is in 100 chunks.
-- **One render at a time.** The account may run 5 sandboxes; a render uses up to 4.
+- **One render at a time.** The app works them one after another.
 - **Say what you did not check.** You cannot watch the video. Say so, and ask the user to look at the cuts you
   are least sure about (give timecodes).
 - **Do not turn on a share link, delete a project or delete a source unless the user asks.**
@@ -184,8 +209,8 @@ own sound. The version's script is built from the source transcripts, so a rende
 
 ## Not in the cloud edit yet
 
-- **Motion graphics** (titles, lower thirds, b-roll animations). Build those locally with `/graphed:tesseract-motion`
-  and publish the finished MP4 as a version with `node scripts/add-video.mjs <file.mp4> --slug <slug> --version vN --token <ave_…> --site <app url>`.
+- **Motion graphics** (titles, lower thirds, b-roll animations). Build those locally with the [tesseract-motion](../tesseract-motion/SKILL.md)
+  skill and publish the finished MP4 as a version with `node scripts/add-video.mjs <file.mp4> --version vN --token <ave_…> --site <app url>`.
 - **One-file MP4 download** of a cloud-rendered version (the page plays the stream; the button explains this).
 - **Loudness normalization and crossfades.** Cuts are hard cuts. Set `gain_db` per source by ear or by
   measuring the sources.
@@ -197,40 +222,37 @@ own sound. The version's script is built from the source transcripts, so a rende
   piece comes out short. The renderer downloads whole files into the sandbox and checks sizes; the app's own
   ffmpeg calls (transcription, probe, audio sync) read through a size-checked link (`withVerified` in `lib.mjs`).
   Do the same in anything you add.
-- **Modal sandbox calls take 15–50 s each** and one command may run 600 s. The renderer makes one call per
-  sandbox (a job bundle) and polls.
-- **Presigned storage links live 1 hour at most.** One storage PUT is at most 64 MiB (uploads use 16 MiB parts).
-- **No WebSockets at the gateway**, and a response is cut at about 110 s. The pages poll.
-- **`graphed exec` can drop the output of a short command.** `cli.mjs` waits 2 s before it exits; read
-  `graphed logs --project <slug> --since 3m` when you see nothing.
+- **A sandbox has 20 GB of disk.** The sources that one sandbox's chunks need may take 16 GB. Upload 1080p H.264 copies
+  of very large camera files.
+- **One request carries at most 100 MB**, so uploads go in 16 MiB parts, and one HLS segment of a finished video may have
+  90 MB.
+- **Links for files live 1 hour.** Ask for a new one with `get_source_url`.
+- **Renders need Cloudflare** (or `app.mjs dev` with Docker). Anywhere else everything but `render` works.
 - **Mic bleed:** when one mic hears the other person, those words get the wrong speaker.
-- **Tesseract on a Modal CPU renders about 7 frames per second**, so graphics are not rendered in the cloud.
 
 ## Files
 
 ```
 app/server.mjs               pages, private API, share links, the agent API
 app/agent.mjs                agent tools (REST + MCP), @agent tasks, first-cut briefs, the job worker
-app/render.mjs               edit document checks, chunk plan, Modal sandbox pool, chunk cache, audio sync
+app/render.mjs               edit document checks, chunk plan, sandbox pool, chunk cache, audio sync
 app/lib.mjs                  Postgres schema, storage helpers, agent prompts
+app/speech.mjs               sound of a file → words, in parts, with backups and a spending limit
 app/words.mjs                transcription result → the app's word format
 app/index.html, home.html    the review page and the project list
-app/cli.mjs                  terminal access (new, list, token, share, sources, notes, prompt)
+app/sandbox/Dockerfile       the render machine
+app/app.json                 name, size, public paths (shared/web/README.md)
 app/scripts/upload-sources.mjs   upload raw files from this machine (resumable)
 app/scripts/add-video.mjs        publish a finished MP4 as a version
 app/scripts/make-test-podcast.py a 50 s two-camera, two-mic test recording with known offsets
 app/scripts/check-chunks.py      measure downloaded chunks and make contact sheets
 app/test.mjs                 offline tests (npm test)
-app/smoke.mjs                cloud check
+app/smoke.mjs                a check of a built image with its database, free
 app/AGENTS.md                the full reference
 ```
 
 ## Done
 
 Reply with the app URL, the project's review URL, the version and its length, the offsets you used and how you
-checked them, what you kept and cut, the render time, the credits spent on transcription, and the timecodes the
+checked them, what you kept and cut, the render time, what the transcripts and the render cost in dollars, and the timecodes the
 user should look at first.
-
-## About Graphed
-
-Graphed is a marketing cloud. It includes the infrastructure for an agent to do marketing: a data warehouse, data pipelines, a Postgres database, cron jobs, runtime servers, a tool catalog, custom domains, and internal app tooling.

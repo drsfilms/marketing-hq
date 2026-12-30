@@ -1,10 +1,10 @@
-// Rich answers in Slack: the agent's UI spec (agent/ui-spec.mjs) -> a Chat SDK card -> native
+// Rich answers in Slack: the agent's UI spec (sandbox/ui-spec.mjs) -> a Chat SDK card -> native
 // Slack blocks (header, key numbers, data table, chart, buttons), rendered by the Chat SDK's
-// Slack adapter. The dispatcher posts those blocks itself.
+// Slack adapter. The app posts those blocks itself.
 import { defineCatalog } from "@json-render/core";
 import { schema, standardComponentDefinitions } from "@json-render/chat";
 import { cardToBlockKit, cardToFallbackText } from "@chat-adapter/slack";
-import { checkSpec, LIMITS, MAX_BUTTONS, MAX_BUTTON_LABEL, UI_FILE } from "../agent/ui-spec.mjs";
+import { checkSpec, LIMITS, MAX_BUTTONS, MAX_BUTTON_LABEL, UI_FILE } from "../sandbox/ui-spec.mjs";
 
 export { checkSpec, UI_FILE };
 

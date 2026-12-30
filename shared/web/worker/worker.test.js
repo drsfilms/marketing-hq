@@ -1,8 +1,9 @@
 // Offline: node --test. The container is a fake; `app.mjs dev` runs the real one.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { containerEnv, credential, due, isPublic, parseCron, problems, triggers } from "./lib.js";
+import { containerEnv, credential, due, fromElsewhere, inTime, isPublic, parseCron, problems, triggers, withKey } from "./lib.js";
 import { Runner } from "./runner.js";
+import { SandboxRunner } from "./sandbox.js";
 
 test("cron runs at local time through daylight saving", () => {
   const job = { cron: "0 7 * * *", timezone: "America/Denver" };
@@ -30,6 +31,30 @@ test("only listed paths are public", () => {
   assert.ok(!isPublic("/api/v1/x", ["^/v1(/.*)?$"]) && !isPublic("/", undefined));
 });
 
+test("a change that another website sends is refused, a person's own page and a terminal are not", () => {
+  const ask = (method, headers = {}) => fromElsewhere(new Request("https://app.test/api/x", { method, headers }));
+  for (const site of ["cross-site", "same-site"]) assert.ok(ask("POST", { "sec-fetch-site": site }) && ask("DELETE", { "sec-fetch-site": site }));
+  assert.ok(ask("POST", { origin: "https://evil.test" }) && ask("POST", { origin: "null" }));
+  for (const site of ["same-origin", "none"]) assert.ok(!ask("POST", { "sec-fetch-site": site }));
+  assert.ok(!ask("POST") && !ask("PUT", { origin: "https://app.test" }) && !ask("GET", { "sec-fetch-site": "cross-site" }));
+});
+
+test("a webhook gets an answer in time, and the request goes on when the app is slow", async () => {
+  const kept = [], ctx = { waitUntil: (p) => kept.push(p) };
+  assert.equal(await (await inTime(Promise.resolve(new Response("ok")), 503, ctx, 50)).text(), "ok");
+  let done;
+  const slow = new Promise((r) => { done = r; });
+  assert.equal((await inTime(slow, 503, ctx, 5)).status, 503);
+  assert.equal((await inTime(slow, 200, ctx, 5)).status, 200);
+  done(new Response("late"));
+  assert.equal(await (await kept[1]).text(), "late");
+  await assert.rejects(inTime(Promise.reject(new Error("down")), 503, ctx, 50), /down/);
+  await kept.at(-1); // a failure is logged, never unhandled
+  const app = { slug: "a", port: 1, health: "/h" };
+  assert.deepEqual(problems({ ...app, webhooks: { "^/slack/events$": 503, "^/slack/actions$": 200 } }), []);
+  assert.match(problems({ ...app, webhooks: { "/x": 404 } }).join(), /must start with.*200 or 503/);
+});
+
 test("each key goes to its own host and path only", () => {
   const env = { MONID_API_KEY: "m", AI_GATEWAY_TOKEN: "a", VENICE_API_KEY: "v", CLOUDFLARE_ACCOUNT_ID: "acc" };
   const key = (u) => credential(new URL(u), env);
@@ -44,6 +69,8 @@ test("each key goes to its own host and path only", () => {
   assert.equal(key("https://api.venice.ai/api/v1/image/multi-edit"), "v");
   assert.equal(key("https://api.venice.ai/api/v1/image/../api_keys"), undefined);
   assert.equal(key("https://api.venice.ai/api/v1/api_keys"), undefined);
+  const to = withKey(new URL("https://api.cloudflare.com/client/v4/accounts/acc/ai/v1/responses"), { authorization: "Bearer none", accept: "x" }, env);
+  assert.deepEqual([...to], [["accept", "x"], ["authorization", "Bearer a"]]);
 });
 
 test("the container never gets the keys", () => {
@@ -95,7 +122,7 @@ function world({ app = APP, broken = false, env = {} } = {}) {
   w.alarm = async () => { w.alarmAt = null; await w.r.alarm(); };
   return w;
 }
-const visit = (w, path = "/p?q=1") => w.r.fetch(new Request(`https://x.example.com${path}`));
+const visit = (w, path = "/p?q=1") => w.r.fetch(new Request(`https://x.example.com${path}`, { headers: { expect: "100-continue" } }));
 const quiet = async (f) => {
   const keep = { ...console };
   console.error = console.log = console.warn = () => {};
@@ -108,6 +135,7 @@ test("two first visits start one container, keys are intercepted before it start
   assert.equal(await a.text(), "page /p");
   assert.deepEqual(w.log, ["intercept api.monid.ai", "intercept api.cloudflare.com", "intercept api.venice.ai", "start"]);
   assert.equal(w.last.headers.get("x-forwarded-host"), "x.example.com");
+  assert.equal(w.last.headers.get("expect"), null); // the container's port refuses it
   assert.equal(w.started.instance, "basic");
 });
 
@@ -195,4 +223,41 @@ test("a missing required secret is named instead of starting without it", async 
   assert.equal(r.status, 503);
   assert.match(await r.text(), /DATABASE_URL/);
   assert.ok(!w.log.includes("start"));
+});
+
+test("a sandbox starts once, runs commands, ends at its time and then says it is gone", async () => {
+  const log = [], data = new Map();
+  let alarm = null;
+  const done = (stdout = "", code = 0) => ({ exitCode: Promise.resolve(code), stdout: new Response(stdout).body, output: async () => ({ stdout: new TextEncoder().encode(stdout), stderr: new Uint8Array(), exitCode: code }) });
+  const container = {
+    running: false, images: { sandbox: "image-s" },
+    async interceptOutboundHttp(host, to) { log.push(`intercept ${host}`, to); },
+    async setInactivityTimeout(ms) { log.push(ms); },
+    start(o) { log.push(o); container.running = true; },
+    async destroy() { container.running = false; },
+    async exec(cmd, o) {
+      if (cmd[0] === "test") return done("", cmd[2] === "/there" ? 0 : 1);
+      if (cmd[0] === "cat") return done("content");
+      log.push(cmd, o);
+      return done("out");
+    },
+  };
+  const storage = { get: async (k) => data.get(k), put: async (k, v) => data.set(k, v), deleteAll: async () => data.clear(), setAlarm: async (t) => { alarm = t; }, deleteAlarm: async () => { alarm = null; } };
+  const s = new SandboxRunner({ container, storage, exports: { FromSandbox: ({ props }) => props, Files: "files" } }, { slug: "x", sandbox: "standard-1" }, async () => {});
+  const ask = (action, body, method = "POST") => s.fetch("run-1", new Request(`http://sandbox.internal/run-1/${action}`, { method, body: body && JSON.stringify(body) }));
+  assert.equal((await ask("exec", { command: "ls", timeout: 5 })).status, 410);
+  assert.deepEqual(await (await ask("open", { minutes: 10 })).json(), { fresh: true });
+  assert.deepEqual(log.slice(0, 2), ["intercept app.internal", { name: "run-1" }]);
+  assert.ok(!log.includes("intercept files.internal"));
+  assert.equal(log[2].instance, "standard-1");
+  assert.ok(alarm > Date.now() + 9 * 60_000);
+  assert.deepEqual(await (await ask("open", { minutes: 10 })).json(), { fresh: false });
+  assert.deepEqual(await (await ask("exec", { command: "ls", timeout: 5, env: { A: "1" } })).json(), { exit: 0, stdout: "out", stderr: "" });
+  assert.deepEqual(log.at(-2), ["timeout", "-k", "5", "5", "bash", "-c", "ls"]);
+  assert.deepEqual(log.at(-1).env, { A: "1" });
+  assert.equal(await (await ask("file?path=/there", null, "GET")).text(), "content");
+  assert.equal((await ask("file?path=/gone", null, "GET")).status, 404);
+  await s.alarm();
+  assert.equal(alarm, null);
+  assert.equal((await ask("exec", { command: "ls", timeout: 5 })).status, 410);
 });

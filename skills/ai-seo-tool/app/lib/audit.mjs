@@ -1,6 +1,7 @@
-// Site audit: own crawler (no credits) + optional PageSpeed Insights field data (free Google API).
+// Site audit: own crawler (free) + Lighthouse on the most linked pages.
 import { cleanDomain } from "./seo.mjs";
-import { call } from "./tools.mjs";
+import { lighthouse as runLighthouse } from "@app/client/seo";
+import { find } from "./tools.mjs";
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
 
@@ -271,7 +272,7 @@ export async function runAudit(input, ctx, progress = () => {}) {
   if (!sm.urls.length) site.push(["sitemap_missing"]);
   if (robots.disallow.includes("/")) site.push(["robots_blocks_all"]);
 
-  // ---------- Lighthouse (DataForSEO through Graphed Tools, 0.575 credits per page) ----------
+  // ---------- Lighthouse ($0.005 a page) ----------
   let speed = [];
   if (input.lighthouse !== false && input.pagespeed !== false) {
     const top = [norm(home.final), ...list.filter((p) => p.status === 200 && p.url !== norm(home.final)).sort((a, b) => (inlinks.get(b.url) || 0) - (inlinks.get(a.url) || 0)).slice(0, 3).map((p) => p.url)];
@@ -296,8 +297,7 @@ export async function runAudit(input, ctx, progress = () => {}) {
 // One Lighthouse run: category scores, core metrics and the failed checks.
 export async function lighthouse(url, ctx = {}) {
   try {
-    const r = await call("dataforseo:on_page.lighthouse.live.json", { url, for_mobile: true }, { ctx, ttlDays: 1 });
-    const lh = r && r.tasks && r.tasks[0] && r.tasks[0].result && r.tasks[0].result[0];
+    const lh = await find(ctx, "lighthouse", runLighthouse(url), { ttlDays: 1 });
     if (!lh || !lh.categories) return { url, error: "Lighthouse returned no result" };
     const A = lh.audits || {}, num = (k) => (A[k] && A[k].numericValue != null ? Math.round(A[k].numericValue) : null);
     const score = (k) => (lh.categories[k] && lh.categories[k].score != null ? Math.round(lh.categories[k].score * 100) : null);

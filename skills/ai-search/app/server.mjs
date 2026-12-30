@@ -1,4 +1,4 @@
-// AI Search on Graphed Cloud (Profound-style): HTTP API + the UI (public/index.html) + the job worker.
+// AI Search (Profound-style): HTTP API + the UI (public/index.html) + the job worker.
 import http from "node:http";
 import { readFile } from "node:fs/promises";
 import { pool, q, one, migrate } from "./lib/db.mjs";
@@ -6,9 +6,11 @@ import { enqueue, startWorker, brand } from "./lib/jobs.mjs";
 import { ENGINES } from "./lib/engines.mjs";
 import { cleanDomain, isBranded } from "./lib/analyze.mjs";
 import { overview, promptTable, citations, sentimentReport, opportunities } from "./lib/metrics.mjs";
-import { sources, aiTraffic, searchConsole, joinPages, AI_SOURCES } from "./lib/warehouse.mjs";
+import { sources, aiTraffic, searchConsole, joinPages, AI_SOURCES } from "./lib/google.mjs";
 import { mcpRoute, createToken, listTokens, revokeToken, TOOLS } from "./lib/mcp.mjs";
-import { runEstimate, ENGINE_CREDITS, READ_CREDITS } from "./lib/budget.mjs";
+import { estimate, runEstimate, spendingLimit, JOB_USD, READ_USD } from "./lib/budget.mjs";
+import { Budget } from "./lib/tools.mjs";
+import { answerAgent } from "./lib/sandbox.mjs";
 import { dimensions, openQuestions, apiVsApp, changes, codeReport } from "./lib/metrics.mjs";
 import { botReport, ingest, ingestToken, brandByIngest } from "./lib/logs.mjs";
 import { BOTS } from "./lib/site.mjs";
@@ -16,6 +18,7 @@ import { shipTask } from "./lib/plan.mjs";
 import { suggestTests, AGENT_MODELS } from "./lib/devtools.mjs";
 import { qtypeOf, funnelOf } from "./lib/research.mjs";
 import zlib from "node:zlib";
+import { pipeline, Readable } from "node:stream";
 import { sendOutreach, publishTask } from "./lib/publish.mjs";
 import { addConversion, conversionReport, snippet, trackToken, brandByTrack } from "./lib/conversions.mjs";
 
@@ -59,6 +62,9 @@ function devtoolOf(x, old = {}) {
   return { ...old, packages: pk.map((p) => ({ ...(keep[`${p.registry}:${p.name}`] || {}), ...p })), docs_url: x.docs_url != null ? String(x.docs_url).slice(0, 300) : old.docs_url || "", deprecated: dep, auto_test: x.auto_test != null ? !!x.auto_test : !!old.auto_test, watch: x.watch != null ? !!x.watch : !!old.watch };
 }
 
+// The app's own settings and keys: a coding-agent test never gets these.
+const OWN_ENV = /^(MONID_|CLOUDFLARE_|AI_GATEWAY|GOOGLE_|INSTANTLY_|GITHUB_TOKEN$|AIV_|CURSOR_API_KEY$|DATABASE_URL$|PG|SANDBOX_URL$|NODE_|LD_|ANTHROPIC_|CODEX_|PORT$|HOME$|PATH$)/;
+
 const httpsUrl = (v, what) => { const s = String(v || "").trim(); if (!s) return ""; if (!/^https:\/\/[^\s]+$/.test(s)) bad(`${what} must be an https:// URL`); return s.slice(0, 500); };
 function publishOf(x, old = {}) {
   const g = x.github || old.github || {};
@@ -74,7 +80,9 @@ function alertsOf(x, old = {}) {
 }
 
 route("GET", "/health", async () => ({ ok: true }));
-route("GET", "/api/meta", async () => ({ engines: ENGINES.map(({ id, name, via, group }) => ({ id, name, via, group, credits: ENGINE_CREDITS[id] })), readCredits: READ_CREDITS, assistants: AI_SOURCES.map(({ id, name }) => ({ id, name })), bots: BOTS.map(({ id, owner, use }) => ({ id, owner, use })), agentModels: Object.entries(AGENT_MODELS).map(([id, m]) => ({ id, name: m.name })) }));
+// The Worker keeps the container up while this says so.
+route("GET", "/api/busy", async () => ({ busy: !!(await one("SELECT 1 FROM jobs WHERE status IN ('queued', 'running') LIMIT 1")) }));
+route("GET", "/api/meta", async () => ({ engines: ENGINES.map(({ id, name, group, usd }) => ({ id, name, group, usd })), readUsd: READ_USD, jobUsd: JOB_USD, assistants: AI_SOURCES.map(({ id, name }) => ({ id, name })), bots: BOTS.map(({ id, owner, use }) => ({ id, owner, use })), agentModels: Object.entries(AGENT_MODELS).map(([id, m]) => ({ id, name: m.name })) }));
 route("GET", "/api/brands/:id/estimate", async ({ id }, _, url) => runEstimate(await brand(Number(id)), url.searchParams.get("prompts") ? Number(url.searchParams.get("prompts")) : null));
 
 // ---------- agent access (MCP tokens) ----------
@@ -106,12 +114,11 @@ route("PATCH", "/api/brands/:id", async ({ id }, x) => {
     competitors: x.competitors != null ? comps(x.competitors) : b.competitors,
     engines: x.engines != null ? list(x.engines).filter((e) => ENGINES.some((g) => g.id === e)) : b.engines,
     country: x.country != null ? String(x.country).toUpperCase().slice(0, 2) : b.country,
-    fanout: x.fanout != null ? !!x.fanout : b.fanout,
     schedule: x.schedule != null ? (["off", "daily", "weekly", "rotate"].includes(x.schedule) ? x.schedule : bad("schedule must be off, daily, weekly or rotate")) : (x.daily != null ? (x.daily ? "daily" : "off") : b.schedule),
     weekday: x.weekday != null ? Math.max(0, Math.min(6, Number(x.weekday) || 0)) : b.weekday,
-    daily_cap: x.dailyCap != null ? Math.max(0, Math.min(100000, Math.round(Number(x.dailyCap) || 0))) : b.daily_cap,
-    gsc: x.gsc !== undefined ? x.gsc : (b.gsc_schema ? { schema: b.gsc_schema, site: b.gsc_site } : null),
-    ga4: x.ga4 !== undefined ? x.ga4 : (b.ga4_schema ? { schema: b.ga4_schema, property: b.ga4_property } : null),
+    daily_cap: x.dailyCap != null ? Math.max(0, Math.min(1000, Math.round((Number(x.dailyCap) || 0) * 100) / 100)) : b.daily_cap,
+    gsc_site: x.gscSite !== undefined ? String(x.gscSite || "").slice(0, 300) || null : b.gsc_site,
+    ga4_property: x.ga4Property !== undefined ? String(x.ga4Property || "").replace(/\D/g, "") || null : b.ga4_property,
     countries: x.countries != null ? list(x.countries).map((c) => c.toUpperCase().slice(0, 2)).filter((c) => /^[A-Z]{2}$/.test(c)).slice(0, 12) : b.countries,
     site_weekly: x.siteWeekly != null ? !!x.siteWeekly : b.site_weekly,
     site_rendered: x.siteRendered != null ? !!x.siteRendered : b.site_rendered,
@@ -120,12 +127,12 @@ route("PATCH", "/api/brands/:id", async ({ id }, x) => {
     conv_rate: x.convRate !== undefined ? (x.convRate === "" || x.convRate == null ? null : Math.max(0, Math.min(1, Number(x.convRate) || 0))) : b.conv_rate,
     publish: x.publish != null ? publishOf(x.publish, b.publish) : b.publish,
     alerts: x.alerts != null ? alertsOf(x.alerts, b.alerts) : b.alerts,
-    agent_env: x.agentEnv != null ? list(x.agentEnv).map((s) => s.toUpperCase()).filter((s) => /^[A-Z][A-Z0-9_]{1,60}$/.test(s) && !/^(GRAPHED_|DATABASE_URL$|PORT$|HOME$|PATH$)/.test(s)).slice(0, 10) : b.agent_env,
+    agent_env: x.agentEnv != null ? list(x.agentEnv).map((s) => s.toUpperCase()).filter((s) => /^[A-Z][A-Z0-9_]{1,60}$/.test(s) && !OWN_ENV.test(s)).slice(0, 10) : b.agent_env,
   };
   await pool.query("UPDATE brands SET countries = $2, site_weekly = $3, devtool = $4, deal_value = $5, conv_rate = $6, publish = $7, alerts = $8, agent_env = $9, site_rendered = $10 WHERE id = $1",
     [b.id, f.countries, f.site_weekly, JSON.stringify(f.devtool), f.deal_value, f.conv_rate, JSON.stringify(f.publish), JSON.stringify(f.alerts), f.agent_env, f.site_rendered]);
-  return one(`UPDATE brands SET name=$2, aliases=$3, about=$4, facts=$5, competitors=$6, engines=$7, country=$8, fanout=$9, schedule=$10, daily=($10 <> 'off'), gsc_schema=$11, gsc_site=$12, ga4_schema=$13, ga4_property=$14, weekday=$15, daily_cap=$16 WHERE id=$1 RETURNING *`,
-    [b.id, f.name, f.aliases, f.about, f.facts, JSON.stringify(f.competitors), f.engines, f.country, f.fanout, f.schedule, f.gsc && f.gsc.schema, f.gsc && f.gsc.site, f.ga4 && f.ga4.schema, f.ga4 && f.ga4.property, f.weekday, f.daily_cap]);
+  return one(`UPDATE brands SET name=$2, aliases=$3, about=$4, facts=$5, competitors=$6, engines=$7, country=$8, schedule=$9, daily=($9 <> 'off'), gsc_site=$10, ga4_property=$11, weekday=$12, daily_cap=$13 WHERE id=$1 RETURNING *`,
+    [b.id, f.name, f.aliases, f.about, f.facts, JSON.stringify(f.competitors), f.engines, f.country, f.schedule, f.gsc_site, f.ga4_property, f.weekday, f.daily_cap]);
 });
 route("DELETE", "/api/brands/:id", async ({ id }) => { await pool.query("DELETE FROM brands WHERE id = $1", [id]); return { ok: true }; });
 
@@ -197,7 +204,7 @@ route("GET", "/api/prompts/:id/answers", async ({ id }, _, url) => {
   const p = await one("SELECT p.*, t.name AS topic FROM prompts p LEFT JOIN topics t ON t.id = p.topic_id WHERE p.id = $1", [Number(id)]);
   if (!p) throw new HttpError(404, "prompt not found");
   const day = url.searchParams.get("day");
-  const answers = await q(`SELECT id, engine, day::text AS day, ok, text, sources, fanout, entities, mentions, others, me, me_position, me_cited, sentiment, facts, error, me_rec, me_top, recs, confused, code, model, country FROM answers
+  const answers = await q(`SELECT id, engine, day::text AS day, ok, text, sources, fanout, mentions, others, me, me_position, me_cited, sentiment, facts, error, me_rec, me_top, recs, confused, code, model, country FROM answers
     WHERE prompt_id = $1 AND ${day ? "day = $2::date" : "day = (SELECT max(day) FROM answers WHERE prompt_id = $1)"} ORDER BY engine`, day ? [p.id, day] : [p.id]);
   const history = await q(`SELECT day::text AS day, count(*) FILTER (WHERE ok)::int AS n, count(*) FILTER (WHERE me)::int AS me FROM answers WHERE prompt_id = $1 GROUP BY day ORDER BY day DESC LIMIT 60`, [p.id]);
   return { prompt: p, answers, history };
@@ -254,7 +261,7 @@ route("PATCH", "/api/tasks/:id", async ({ id }, x) => {
 route("POST", "/api/tasks/:id/ship", async ({ id }, x) => { const t = await one("SELECT brand_id FROM tasks WHERE id = $1", [Number(id)]); if (!t) throw new HttpError(404, "task not found"); return shipTask(await B(t.brand_id), Number(id), x.url); });
 route("GET", "/api/brands/:id/agent", async ({ id }) => {
   const b = await B(id);
-  const [tests, runs] = await Promise.all([q("SELECT * FROM agent_tests WHERE brand_id = $1 ORDER BY id", [b.id]), q("SELECT id, test_id, model, version, status, turns, seconds, stuck, credits, at, finished_at, array_length(fetched, 1) AS pages FROM agent_runs WHERE brand_id = $1 ORDER BY id DESC LIMIT 200", [b.id])]);
+  const [tests, runs] = await Promise.all([q("SELECT * FROM agent_tests WHERE brand_id = $1 ORDER BY id", [b.id]), q("SELECT id, test_id, model, version, status, turns, seconds, stuck, usd, at, finished_at, array_length(fetched, 1) AS pages FROM agent_runs WHERE brand_id = $1 ORDER BY id DESC LIMIT 200", [b.id])]);
   return { devtool: b.devtool || {}, tests, runs };
 });
 route("POST", "/api/brands/:id/agent-tests", async ({ id }, x) => {
@@ -264,7 +271,7 @@ route("POST", "/api/brands/:id/agent-tests", async ({ id }, x) => {
   for (const t of items.slice(0, 10)) { if (!t.task || String(t.task).trim().length < 10) bad("describe the task (10+ characters)"); out.push(await one("INSERT INTO agent_tests (brand_id, title, task, check_cmd, docs_only) VALUES ($1,$2,$3,$4,$5) RETURNING *", [b.id, String(t.title || t.task).slice(0, 120), String(t.task).slice(0, 4000), String(t.check_cmd || "").slice(0, 2000), t.docs_only !== false])); }
   return out;
 });
-route("POST", "/api/brands/:id/agent-tests/suggest", async ({ id }) => suggestTests(await B(id), { brandId: Number(id) }));
+route("POST", "/api/brands/:id/agent-tests/suggest", async ({ id }) => suggestTests(await B(id), { brandId: Number(id), budget: new Budget(spendingLimit(estimate("dev_prompts"))) }));
 route("PATCH", "/api/agent-tests/:id", async ({ id }, x) => {
   const t = await one("SELECT * FROM agent_tests WHERE id = $1", [Number(id)]);
   if (!t) throw new HttpError(404, "not found");
@@ -291,7 +298,7 @@ route("GET", "/api/jobs", async (_, __, url) => {
   if (kind) { params.push(kind); where.push(`kind = $${params.length}`); }
   if (bid) { params.push(Number(bid)); where.push(`brand_id = $${params.length}`); }
   params.push(Math.min(Number(url.searchParams.get("limit") || 30), 200));
-  return q(`SELECT id, brand_id, kind, title, status, progress, error, credits, created_at, finished_at FROM jobs ${where.length ? "WHERE " + where.join(" AND ") : ""} ORDER BY id DESC LIMIT $${params.length}`, params);
+  return q(`SELECT id, brand_id, kind, title, status, progress, error, usd, created_at, finished_at FROM jobs ${where.length ? "WHERE " + where.join(" AND ") : ""} ORDER BY id DESC LIMIT $${params.length}`, params);
 });
 route("POST", "/api/jobs/:id/cancel", async ({ id }) => {
   const j = await one("UPDATE jobs SET status = 'cancelled', progress = 'stopping…' WHERE id = $1 AND status IN ('queued', 'running') RETURNING id, status", [Number(id)]);
@@ -299,23 +306,23 @@ route("POST", "/api/jobs/:id/cancel", async ({ id }) => {
 });
 route("GET", "/api/jobs/:id", async ({ id }) => { const j = await one("SELECT * FROM jobs WHERE id = $1", [Number(id)]); if (!j) throw new HttpError(404, "job not found"); return j; });
 
-// ---------- warehouse + credits ----------
-route("GET", "/api/warehouse/sources", async () => sources());
-route("GET", "/api/credits", async () => {
-  const [d30, byTool, byDay, byBrand] = await Promise.all([
-    one("SELECT coalesce(sum(credits), 0)::float AS c FROM credit_log WHERE at > now() - interval '30 days'"),
-    q("SELECT split_part(tool, '/', 1) AS tool, sum(credits)::float AS credits, count(*)::int AS calls FROM credit_log WHERE at > now() - interval '30 days' GROUP BY 1 ORDER BY 2 DESC"),
-    q("SELECT to_char(at::date, 'YYYY-MM-DD') AS day, sum(credits)::float AS credits FROM credit_log WHERE at > now() - interval '30 days' GROUP BY 1 ORDER BY 1"),
-    q("SELECT b.name, sum(c.credits)::float AS credits FROM credit_log c JOIN brands b ON b.id = c.brand_id WHERE c.at > now() - interval '30 days' GROUP BY 1 ORDER BY 2 DESC"),
+// ---------- Google + spending ----------
+route("GET", "/api/google/sources", async () => sources());
+route("GET", "/api/spending", async () => {
+  const [d30, byWhat, byDay, byBrand] = await Promise.all([
+    one("SELECT coalesce(sum(usd), 0)::float AS usd FROM spending WHERE at > now() - interval '30 days'"),
+    q("SELECT what, sum(usd)::float AS usd, count(*)::int AS calls FROM spending WHERE at > now() - interval '30 days' GROUP BY 1 ORDER BY 2 DESC"),
+    q("SELECT to_char(at::date, 'YYYY-MM-DD') AS day, sum(usd)::float AS usd FROM spending WHERE at > now() - interval '30 days' GROUP BY 1 ORDER BY 1"),
+    q("SELECT b.name, sum(c.usd)::float AS usd FROM spending c JOIN brands b ON b.id = c.brand_id WHERE c.at > now() - interval '30 days' GROUP BY 1 ORDER BY 2 DESC"),
   ]);
-  return { d30: d30.c, byTool, byDay, byBrand };
+  return { d30: d30.usd, byWhat, byDay, byBrand };
 });
 
 // ---------- server ----------
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, "http://x");
   try {
-    // The gateway opens /mcp without a login (graphed.yaml public.paths). Match the raw path exactly: a path that
+    // /mcp is open without a login (app.json publicPaths). Match the raw path exactly: a path that
     // only reads as /mcp after normalizing gets no route. mcpRoute refuses every request without a valid token.
     if (req.url.split("?")[0] === "/mcp") return await mcpRoute(req, res, body);
     // The site snippet for AI-referred signups / demos (public; it only reads data-k from its own tag).
@@ -323,6 +330,16 @@ const server = http.createServer(async (req, res) => {
       const origin = `https://${String(req.headers["x-forwarded-host"] || req.headers.host || "").replace(/[^\w.:-]/g, "")}`;
       res.writeHead(200, { "content-type": "application/javascript; charset=utf-8", "cache-control": "public, max-age=3600", "access-control-allow-origin": "*" });
       return res.end(snippet(origin));
+    }
+    // A coding agent in a test sandbox asking its model. Only the Worker sets x-sandbox; it takes it off every other request.
+    if (req.url.startsWith("/sandbox/")) {
+      const chunks = [];
+      for await (const c of req) chunks.push(c);
+      const r = await answerAgent(req.headers["x-sandbox"], url.pathname.slice("/sandbox".length), req.headers, Buffer.concat(chunks).toString("utf8"));
+      res.writeHead(r.status, Object.fromEntries(r.headers));
+      if (!r.body) return res.end();
+      const out = Readable.fromWeb(r.body);
+      return pipeline(out, res, (e) => e && console.error("agent request", e.message)); // stops the model when the agent hangs up
     }
     const conv = req.url.split("?")[0].match(/^\/ingest\/conv\/(trk_[0-9a-f]{48})$/);
     if (conv) {

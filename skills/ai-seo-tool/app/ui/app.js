@@ -77,7 +77,8 @@ document.addEventListener("click", () => $("#menu").classList.remove("on"));
 // ---------- formatting ----------
 const n = (x) => (x == null || x === "" ? "—" : Number(x).toLocaleString());
 const n1 = (x) => (x == null ? "—" : (Math.round(x * 10) / 10).toLocaleString());
-const cr = (x) => (x == null ? "—" : x > 0 && x < 0.01 ? "<0.01" : (Math.round(x * 100) / 100).toLocaleString());
+// Dollars, with the cents' fractions of a cheap call.
+const usd = (x) => (x == null ? "—" : "$" + (x >= 0.1 || !x ? Number(x).toLocaleString(undefined, { minimumFractionDigits: x ? 2 : 0, maximumFractionDigits: 2 }) : String(Number(Number(x).toPrecision(2)))));
 const money = (x) => (x == null ? "—" : "$" + Number(x).toLocaleString(undefined, { maximumFractionDigits: Number(x) < 10 ? 2 : 0 }));
 const cpc = (x) => (x == null ? "—" : "$" + Number(x).toFixed(2));
 const plural = (k, one, many) => `${n(k)} ${Number(k) === 1 ? one : many || one + "s"}`;
@@ -268,7 +269,7 @@ async function route() {
   const v = $("#view");
   v.innerHTML = "";
   const page = {
-    site: pageSite, keywords: pageKeywords, serp: pageSerp, credits: pageCredits, links: pageLinks, mentions: pageMentions, lists: pageLists, agent: pageAgent,
+    site: pageSite, keywords: pageKeywords, serp: pageSerp, spending: pageSpending, links: pageLinks, mentions: pageMentions, lists: pageLists, agent: pageAgent,
     "p:overview": pageOverview, "p:gap": pageGap, "p:linkgap": pageLinkgap, "p:rank": pageRank, "p:gsc": pageGsc, "p:audit": pageAudit, "p:ai": pageAi, "p:backlinks": pageBacklinks, "p:local": pageLocal, "p:settings": pageSettings,
   }[nav] || pageSite;
   try { await page(v, qs, t); } catch (e) { if (t === S.token) v.innerHTML = `<div class="alert">${ic("alert")}<span>${esc(e.message)}</span></div>`; }
@@ -299,14 +300,14 @@ async function runner(v, { kind, projectId = null, form, read, est, render, qs, 
   v.insertAdjacentHTML("beforeend", `<div class="card noprint"><div class="formbar">${form}<div class="fact"><span class="est" data-est></span><button class="btn btn-primary" data-run><i data-i="play"></i>${runLabel}</button></div></div><div class="recent" data-recent></div></div><div data-out></div>`);
   hydrate(v);
   const out = $("[data-out]", v), estEl = $("[data-est]", v);
-  const upd = () => { try { estEl.textContent = est ? est(read()) : ""; } catch { estEl.textContent = ""; } };
+  const upd = () => { try { const c = estimate(kind, { ...read(), ...(est ? est(read()) : {}) }); estEl.textContent = c ? `≈ ${usd(c)}` : "Free"; } catch { estEl.textContent = ""; } };
   v.querySelectorAll(".formbar input,.formbar select,.formbar textarea").forEach((x) => { x.addEventListener("input", upd); x.addEventListener("change", upd); });
   upd();
   const recent = async (cur) => {
     const jobs = await api(`/api/jobs?kind=${kind}${projectId ? `&project=${projectId}` : ""}&limit=14`);
     const el = $("[data-recent]", v);
     if (!el) return;
-    el.innerHTML = jobs.length ? `<span class="hl" title="Saved runs open for free">${ic("clock", "sm")}History</span>` + jobs.map((j) => `<span class="chip ${Number(cur) === j.id ? "on" : ""}" data-j="${j.id}" title="${esc(new Date(j.created_at).toLocaleString())} · ${cr(j.credits)} credits">${j.status === "running" || j.status === "queued" ? ic("loader", "sm spin") : j.status === "error" ? ic("alert", "sm") : ""}${esc(j.title || kind)}<span class="muted">${ago(j.created_at)}</span></span>`).join("") : "";
+    el.innerHTML = jobs.length ? `<span class="hl" title="Saved runs open for free">${ic("clock", "sm")}History</span>` + jobs.map((j) => `<span class="chip ${Number(cur) === j.id ? "on" : ""}" data-j="${j.id}" title="${esc(new Date(j.created_at).toLocaleString())} · ${usd(j.usd)}">${j.status === "running" || j.status === "queued" ? ic("loader", "sm spin") : j.status === "error" ? ic("alert", "sm") : ""}${esc(j.title || kind)}<span class="muted">${ago(j.created_at)}</span></span>`).join("") : "";
     el.querySelectorAll("[data-j]").forEach((c) => c.onclick = () => go(location.hash.split("?")[0] + "?job=" + c.dataset.j));
   };
   $("[data-run]", v).onclick = async () => {
@@ -332,14 +333,14 @@ async function openJob(id, out, render, t, v, recent, fill, upd) {
     const j = await api(`/api/jobs/${id}`);
     if (j.status === "done") {
       if (fill) { try { fill(j.input || {}); if (upd) upd(); } catch {} }
-      out.innerHTML = `<div class="meta noprint">${ic("clock", "sm")}<span>Saved ${esc(new Date(j.finished_at || j.created_at).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }))} · ${cr(j.credits)} credits · opening it again is free</span></div><div data-res></div>`;
+      out.innerHTML = `<div class="meta noprint">${ic("clock", "sm")}<span>Saved ${esc(new Date(j.finished_at || j.created_at).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }))} · ${usd(j.usd)} · opening it again is free</span></div>${j.result && j.result.partial ? `<div class="alert alert-muted">${ic("alert")}<span>The main source was down. ${esc(j.result.partial)} filled in with the first rows only, so the lists here are short. Run it again tomorrow for the full report.</span></div>` : ""}<div data-res></div>`;
       if (recent && i) recent(id);
       await render($("[data-res]", out), j.result, j);
       polish(out);
       return;
     }
     if (j.status === "error") { out.innerHTML = `<div class="alert">${ic("alert")}<span>${esc(j.error)}</span></div>`; if (recent) recent(id); return; }
-    out.innerHTML = `<div class="progress">${ic("loader", "spin")}<span><b>${j.status === "queued" ? "Queued" : "Running"}</b>${j.progress ? " · " + esc(j.progress) : ""}</span><span class="grow"></span><span class="est">${Math.round((Date.now() - t0) / 1000)}s · ${cr(j.credits)} credits so far</span></div>`;
+    out.innerHTML = `<div class="progress">${ic("loader", "spin")}<span><b>${j.status === "queued" ? "Queued" : "Running"}</b>${j.progress ? " · " + esc(j.progress) : ""}</span><span class="grow"></span><span class="est">${Math.round((Date.now() - t0) / 1000)}s · ${usd(j.usd)} so far</span></div>`;
     await new Promise((r) => setTimeout(r, 1500));
   }
 }
@@ -367,7 +368,6 @@ async function pageSite(v, qs, t) {
       <div class="f"><label>Keywords to pull</label><select id="f_lim" style="width:130px"><option value="1000">1,000</option><option value="3000">3,000</option><option value="5000">5,000</option><option value="10000">10,000</option></select></div>`,
     read: () => ({ domain: $("#f_dom").value, loc: Number($("#f_loc").value), lang: $("#f_lang").value, limit: Number($("#f_lim").value) }),
     fill: (i) => { if (!qs.get("d")) $("#f_dom").value = i.domain || ""; if (i.loc) setSel($("#f_loc"), i.loc); setSel($("#f_lang"), i.lang || ""); if (i.limit) setSel($("#f_lim"), i.limit, n(i.limit)); },
-    est: (i) => `≈ ${Math.round(8 + Math.ceil(i.limit / 1000) * 13)} credits`,
     render: renderSite,
   });
   if (qs.get("d") && !qs.get("job")) $("[data-run]", v).click();
@@ -428,7 +428,6 @@ async function pageKeywords(v, qs, t) {
       <div class="f"><label>Ideas per source</label><select id="f_lim" style="width:110px"><option>100</option><option selected>300</option><option>1000</option></select></div>`,
     read: () => ({ seed: $("#f_seed").value, loc: Number($("#f_loc").value), lang: $("#f_lang").value, limit: Number($("#f_lim").value) }),
     fill: (i) => { if (!qs.get("kw")) $("#f_seed").value = i.seed || ""; if (i.loc) setSel($("#f_loc"), i.loc); setSel($("#f_lang"), i.lang || ""); if (i.limit) setSel($("#f_lim"), i.limit); },
-    est: (i) => `≈ ${Math.round(6 + (2 * i.limit + Math.min(i.limit, 300)) * 0.0115)} credits`,
     render: renderKeywords,
   });
 }
@@ -464,7 +463,6 @@ async function pageSerp(v, qs, t) {
       <label class="check"><input type="checkbox" id="f_bar" checked>Link barrier</label>`,
     read: () => ({ keyword: $("#f_kw").value, loc: Number($("#f_loc").value), lang: $("#f_lang").value, domain: $("#f_dom").value, depth: Number($("#f_depth").value), barrier: $("#f_bar").checked }),
     fill: (i) => { if (!qs.get("kw")) $("#f_kw").value = i.keyword || ""; if (i.loc) setSel($("#f_loc"), i.loc); setSel($("#f_lang"), i.lang || ""); if (i.domain != null) $("#f_dom").value = i.domain; if (i.depth) setSel($("#f_depth"), i.depth, `Top ${i.depth}`); $("#f_bar").checked = i.barrier !== false; },
-    est: (i) => `≈ ${Math.round((1.7 + (i.depth / 10) * 0.115 + (i.barrier ? 2.8 : 0)) * 10) / 10} credits`,
     render: renderSerp,
   });
   if (qs.get("kw") && !qs.get("job")) $("[data-run]", v).click();
@@ -543,7 +541,6 @@ async function pageGap(v, qs, t) {
       <div class="f"><label title="Check page-1 referring domains for the top N candidates">Link barrier for</label><select id="f_bt" style="width:110px"><option value="0">Off</option><option value="10">Top 10</option><option value="20" selected>Top 20</option><option value="40">Top 40</option></select></div>`,
     read: () => ({ competitors: $("#f_comp").value.split(/[\s,]+/).filter(Boolean), perDomain: Number($("#f_per").value), minVolume: Number($("#f_minv").value), barrierTop: Number($("#f_bt").value) }),
     fill: (i) => { if (i.competitors && i.competitors.length) $("#f_comp").value = i.competitors.join(", "); if (i.perDomain) setSel($("#f_per"), i.perDomain, n(i.perDomain)); if (i.minVolume != null) $("#f_minv").value = i.minVolume; if (i.barrierTop != null) setSel($("#f_bt"), i.barrierTop, i.barrierTop ? `Top ${i.barrierTop}` : "Off"); },
-    est: (i) => `≈ ${Math.round((i.competitors.length * Math.ceil(i.perDomain / 1000) + Math.ceil(Math.max(i.perDomain, 2000) / 1000)) * 13 + i.barrierTop * 4.6 + 2)} credits`,
     render: (el, r) => renderGap(el, r, p),
   });
 }
@@ -579,7 +576,7 @@ async function pageRank(v, qs, t) {
   const running = (await api(`/api/jobs?kind=rank&project=${p.id}&limit=1`))[0];
   const pos = rows.filter((r) => r.position != null);
   const up = rows.filter((r) => r.change7 > 0).length, down = rows.filter((r) => r.change7 < 0).length;
-  v.innerHTML = `<div class="ph"><div><h1>Rank tracker</h1><p>Checked every morning (the <code>ranks</code> job in graphed.yaml), top ${p.rank_depth}, with real result URLs from Serper. Competitor positions come from the same results. About ${cr(rows.length * (p.rank_depth / 10) * 0.115)} credits a day for ${plural(rows.length, "keyword")}.</p></div></div>
+  v.innerHTML = `<div class="ph"><div><h1>Rank tracker</h1><p>Checked every morning (the <code>ranks</code> job in app.json), top ${p.rank_depth}. A keyword counts as not ranking only after a second source agrees. Competitor positions come from the same results. About ${usd(estimate("rank", { keywords: rows.length, depth: p.rank_depth }))} a day for ${plural(rows.length, "keyword")}.</p></div></div>
     ${running && (running.status === "running" || running.status === "queued") ? `<div class="progress" style="margin:0 0 16px">${ic("loader", "spin")}<span>Checking ranks${running.progress ? " · " + esc(running.progress) : "…"}</span></div>` : ""}
     <div class="stats">${stat("Tracked", n(rows.length), "keywords")}${stat("Top 3", n(pos.filter((r) => r.position <= 3).length))}${stat("Top 10", n(pos.filter((r) => r.position <= 10).length))}${stat("Avg position", pos.length ? n1(pos.reduce((s, r) => s + r.position, 0) / pos.length) : "—", `of ${plural(pos.length, "ranking keyword")}`)}${stat("Improved", up ? `<span class="up">${up}</span>` : "0", "last 7 days")}${stat("Declined", down ? `<span class="down">${down}</span>` : "0", "last 7 days")}</div>
     <div class="card noprint"><div class="formbar"><div class="f grow1"><label>Add keywords</label><textarea id="f_kws" style="min-height:36px;height:36px;font-family:var(--font);font-size:14px;padding-top:7px" placeholder="One per line or comma separated"></textarea></div><div class="fact"><button class="btn btn-primary" id="b_add">${ic("plus")}Add and check</button></div></div></div>
@@ -615,15 +612,15 @@ async function pageGsc(v, qs, t) {
   const p = await needProject();
   const days = Number(qs.get("days") || 28);
   $("#tactions").innerHTML = `<select style="width:140px;height:32px;font-size:13px" onchange="go('#/p/${p.id}/gsc?days='+this.value)">${[7, 28, 90].map((d) => `<option value="${d}" ${d === days ? "selected" : ""}>Last ${d} days</option>`).join("")}</select>`;
-  v.innerHTML = `<div class="progress">${ic("loader", "spin")}<span>Querying the Graphed warehouse…</span></div>`;
+  v.innerHTML = `<div class="progress">${ic("loader", "spin")}<span>Asking Google…</span></div>`;
   const r = await api(`/api/projects/${p.id}/gsc?days=${days}`);
   if (t !== S.token) return;
   if (!r.connected) {
-    v.innerHTML = `<div class="empty"><div class="card"><div class="ico">${ic("db")}</div><h2>Connect Search Console</h2><p>Search Console and GA4 come from your Graphed warehouse, at no credit cost. Pick the site and the property for ${esc(p.domain)} in Settings. If they are not there, add the Google Search Console and GA4 sources in Graphed first.</p><div class="row"><a class="btn btn-primary" href="#/p/${p.id}/settings">Open settings</a></div></div></div>`;
+    v.innerHTML = `<div class="empty"><div class="card"><div class="ico">${ic("db")}</div><h2>Connect Search Console</h2><p>Clicks, queries and sessions come straight from Google, free. Pick the site and the property for ${esc(p.domain)} in Settings.</p><div class="row"><a class="btn btn-primary" href="#/p/${p.id}/settings">Open settings</a></div></div></div>`;
     return;
   }
   const T = r.totals, ctr = (x) => (x.impressions ? Math.round((x.clicks / x.impressions) * 1000) / 10 : null);
-  v.innerHTML = `<div class="ph"><div><h1>Search Console + GA4</h1><p>${esc(r.site)} · last ${r.days} days against the ${r.days} days before. Real Google data from the Graphed warehouse, no credits.</p></div></div>
+  v.innerHTML = `<div class="ph"><div><h1>Search Console + GA4</h1><p>${esc(r.site)} · last ${r.days} days against the ${r.days} days before. Real data from Google, up to ${esc(shortDate(r.to))}.${r.ga4Error ? ` GA4 did not answer: ${esc(r.ga4Error)}` : ""}</p></div></div>
     <div class="stats">${stat("Clicks", n(T.cur.clicks), delta(T.cur.clicks, T.prev.clicks) + " vs previous")}${stat("Impressions", n(T.cur.impressions), delta(T.cur.impressions, T.prev.impressions) + " vs previous")}${stat("CTR", ctr(T.cur) != null ? ctr(T.cur) + "%" : "—", ctr(T.prev) != null ? `was ${ctr(T.prev)}%` : "")}${stat("Avg position", n1(T.cur.position), T.prev.position ? `${delta(T.cur.position, T.prev.position, true)} was ${n1(T.prev.position)}` : "")}
       ${r.ga4 ? stat("GA4 sessions", n(r.ga4.sessions), `${n(r.ga4.engaged)} engaged`) + stat("Organic sessions", n(r.ga4.organicSessions), r.ga4.sessions ? `${Math.round((r.ga4.organicSessions / r.ga4.sessions) * 100)}% of sessions` : "") + stat("Key events", n(r.ga4.keyEvents)) + (r.ga4.revenue ? stat("Revenue", money(r.ga4.revenue)) : "") : stat("GA4", "—", `<a class="lnk" href="#/p/${p.id}/settings">Connect in settings</a>`)}</div>
     <div class="card"><div class="card-h">Clicks per day<span class="legend"><span><i></i>Search Console · web</span></span></div><div class="card-b">${areaChart(r.daily.map((d) => [d.day, d.clicks]), "clicks")}</div></div>
@@ -662,7 +659,6 @@ async function pageAudit(v, qs, t) {
     form: `<div class="f"><label>Pages to crawl</label><select id="f_max" style="width:130px"><option value="100">Up to 100</option><option value="300" selected>Up to 300</option><option value="1000">Up to 1,000</option><option value="2000">Up to 2,000</option></select></div><label class="check"><input type="checkbox" id="f_psi" checked>Lighthouse for the top 4 pages</label>`,
     read: () => ({ maxPages: Number($("#f_max").value), lighthouse: $("#f_psi").checked }),
     fill: (i) => { if (i.maxPages) setSel($("#f_max"), i.maxPages, `Up to ${n(i.maxPages)}`); $("#f_psi").checked = i.lighthouse !== false && i.pagespeed !== false; },
-    est: (i) => (i.lighthouse ? "Crawl is free · Lighthouse ≈ 2.3 credits" : "Free"),
     render: renderAudit,
   });
 }
@@ -730,11 +726,11 @@ async function pageAi(v, qs, t) {
   const eng = S.meta.engines;
   await runner($("[data-run]", v), {
     kind: "ai", projectId: p.id, qs, t, runLabel: "Run check",
-    form: `<div class="f"><label>Engines</label><div class="checks">${eng.map((e) => `<label class="check" style="height:auto"><input type="checkbox" data-eng="${e.id}" checked>${esc(e.name)}</label>`).join("")}</div></div>
+    form: `<div class="f"><label>Engines</label><div class="checks">${eng.map((e) => `<label class="check" style="height:auto"><input type="checkbox" data-eng="${e.id}" checked>${esc(e.name)} <span class="muted" title="About one answer">${usd(e.usd)}</span></label>`).join("")}</div></div>
       <div class="f"><label>Runs per prompt</label><select id="f_runs" style="width:100px"><option value="1">1</option><option value="3" selected>3</option><option value="5">5</option></select></div>`,
     read: () => ({ engines: [...document.querySelectorAll("[data-eng]")].filter((c) => c.checked).map((c) => c.dataset.eng), runs: Number($("#f_runs").value) }),
     fill: (i) => { if (i.runs) setSel($("#f_runs"), i.runs); },
-    est: (i) => `≈ ${Math.round(prompts.length * (i.engines.filter((x) => x !== "aio").length * i.runs * 0.8 + (i.engines.includes("aio") ? 0.25 : 0)))} credits for ${plural(prompts.length, "prompt")}`,
+    est: (i) => ({ prompts: prompts.length, answers: eng.filter((e) => i.engines.includes(e.id)).reduce((a, e) => a + e.usd * (e.id === "aio" ? 1 : i.runs), 0) }),
     render: async (el, r, job) => {
       renderAi(el, await api(`/api/projects/${p.id}/ai?job=${job.id}`), p, job);
       const tr = await api(`/api/projects/${p.id}/ai/trend`).catch(() => []);
@@ -785,7 +781,6 @@ const SAVE = { t: "Save to list", icon: "list", fn: (rows, e) => saveToList(rows
 const linksForm = (dom, extra = "") => `${dom}
   <div class="f"><label>Rows per table</label><select id="f_lim" style="width:120px"><option value="500">500</option><option value="1000" selected>1,000</option><option value="3000">3,000</option><option value="5000">5,000</option></select></div>${extra}
   <label class="check"><input type="checkbox" id="f_do">Dofollow only</label><label class="check" title="Off: the best link from each site. On: every link."><input type="checkbox" id="f_all">Every link</label>`;
-const linksEst = (i) => `≈ ${Math.round(19.5 + (i.limit / 1000) * 7 * (i.allLinks ? 1.5 : 1) + (i.competitors ? i.competitors.length * 2.8 : 0))} credits`;
 async function pageLinks(v, qs, t) {
   head("Backlinks");
   v.innerHTML = `<div class="ph"><div><h1>Backlinks</h1><p>Every site that links to a domain: referring domains, backlinks with anchors, top linked pages, and new and lost links per month.</p></div></div>`;
@@ -793,8 +788,7 @@ async function pageLinks(v, qs, t) {
     kind: "links", qs, t,
     form: linksForm(`<div class="f grow1"><label>Domain</label><input id="f_dom" placeholder="example.com" value="${esc(qs.get("d") || "")}"></div>`),
     read: () => ({ domain: $("#f_dom").value, limit: Number($("#f_lim").value), dofollow: $("#f_do").checked, allLinks: $("#f_all").checked }),
-    fill: (i) => { if (!qs.get("d")) $("#f_dom").value = i.domain || ""; setSel($("#f_lim"), i.limit, n(i.limit)); $("#f_do").checked = !!i.dofollow; $("#f_all").checked = !!i.allLinks; },
-    est: linksEst, render: (el, r) => renderLinks(el, r, null),
+    fill: (i) => { if (!qs.get("d")) $("#f_dom").value = i.domain || ""; setSel($("#f_lim"), i.limit, n(i.limit)); $("#f_do").checked = !!i.dofollow; $("#f_all").checked = !!i.allLinks; }, render: (el, r) => renderLinks(el, r, null),
   });
   if (qs.get("d") && !qs.get("job")) $("[data-run]", v).click();
 }
@@ -805,8 +799,7 @@ async function pageBacklinks(v, qs, t) {
     kind: "links", projectId: p.id, qs, t,
     form: linksForm(`<div class="f grow1"><label>Compare with</label><input id="f_comp" value="${esc(p.competitors.join(", "))}" placeholder="rival1.com, rival2.com"></div>`),
     read: () => ({ competitors: $("#f_comp").value.split(/[\s,]+/).filter(Boolean), limit: Number($("#f_lim").value), dofollow: $("#f_do").checked, allLinks: $("#f_all").checked }),
-    fill: (i) => { if (i.competitors && i.competitors.length) $("#f_comp").value = i.competitors.join(", "); setSel($("#f_lim"), i.limit, n(i.limit)); $("#f_do").checked = !!i.dofollow; $("#f_all").checked = !!i.allLinks; },
-    est: linksEst, render: (el, r) => renderLinks(el, r, p),
+    fill: (i) => { if (i.competitors && i.competitors.length) $("#f_comp").value = i.competitors.join(", "); setSel($("#f_lim"), i.limit, n(i.limit)); $("#f_do").checked = !!i.dofollow; $("#f_all").checked = !!i.allLinks; }, render: (el, r) => renderLinks(el, r, p),
   });
 }
 function renderLinks(el, r, p) {
@@ -865,7 +858,6 @@ async function pageLinkgap(v, qs, t) {
       <div class="f"><label>Sites to pull</label><select id="f_lim" style="width:120px"><option value="500">500</option><option value="1000" selected>1,000</option><option value="3000">3,000</option><option value="5000">5,000</option></select></div>`,
     read: () => ({ competitors: $("#f_comp").value.split(/[\s,]+/).filter(Boolean), limit: Number($("#f_lim").value) }),
     fill: (i) => { if (i.competitors && i.competitors.length) $("#f_comp").value = i.competitors.join(", "); setSel($("#f_lim"), i.limit, n(i.limit)); },
-    est: (i) => `≈ ${Math.round((i.competitors.length + (i.competitors.length > 1 ? 1 : 0)) * (2.8 + (i.limit / 1000) * 3.5))} credits`,
     render: (el, r) => {
       const N = r.competitors.length, clean = r.rows.filter((x) => x.dofollow && x.spam < 30 && x.rank >= 100);
       el.innerHTML = `<div class="stats">${stat("Sites in the gap", n(r.rows.length), r.perCompetitor ? Object.entries(r.perCompetitor).map(([c, t]) => `${esc(c)} ${t >= 1000 ? Math.round(t / 100) / 10 + "k" : t}`).join(" · ") : "")}${N > 1 ? stat(`Link to all ${N}`, n(r.all)) : ""}${N > 2 ? stat("Link to 2 or more", n(r.multi), "among the loaded sites") : ""}${stat("Strong targets", n(clean.length), "dofollow, rank 100+, low spam")}</div><div data-tabs></div><div data-tab></div>`;
@@ -894,11 +886,10 @@ async function pageMentions(v, qs, t) {
     kind: "mentions", qs, t, runLabel: "Look up",
     form: `<div class="f grow1"><label>Domain or keyword</label><input id="f_t" placeholder="example.com, or a topic like seo tool" value="${esc(qs.get("q") || "")}"></div>
       <div class="f"><label>Location</label>${locSel("f_loc", 2840)}</div><div class="f"><label>Language</label>${langSel("f_lang", "")}</div>
-      <div class="f"><label>Questions per engine</label><select id="f_lim" style="width:110px"><option>50</option><option selected>100</option><option>300</option></select></div>
+      <div class="f"><label>Questions per engine</label><select id="f_lim" style="width:110px"><option selected>50</option><option>100</option><option>300</option></select></div>
       <div class="f"><label>Engines</label><div class="checks"><label class="check" style="height:auto"><input type="checkbox" id="f_g" checked>Google AI</label><label class="check" style="height:auto"><input type="checkbox" id="f_c" checked>ChatGPT</label></div></div>`,
     read: () => ({ target: $("#f_t").value, loc: Number($("#f_loc").value), lang: $("#f_lang").value, limit: Number($("#f_lim").value), platforms: [$("#f_g").checked && "google", $("#f_c").checked && "chat_gpt"].filter(Boolean) }),
     fill: (i) => { if (!qs.get("q")) $("#f_t").value = i.target || ""; setSel($("#f_loc"), i.loc); setSel($("#f_lang"), i.lang || ""); setSel($("#f_lim"), i.limit); if (i.platforms) { $("#f_g").checked = i.platforms.includes("google"); $("#f_c").checked = i.platforms.includes("chat_gpt"); } },
-    est: (i) => `≈ ${Math.round(23.2 + i.platforms.length * (11.5 + i.limit * 0.115))} credits`,
     render: (el, r) => {
       const PL = { google: "Google AI", chat_gpt: "ChatGPT" }, dmax = Math.max(...r.citedDomains.map((d) => d.mentions), 1);
       el.innerHTML = `<div class="rh"><h2>${esc(r.target)}</h2><p>${r.kind === "domain" ? "AI answers that cite this site" : "AI answers about this topic"}</p></div>
@@ -942,12 +933,11 @@ async function pageLocal(v, qs, t) {
       <div class="f"><label>Point spacing</label><select id="f_km" style="width:110px"><option value="0.8">0.5 mi</option><option value="1.6" selected>1 mi</option><option value="3.2">2 mi</option><option value="8">5 mi</option></select></div>`,
     read: () => ({ business: $("#f_biz").value, keyword: $("#f_kw").value, size: Number($("#f_size").value), spacingKm: Number($("#f_km").value) }),
     fill: (i) => { $("#f_biz").value = i.business || ""; $("#f_kw").value = i.keyword || ""; setSel($("#f_size"), i.size, `${i.size} × ${i.size}`); setSel($("#f_km"), i.spacingKm, `${i.spacingKm} km`); },
-    est: (i) => `≈ ${Math.round((i.size * i.size + 1) * 0.345 * 10) / 10} credits`,
     render: (el, r) => {
       const cls = (k) => (k == null ? "none" : k <= 3 ? "a" : k <= 10 ? "b" : "c");
       el.innerHTML = `<div class="rh"><h2>${esc(r.business.title)}</h2><p>${esc(r.business.address)}</p></div>
         <div class="stats">${stat("Average rank", r.avgRank != null ? n1(r.avgRank) : "—", `for "${esc(r.keyword)}"`)}${stat("In the top 3", `${r.top3}<span class="muted" style="font-size:15px;font-weight:500">/ ${r.total} points</span>`)}${stat("Found in the top 20", `${r.found}<span class="muted" style="font-size:15px;font-weight:500">/ ${r.total} points</span>`)}${stat("Rating", r.business.rating != null ? `${r.business.rating} ★` : "—", r.business.reviews != null ? plural(r.business.reviews, "review") : "")}</div>
-        <div class="grid2"><div class="card"><div class="card-h">Rank at each point <span class="muted">north is up · ${r.spacingKm} km apart</span></div><div class="card-b"><div class="lgrid" style="grid-template-columns:repeat(${r.size},1fr)">${r.grid.map((g) => `<div class="pt ${cls(g.rank)} ${g.r === (r.size - 1) / 2 && g.c === (r.size - 1) / 2 ? "me" : ""}" title="${g.lat.toFixed(4)}, ${g.lng.toFixed(4)}&#10;Top 3: ${esc(g.top.join(" · "))}">${g.rank ?? "20+"}</div>`).join("")}</div>
+        <div class="grid2"><div class="card"><div class="card-h">Rank at each point <span class="muted">north is up · ${r.spacingKm} km apart</span></div><div class="card-b"><div class="lgrid" style="grid-template-columns:repeat(${r.size},1fr)">${r.grid.map((g) => `<div class="pt ${cls(g.rank)} ${g.r === (r.size - 1) / 2 && g.c === (r.size - 1) / 2 ? "me" : ""}" title="${g.lat.toFixed(4)}, ${g.lng.toFixed(4)}&#10;Top 3: ${esc(g.top.join(" · "))}">${g.failed ? "?" : g.rank ?? "20+"}</div>`).join("")}</div>
           <div class="legend" style="margin:14px 0 0;padding:0"><span><i style="background:#16a34a"></i>Top 3</span><span><i style="background:#f59e0b"></i>4–10</span><span><i style="background:#fb923c"></i>11–20</span><span><i style="background:#e4e4e7"></i>Not found</span></div></div></div>
         <div data-c></div></div>`;
       grid($("[data-c]", el), { csv: `local-competitors-${r.keyword}`, key: (x) => x.title, search: false, title: "Who ranks around you", rows: r.competitors, sort: { k: "top3", dir: -1 }, height: 420, cols: [
@@ -975,7 +965,7 @@ async function pageLists(v, qs, t) {
   const { list, rows } = await api(`/api/lists/${id}`);
   if (t !== S.token) return;
   const box = $("[data-l]", v), vol = rows.reduce((s, r) => s + (r.volume || 0), 0), withKd = rows.filter((r) => r.kd != null);
-  $("#tactions").innerHTML = `<button class="btn btn-outline btn-sm" id="l_ref" title="≈ ${cr(Math.ceil(rows.length / 700) * 1.4 + rows.length * 0.0115)} credits">${ic("refresh")}Refresh metrics</button> <button class="btn btn-outline btn-sm" id="l_who" title="≈ 3 credits">${ic("users")}Who ranks</button> <button class="btn btn-ghost btn-sm btn-icon" id="l_del" title="Delete list" style="color:var(--destructive)">${ic("trash")}</button>`;
+  $("#tactions").innerHTML = `<button class="btn btn-outline btn-sm" id="l_ref" title="≈ ${usd(Math.ceil(rows.length / 700) * 0.012 + rows.length * 0.00012)}">${ic("refresh")}Refresh metrics</button> <button class="btn btn-outline btn-sm" id="l_who" title="≈ $0.024">${ic("users")}Who ranks</button> <button class="btn btn-ghost btn-sm btn-icon" id="l_del" title="Delete list" style="color:var(--destructive)">${ic("trash")}</button>`;
   box.innerHTML = `<div class="rh"><h2>${esc(list.name)}</h2><p>${plural(rows.length, "keyword")}</p></div>
     <div class="stats">${stat("Keywords", n(rows.length))}${stat("Total volume", n(vol), "searches a month")}${stat("Average KD", withKd.length ? Math.round(withKd.reduce((s, r) => s + r.kd, 0) / withKd.length) : "—")}${stat("Easy keywords", n(rows.filter((r) => r.kd != null && r.kd < 30).length), "KD under 30")}</div>
     <div class="card noprint"><div class="formbar"><div class="f grow1"><label>Add keywords</label><textarea id="l_add" style="min-height:36px;height:36px;font-family:var(--font);font-size:14px;padding-top:7px" placeholder="One per line or comma separated"></textarea></div><div class="fact"><button class="btn btn-primary" id="l_addb">${ic("plus")}Add</button></div></div></div>
@@ -1012,7 +1002,7 @@ async function pageAgent(v, qs, t) {
   const r = await api("/api/tokens");
   if (t !== S.token) return;
   const url = location.origin + "/mcp";
-  v.innerHTML = `<div class="ph"><div><h1>Agent access</h1><p>Connect Claude Code, Cursor or any MCP client to this app. The agent can run every tool here: keyword research, site overview, SERP checks, keyword gap, backlinks, link gap, AI mentions, rank tracking, Search Console and audits. It spends this account's Graphed credits.</p></div><span class="grow"></span><button class="btn btn-primary" id="a_new">${ic("plus")}Create token</button></div>
+  v.innerHTML = `<div class="ph"><div><h1>Agent access</h1><p>Connect Claude Code, Cursor or any MCP client to this app. The agent can run every tool here: keyword research, site overview, SERP checks, keyword gap, backlinks, link gap, AI mentions, rank tracking, Search Console and audits. Its runs cost what they cost here.</p></div><span class="grow"></span><button class="btn btn-primary" id="a_new">${ic("plus")}Create token</button></div>
     <div class="card"><div class="card-h">MCP endpoint</div><div class="card-b"><div class="codeline"><code>${esc(url)}</code><button class="btn btn-ghost btn-xs" data-copy="${esc(url)}">${ic("copy", "sm")}Copy</button></div><div class="desc">Streamable HTTP. Send <code>Authorization: Bearer &lt;token&gt;</code>. A request without a valid token is refused.</div></div></div>
     <div class="grid2 mt"><div data-tk></div><div data-tl></div></div>`;
   hydrate(v);
@@ -1046,53 +1036,46 @@ async function pageAgent(v, qs, t) {
 async function pageSettings(v, qs, t) {
   const p = await api(`/api/projects/${S.pid}`);
   head("Settings", p.name);
-  const src = await api("/api/warehouse/sources").catch(() => ({ gsc: [], ga4: [] }));
+  const src = await api("/api/google/sources").catch((e) => ({ gsc: [], ga4: [], errors: [e.message] }));
   if (t !== S.token) return;
-  const gv = p.gsc_schema ? `${p.gsc_schema}|${p.gsc_site}` : "", av = p.ga4_schema ? `${p.ga4_schema}|${p.ga4_property}` : "";
+  // The saved choice stays in the list, also when Google does not answer now.
+  const keep = (rows, cur) => (cur && !rows.some(([v]) => v === cur) ? [[cur, cur], ...rows] : rows).map(([v, t]) => `<option value="${esc(v)}" ${v === cur ? "selected" : ""}>${esc(t)}</option>`).join("");
   const sec = (h, d, body, cls = "") => `<section class="setsec ${cls}"><div><h3>${h}</h3><div class="desc">${d}</div></div><div class="fields">${body}</div></section>`;
   v.innerHTML = `<div class="ph"><div><h1>Settings</h1><p>${esc(p.domain)}</p></div></div>
     ${sec("Project", "The name in the sidebar and the site this project tracks.", `<label class="label">Name</label><input id="s_name" value="${esc(p.name)}"><label class="label">Domain</label><input value="${esc(p.domain)}" disabled><label class="label">Location</label>${locSel("s_loc", p.location)}<label class="label">Language</label>${langSel("s_lang", p.language)}`)}
-    ${sec("Market", "Used by the keyword gap, rank tracker, AI visibility and the fit check.", `<label class="label">Competitors <span class="opt">up to 4, comma separated</span></label><input id="s_comp" value="${esc(p.competitors.join(", "))}"><label class="label">Brand terms <span class="opt">other names for you, matched in AI answers and removed from gap results</span></label><input id="s_brand" value="${esc(p.brand_terms.join(", "))}" placeholder="e.g. graphed ai"><label class="label">About <span class="opt">what you sell, and to whom</span></label><textarea id="s_about" style="font-family:var(--font);font-size:14px;min-height:96px">${esc(p.about)}</textarea>`)}
-    ${sec("Graphed warehouse", "Search Console and GA4 sources synced into this Graphed account. Reading them costs no credits.", `<label class="label">Search Console site</label><select id="s_gsc"><option value="">Not connected</option>${src.gsc.map((x) => `<option value="${esc(x.schema + "|" + x.site)}" ${gv === x.schema + "|" + x.site ? "selected" : ""}>${esc(x.site)} · ${esc(x.schema)}</option>`).join("")}</select><label class="label">GA4 property</label><select id="s_ga4"><option value="">Not connected</option>${src.ga4.map((x) => `<option value="${esc(x.schema + "|" + x.property)}" ${av === x.schema + "|" + x.property ? "selected" : ""}>${esc(x.name)} · ${esc(x.schema)}</option>`).join("")}</select>`)}
-    ${sec("Schedules", "Rank checks run every morning. The audit and AI check run every Monday. Times are set by the jobs in graphed.yaml.", `<label class="label">Rank tracking depth</label><select id="s_depth">${[10, 20, 30, 50, 100].map((d) => `<option value="${d}" ${p.rank_depth === d ? "selected" : ""}>Top ${d} · ${cr((d / 10) * 0.115)} credits per keyword per day</option>`).join("")}</select><label class="check"><input type="checkbox" id="s_wa" ${p.weekly_audit ? "checked" : ""}><span>Weekly site audit<small>Free</small></span></label><label class="check"><input type="checkbox" id="s_wai" ${p.weekly_ai ? "checked" : ""}><span>Weekly AI visibility check<small>3 runs per prompt on every engine</small></span></label>`)}
+    ${sec("Market", "Used by the keyword gap, rank tracker, AI visibility and the fit check.", `<label class="label">Competitors <span class="opt">up to 4, comma separated</span></label><input id="s_comp" value="${esc(p.competitors.join(", "))}"><label class="label">Brand terms <span class="opt">other names for you, matched in AI answers and removed from gap results</span></label><input id="s_brand" value="${esc(p.brand_terms.join(", "))}" placeholder="e.g. acme labs"><label class="label">About <span class="opt">what you sell, and to whom</span></label><textarea id="s_about" style="font-family:var(--font);font-size:14px;min-height:96px">${esc(p.about)}</textarea>`)}
+    ${sec("Search Console + GA4", `Read straight from Google, free.${src.connected === false ? " This app has no Google login yet: set GOOGLE_CREDENTIALS once for all projects (see AGENTS.md)." : ""}${(src.errors || []).map((e) => ` ${esc(e)}`).join("")}`, `<label class="label">Search Console site</label><select id="s_gsc"><option value="">Not connected</option>${keep(src.gsc.map((x) => [x.site, x.site]), p.gsc_site)}</select><label class="label">GA4 property</label><select id="s_ga4"><option value="">Not connected</option>${keep(src.ga4.map((x) => [x.property, `${x.name} · ${x.account}`]), p.ga4_property)}</select>`)}
+    ${sec("Schedules", "Rank checks run every morning. The audit and AI check run every Monday. Times are set by the jobs in app.json.", `<label class="label">Rank tracking depth</label><select id="s_depth">${[10, 20, 30, 50, 100].map((d) => `<option value="${d}" ${p.rank_depth === d ? "selected" : ""}>Top ${d} · ${usd(estimate("rank", { depth: d }))} per keyword per day</option>`).join("")}</select><label class="check"><input type="checkbox" id="s_wa" ${p.weekly_audit ? "checked" : ""}><span>Weekly site audit<small>Crawl free, Lighthouse ${usd(estimate("audit"))}</small></span></label><label class="check"><input type="checkbox" id="s_wai" ${p.weekly_ai ? "checked" : ""}><span>Weekly AI visibility check<small>3 runs per prompt on every engine, about ${usd(estimate("ai", { answers: S.meta.engines.reduce((a, e) => a + e.usd * (e.id === "aio" ? 1 : 3), 0) }))} a prompt</small></span></label>`)}
     ${sec("Delete project", "Removes tracked keywords, rank history, prompts, AI answers and saved runs. You cannot undo this.", `<button class="btn btn-outline" style="color:var(--destructive);border-color:#fecaca" id="s_del">${ic("trash")}Delete ${esc(p.name)}</button>`)}
     <div class="setbar"><button class="btn btn-primary" id="s_save">Save changes</button><span class="muted" id="s_state" style="font-size:13px"></span></div>`;
   v.querySelectorAll("input,select,textarea").forEach((x) => x.addEventListener("input", () => { $("#s_state").textContent = "Unsaved changes"; }));
   $("#s_save").onclick = async () => {
-    const sp = (x) => { const [schema, ...rest] = x.split("|"); return x ? { schema, site: rest.join("|"), property: rest.join("|") } : null; };
     try {
-      const u = await api(`/api/projects/${p.id}`, { method: "PATCH", body: { name: $("#s_name").value, competitors: $("#s_comp").value, brandTerms: $("#s_brand").value, about: $("#s_about").value, location: Number($("#s_loc").value), language: $("#s_lang").value, gsc: sp($("#s_gsc").value), ga4: sp($("#s_ga4").value), rankDepth: Number($("#s_depth").value), weeklyAudit: $("#s_wa").checked, weeklyAi: $("#s_wai").checked } });
+      const u = await api(`/api/projects/${p.id}`, { method: "PATCH", body: { name: $("#s_name").value, competitors: $("#s_comp").value, brandTerms: $("#s_brand").value, about: $("#s_about").value, location: Number($("#s_loc").value), language: $("#s_lang").value, gscSite: $("#s_gsc").value, ga4Property: $("#s_ga4").value, rankDepth: Number($("#s_depth").value), weeklyAudit: $("#s_wa").checked, weeklyAi: $("#s_wai").checked } });
       Object.assign(proj() || {}, u); await loadProjects(); renderSidebar("p:settings"); $("#s_state").textContent = "Saved"; toast("Saved");
     } catch (e) { fail(e); }
   };
   $("#s_del").onclick = async () => { if (await ask({ title: `Delete ${p.name}?`, desc: "This removes tracked keywords, rank history, prompts, AI answers and saved runs for this project. You cannot undo this.", ok: "Delete project", danger: true })) { await api(`/api/projects/${p.id}`, { method: "DELETE" }); await loadProjects(); go("#/site"); } };
 }
 
-// ---------- credits ----------
-const TOOL_NAME = (id) => {
-  const m = String(id).match(/^(dataforseo|serper|llm):(.*)$/);
-  if (!m) return id;
-  if (m[1] === "llm") return "AI · " + m[2].replace(/:online$/, " with web search");
-  const t = m[2].replace(/\.live(\.advanced)?$/, "").replace(/^labs\./, "").replace(/^google_ads\./, "ads ").replace(/[._]/g, " ");
-  return (m[1] === "dataforseo" ? "DataForSEO · " : "Serper · ") + t;
-};
-async function pageCredits(v) {
-  head("Credits");
-  const r = await api("/api/credits");
-  const days = []; const byDay = new Map(r.days.map((d) => [d.day, d.credits]));
+// ---------- spending ----------
+async function pageSpending(v) {
+  head("Spending");
+  const r = await api("/api/spending");
+  const days = []; const byDay = new Map(r.days.map((d) => [d.day, d.usd]));
   for (let i = 29; i >= 0; i--) { const d = new Date(Date.now() - i * 864e5).toISOString().slice(0, 10); days.push([d, byDay.get(d) || 0]); }
-  const m = Math.max(...days.map((d) => d[1]), 1);
-  v.innerHTML = `<div class="ph"><div><h1>Credits</h1><p>Graphed credits this app spent (1 credit = 1¢). Every paid lookup is cached, so opening a saved run again is free.</p></div></div>
-    <div class="stats">${stat("Today", cr(r.d1), money(r.d1 / 100))}${stat("Last 7 days", cr(r.d7), money(r.d7 / 100))}${stat("Last 30 days", cr(r.d30), money(r.d30 / 100))}${stat("All time", cr(r.total), money(r.total / 100))}${stat("Cached lookups", n(r.cachedLookups), "free to reopen")}</div>
-    <div class="card"><div class="card-h">Credits per day <span class="muted">last 30 days</span></div><div class="card-b"><div class="bars">${days.map(([d, c], i) => `<div class="b ${c ? "" : "zero"}" title="${esc(shortDate(d))}: ${cr(c)} credits"><span>${c ? Math.round(c) : ""}</span><i style="height:${c ? Math.max(2, (c / m) * 78) : 1.5}%"></i><span class="x">${i % 5 === 4 || i === 29 ? esc(shortDate(d)) : ""}</span></div>`).join("")}</div></div></div>
+  const m = Math.max(...days.map((d) => d[1]), 0.01);
+  v.innerHTML = `<div class="ph"><div><h1>Spending</h1><p>What this app paid for data and AI answers. Every paid lookup is kept, so opening a saved run again is free. A run stops at its own limit, about twice its estimate.</p></div></div>
+    <div class="stats">${stat("Today", usd(r.d1))}${stat("Last 7 days", usd(r.d7))}${stat("Last 30 days", usd(r.d30))}${stat("All time", usd(r.total))}${stat("Kept lookups", n(r.cachedLookups), "free to reopen")}</div>
+    <div class="card"><div class="card-h">Dollars per day <span class="muted">last 30 days</span></div><div class="card-b"><div class="bars">${days.map(([d, c], i) => `<div class="b ${c ? "" : "zero"}" title="${esc(shortDate(d))}: ${usd(c)}"><span>${c >= 0.005 ? c.toFixed(2) : ""}</span><i style="height:${c ? Math.max(2, (c / m) * 78) : 1.5}%"></i><span class="x">${i % 5 === 4 || i === 29 ? esc(shortDate(d)) : ""}</span></div>`).join("")}</div></div></div>
     <div class="grid2 mt"><div data-t></div><div data-p></div></div>`;
-  grid($("[data-t]", v), { csv: "credits-by-tool", key: (x) => x.tool, search: false, title: "By tool · 30 days", rows: r.tools, sort: { k: "credits", dir: -1 }, cols: [{ k: "tool", t: "Tool", w: 320, v: (x) => TOOL_NAME(x.tool), f: (x) => `<span title="${esc(x.tool)}">${esc(TOOL_NAME(x.tool))}</span>` }, { k: "calls", t: "Calls", w: 80, num: 1, f: (x) => n(x.calls) }, { k: "credits", t: "Credits", w: 90, num: 1, f: (x) => cr(x.credits) }] });
-  grid($("[data-p]", v), { csv: "credits-by-project", key: (x) => x.name, search: false, title: "By project · 30 days", rows: r.projects, sort: { k: "credits", dir: -1 }, cols: [{ k: "name", t: "Project", w: 260, f: (x) => x.name === "(no project)" ? '<span class="muted">Research (no project)</span>' : esc(x.name) }, { k: "credits", t: "Credits", w: 100, num: 1, f: (x) => cr(x.credits) }] });
+  grid($("[data-t]", v), { csv: "spending-by-lookup", key: (x) => x.what, search: false, title: "By lookup · 30 days", rows: r.lookups, sort: { k: "usd", dir: -1 }, cols: [{ k: "what", t: "Lookup", w: 320 }, { k: "calls", t: "Calls", w: 80, num: 1, f: (x) => n(x.calls) }, { k: "usd", t: "Dollars", w: 90, num: 1, f: (x) => usd(x.usd) }] });
+  grid($("[data-p]", v), { csv: "spending-by-project", key: (x) => x.name, search: false, title: "By project · 30 days", rows: r.projects, sort: { k: "usd", dir: -1 }, cols: [{ k: "name", t: "Project", w: 260, f: (x) => x.name === "(no project)" ? '<span class="muted">Research (no project)</span>' : esc(x.name) }, { k: "usd", t: "Dollars", w: 100, num: 1, f: (x) => usd(x.usd) }] });
 }
 
 // ---------- new project ----------
 async function newProject() {
-  const r = await ask({ title: "New project", desc: "One site to grow. Graphed finds its Search Console and GA4 in the warehouse and suggests competitors.", ok: "Create project",
+  const r = await ask({ title: "New project", desc: `One site to grow. The app finds its Search Console and GA4, and suggests competitors, for about ${usd(estimate("setup"))}.`, ok: "Create project",
     body: `<label class="label">Domain</label><input id="np_dom" placeholder="example.com"><label class="label">Competitors <span class="opt">(optional, comma separated; leave empty to auto-pick)</span></label><input id="np_comp" placeholder="rival1.com, rival2.com"><label class="label">Location</label>${locSel("np_loc", 2840)}<label class="label">Language</label>${langSel("np_lang", "")}`,
     read: (d) => ({ domain: $("#np_dom", d).value, competitors: $("#np_comp", d).value, location: Number($("#np_loc", d).value), language: $("#np_lang", d).value }) });
   if (!r || !r.domain) return;
@@ -1105,7 +1088,7 @@ async function newProject() {
   try {
     S.meta = await api("/api/meta");
     await loadProjects();
-    api("/api/credits").then((c) => { $("#cr30").textContent = cr(c.d30); }).catch(() => {});
+    api("/api/spending").then((c) => { $("#usd30").textContent = usd(c.d30); }).catch(() => {});
   } catch (e) { fail(e); }
   if (!location.hash) location.hash = S.projects.length ? `#/p/${S.projects[0].id}` : "#/site";
   route();

@@ -11,6 +11,20 @@ export class CallError extends Error {
   constructor(message: string, info?: Partial<Pick<CallError, "retry" | "code" | "runId" | "providerStatus" | "usd" | "fatal">>);
 }
 
+export function http(url: string, options: {
+  method?: string; body?: Record<string, unknown> | URLSearchParams; headers?: Record<string, string>; key?: string; tries?: number; who: string;
+  hints?: Record<number, string>; until?: number;
+}): Promise<any>;
+
+export interface Endpoint {
+  provider: string; endpoint: string; description?: string; summary?: string; categories?: string[]; notes?: string[]; input?: any;
+  price?: { type: string; amount?: { value: number; currency: string }; [more: string]: any };
+}
+/** Search Monid's catalog. Free. */
+export function discover(query: string): Promise<Endpoint[]>;
+/** One endpoint's description, price and input schema. Free. */
+export function inspect(provider: string, endpoint: string): Promise<Endpoint>;
+
 export interface RunOptions {
   body?: Record<string, unknown>;
   query?: Record<string, unknown>;
@@ -49,7 +63,7 @@ export interface Route<T = any> {
   /** Sends the request itself, for a provider that is not on Monid. */
   send?: (options: { timeout: number }) => Promise<{ output: any; usd: number; runId?: string }>;
   /** An error that matches is a content refusal: no other route is asked. */
-  refused?: RegExp;
+  refused?: RegExp | { test(message: string): boolean };
 }
 /** Asks the routes in order until one answers. */
 export function runFirst<T = any>(
@@ -91,4 +105,7 @@ export function watch(options: {
   json?: boolean;
   budget?: Budget;
 }): Promise<{ text: string; data: any; usd: number; model: string }>;
+/** Dollars for a model's `usage`. */
+export function priceOf(model: string, usage?: Record<string, any>): number;
+export function overBudget(budget: Budget): CallError;
 export function parseJson(text: string): any;

@@ -1,7 +1,7 @@
 // Read one answer: which tracked brands it names (and in what order), whether it cites your site,
-// then one Haiku pass for sentiment per brand, untracked brands it names, and claims about you
+// then one model call for sentiment per brand, untracked brands it names, and claims about you
 // that contradict your ground-truth facts.
-import { chatJson } from "./tools.mjs";
+import { write } from "./tools.mjs";
 
 export const cleanDomain = (d) => String(d || "").trim().toLowerCase().replace(/^https?:\/\//, "").replace(/^www\./, "").replace(/\/.*$/, "");
 const reEsc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -77,7 +77,7 @@ export async function enrich(b, a, m, ctx) {
   const wantFacts = m.me && b.facts && b.facts.trim();
   let j;
   try {
-    j = await chatJson([{ role: "user", content:
+    j = await write(ctx, "reading an answer",
 `You read an AI assistant's answer to a buyer's question and report on brands.
 
 Question: ${a.prompt}
@@ -99,7 +99,7 @@ Return JSON only:
   "confused": "<if the answer describes a DIFFERENT company or product that shares the name of ${b.name} (another business, wrong industry, wrong founders), say which in <=20 words; else empty>"
 }
 Rules: sentiment only for tracked brands named in the answer. "positive" = recommended or praised; "negative" = warned against or a weakness stressed; else "neutral".
-${wantFacts ? `facts: only claims that CONTRADICT the ground truth (wrong price, wrong feature, wrong category, outdated). Leaving a fact out, saying less, or wording it differently is NOT a contradiction. "truth" = the ground-truth line it contradicts, copied as written. Empty list if none.` : `facts: always an empty list.`}` }], { ctx, max_tokens: 900 });
+${wantFacts ? `facts: only claims that CONTRADICT the ground truth (wrong price, wrong feature, wrong category, outdated). Leaving a fact out, saying less, or wording it differently is NOT a contradiction. "truth" = the ground-truth line it contradicts, copied as written. Empty list if none.` : `facts: always an empty list.`}`, { json: true });
   } catch { j = null; }
   // A failed read is unknown, not "recommends nothing": recs / me_rec / me_top stay null.
   const readOk = !!j;
@@ -116,7 +116,7 @@ ${wantFacts ? `facts: only claims that CONTRADICT the ground truth (wrong price,
   const others = [...new Set((j.others || []).map((s) => String(s).trim()).filter((s) => s && s.length < 60 && !tracked.has(s.toLowerCase())))].slice(0, 15);
   const me = mentions.find((x) => x.key === "me");
   const facts = wantFacts ? (j.facts || []).filter((f) => f && f.claim).slice(0, 6).map((f) => ({ claim: String(f.claim).slice(0, 300), truth: String(f.truth || "").slice(0, 300), severity: ["high", "medium", "low"].includes(f.severity) ? f.severity : "medium" })) : [];
-  // Recommended vs mentioned: a tracked brand counts as recommended when Haiku lists it in "recommends".
+  // Recommended vs mentioned: a tracked brand counts as recommended when the model lists it in "recommends".
   const recs = [...new Set((j.recommends || []).map((s) => String(s).trim()).filter((s) => s && s.length < 80))].slice(0, 20);
   const recLow = recs.map((r) => r.toLowerCase());
   const termsBy = Object.fromEntries(brandList(b).map((x) => [x.key, x.terms]));

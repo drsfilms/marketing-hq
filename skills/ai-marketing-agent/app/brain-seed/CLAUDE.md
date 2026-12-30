@@ -14,14 +14,13 @@ Short lines only. Newest facts win. Remove lines that are wrong.
 
 ## Data
 
-- (the Graphed account id, the connected sources from `graphed sources list`, the warehouse schema of each one)
+- (the connected Search Console sites and Google Analytics properties, where other numbers are)
 
 ## Tools that work / do not work
 
-- `graphed tools catalog --query` wants short keywords: "email" finds verifiers, "email verification" finds nothing.
-- Graphed Exa returns nothing for reddit.com; use ScrapeCreators Reddit for Reddit research.
-- Exa via Graphed: about 10 requests per second at most (wait 0.4 s between calls, retry on 429).
-- "Valid" emails from Million Verifier = result `ok` only (not `catch_all`).
+- `tools discover` wants short keywords: "email" finds more than "email verification service".
+- `tools companies` finds nothing for a long description: keep it under 12 words.
+- An email is safe to write to only when `tools verify` says `ok` (not `catch_all`).
 
 ## Open threads
 

@@ -26,8 +26,8 @@ export const pool = {
   end: destroyDb,
 };
 
-const VIDEO_FIELDS = new Set(["status", "stage", "error", "keys", "report", "steps", "credits", "secs", "words", "started_at", "finished_at", "attempt", "holder"]);
-const PROJECT_FIELDS = new Set(["status", "stage", "error", "product", "insights", "brand", "credits", "threads"]);
+const VIDEO_FIELDS = new Set(["status", "stage", "error", "keys", "report", "steps", "usd", "limit_usd", "model", "secs", "words", "started_at", "finished_at", "attempt", "holder"]);
+const PROJECT_FIELDS = new Set(["status", "stage", "error", "product", "insights", "brand", "usd", "threads"]);
 const VIDEO_JSON = new Set(["keys", "report", "steps"]);
 const PROJECT_JSON = new Set(["product", "insights"]);
 

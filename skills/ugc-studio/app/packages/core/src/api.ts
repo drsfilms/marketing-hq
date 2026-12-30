@@ -1,10 +1,10 @@
-import { createReadStream } from "node:fs";
-import { Readable } from "node:stream";
 import { resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import { q, one, pool, retryVideo } from "./db/sql";
-import { startWorker, seed, addScripts, workerStats } from "./worker";
-import { transcribe, cloneVoice, TX, WORK } from "./render";
+import { startWorker, seed, addScripts, workerStats, busy } from "./worker";
+import { transcribe, TX, WORK } from "./render";
+import { cloneVoice } from "./voice";
+import { budgets, spendingLimit, working } from "./tools";
 import * as store from "./storage";
 import { spoken } from "./media";
 import { clean } from "./writer";
@@ -40,14 +40,14 @@ function dataUrl(s: unknown, kinds: string[]) {
   return { type: m[1], buf: Buffer.from(m[2], "base64") };
 }
 
-const withAvatarLinks = async (rows: any[]) => Promise.all(rows.map(async (a) => {
+const withAvatarLinks = (rows: any[]) => rows.map((a) => {
   const { image_key, thumb_key, ...rest } = a;
-  return { ...rest, ...(await avatarLinks(a)) };
-}));
+  return { ...rest, ...avatarLinks(a) };
+});
 
 route("GET", "/api/state", async () => ({
-  avatars: await withAvatarLinks(await q("SELECT id, name, persona, tags, voice, archived, image_key, thumb_key FROM avatars WHERE NOT archived ORDER BY id")),
-  voices: await q("SELECT id, name, voice_id, status, error, updated_at, ref_key IS NOT NULL AS has_ref FROM voices ORDER BY id"),
+  avatars: withAvatarLinks(await q("SELECT id, name, persona, tags, voice, archived, image_key, thumb_key FROM avatars WHERE NOT archived ORDER BY id")),
+  voices: await q("SELECT id, name, coalesce(voice_id, backup_id) IS NOT NULL AS cloned, status, error, updated_at, ref_key IS NOT NULL AS has_ref FROM voices ORDER BY id"),
   worker: workerStats(),
   counts: await one(`SELECT count(*) FILTER (WHERE status IN ('queued','running'))::int AS active,
     count(*) FILTER (WHERE status = 'done')::int AS done, count(*)::int AS videos,
@@ -76,19 +76,18 @@ route("PATCH", "/api/avatars/:id", async (b, { id }) => {
 
 route("POST", "/api/voices/:id/clone", async (b, { id }) => {
   const v = need(await one("SELECT * FROM voices WHERE id = $1", [id]));
-  if (!b.confirm) bad("cloning costs about 172 credits: send confirm: true");
+  if (b.confirm !== true) bad("send confirm: true to say that this voice may be cloned (its owner agreed). Cloning is free");
   let refKey = v.ref_key;
   const ref = dataUrl(b.ref, ["audio", "mpeg", "mp3", "wav"]);
   if (ref) { refKey = `voices/${id}/voice-ref-${Date.now()}.${ref.type.includes("wav") ? "wav" : "mp3"}`; await store.putBuffer(refKey, ref.buf, ref.type); }
   if (!refKey) bad("upload a voice sample first");
-  await pool.query("UPDATE voices SET status = 'cloning', error = NULL, ref_key = $2, updated_at = now() WHERE id = $1", [id, refKey]);
-  cloneVoice({ ...v, ref_key: refKey })
-    .then((vid: string) => pool.query("UPDATE voices SET voice_id = $2, status = 'ready', updated_at = now() WHERE id = $1", [id, vid]))
+  await pool.query("UPDATE voices SET status = 'cloning', error = NULL, voice_id = NULL, backup_id = NULL, ref_key = $2, updated_at = now() WHERE id = $1", [id, refKey]);
+  void working(cloneVoice(id))
     .catch((e: any) => pool.query("UPDATE voices SET status = 'error', error = $2 WHERE id = $1", [id, String(e.message || e).slice(0, 500)]));
   return { ok: true };
 });
 
-route("GET", "/api/projects", async () => q(`SELECT p.id, p.url, p.brand, p.status, p.stage, p.error, p.threads, p.credits, p.created_at,
+route("GET", "/api/projects", async () => q(`SELECT p.id, p.url, p.brand, p.status, p.stage, p.error, p.threads, p.usd, p.created_at,
   (SELECT count(*)::int FROM scripts s WHERE s.project_id = p.id) AS scripts FROM projects p ORDER BY p.id DESC`));
 
 route("POST", "/api/projects", async (b) => {
@@ -106,7 +105,7 @@ route("GET", "/api/projects/:id", async (_, { id }) => ({
 route("POST", "/api/projects/:id/scripts", async (b, { id }) => {
   const p = need(await one("SELECT * FROM projects WHERE id = $1", [id]));
   if (!p.product) bad("research is not finished yet");
-  addScripts(Number(id), Math.max(1, Math.min(20, Number(b.n || 10))), b.styles || p.styles, b.extra || "")
+  void working(addScripts(Number(id), Math.max(1, Math.min(20, Number(b.n || 10))), b.styles || p.styles, b.extra || ""))
     .catch((e: any) => pool.query("UPDATE projects SET stage = NULL, error = $2 WHERE id = $1", [id, String(e.message || e).slice(0, 500)]));
   await pool.query("UPDATE projects SET stage = 'writing scripts' WHERE id = $1", [id]);
   return { ok: true };
@@ -141,18 +140,18 @@ route("DELETE", "/api/scripts/:id", async (_, { id }) => { await pool.query("DEL
 route("POST", "/api/estimate", async (b) => plan(b));
 
 route("POST", "/api/videos", async (b) => {
-  if (b.confirm !== true) bad("rendering spends credits: send confirm: true after the person approves the cost");
+  if (b.confirm !== true) bad("rendering costs money: send confirm: true after the person approves the cost");
   return createVideos(b);
 });
 
 const VIDEO_COLS = `v.id, v.batch, v.board_id, v.title, v.script_id, v.script, v.brand, v.avatar_id, a.name AS avatar, v.engine, v.status, v.stage,
-  v.words, v.secs, v.est_credits, v.credits, v.keys, v.report, v.steps, v.error, v.attempt, v.created_at, v.started_at, v.finished_at`;
+  v.words, v.secs, v.est_usd, v.limit_usd, v.usd, v.model, v.keys, v.report, v.steps, v.error, v.attempt, v.created_at, v.started_at, v.finished_at`;
 const withEta = async (rows: any[]) => {
   const cal = await calibration();
-  return Promise.all(rows.map(async (v) => {
+  return rows.map((v) => {
     const { keys, steps, avatar_image_key, avatar_thumb_key, ...rest } = v;
-    return { ...rest, progress: progress(v, cal), ...(await videoLinks(v)) };
-  }));
+    return { ...rest, progress: progress(v, cal), ...videoLinks(v) };
+  });
 };
 const VIDEO_FROM = `${VIDEO_COLS}, a.image_key AS avatar_image_key, a.thumb_key AS avatar_thumb_key FROM videos v LEFT JOIN avatars a ON a.id = v.avatar_id`;
 route("GET", "/api/videos", async (_, __, query) => withEta(await q(`SELECT ${VIDEO_FROM}
@@ -200,7 +199,7 @@ route("GET", "/api/boards/:id", async (_, { id }) => {
   const sids = ids(x.script_ids), aids = ids(x.avatar_ids);
   const sm = new Map((await q(`SELECT s.id, s.text, s.words, s.fits, s.angle, coalesce(s.brand, p.brand) AS brand FROM scripts s
     LEFT JOIN projects p ON p.id = s.project_id WHERE s.id = ANY($1)`, [sids])).map((r) => [r.id, r]));
-  const am = new Map((await withAvatarLinks(await q("SELECT id, name, persona, archived, image_key, thumb_key FROM avatars WHERE id = ANY($1)", [aids]))).map((r) => [r.id, r]));
+  const am = new Map((withAvatarLinks(await q("SELECT id, name, persona, archived, image_key, thumb_key FROM avatars WHERE id = ANY($1)", [aids]))).map((r) => [r.id, r]));
   const scripts = sids.filter((i) => sm.has(i)).map((i) => sm.get(i));
   const avatars = aids.filter((i) => am.has(i)).map((i) => am.get(i));
   const cells = scripts.length && avatars.length ? await withEta(await q(`SELECT DISTINCT ON (v.script_id, v.avatar_id) ${VIDEO_FROM}
@@ -216,11 +215,11 @@ route("POST", "/api/videos/:id/retry", async (_, { id }) => {
 });
 route("POST", "/api/videos/:id/rerender", async (b, { id }) => {
   if (b.confirm !== true) bad("a new take costs a full render: send confirm: true");
-  const v = need(await one("SELECT keys FROM videos WHERE id = $1", [id]));
+  const v = need(await one("SELECT keys, usd, est_usd FROM videos WHERE id = $1", [id]));
   const keys = { voice: v.keys.voice };
   const row = await one(`UPDATE videos SET status = 'queued', error = NULL, keys = $2::jsonb, report = '{}'::jsonb,
-    attempt = attempt + 1, finished_at = NULL WHERE id = $1 AND status IN ('done','bad_take','error','canceled') AND holder IS NULL RETURNING id`,
-    [id, JSON.stringify(keys)]);
+    attempt = attempt + 1, finished_at = NULL, model = NULL, limit_usd = $3 WHERE id = $1 AND status IN ('done','bad_take','error','canceled') AND holder IS NULL RETURNING id`,
+    [id, JSON.stringify(keys), v.usd + spendingLimit(v.est_usd || 0.75)]); // a new take, a new limit
   if (!row) {
     const cur = await one("SELECT holder IS NOT NULL AS held FROM videos WHERE id = $1", [id]);
     if (cur && cur.held) throw new HttpError(409, "this clip is still rendering");
@@ -233,13 +232,15 @@ route("POST", "/api/videos/:id/cancel", async (_, { id }) => {
 });
 route("DELETE", "/api/videos/:id", async (_, { id }) => { await pool.query("DELETE FROM videos WHERE id = $1 AND status <> 'running'", [id]); return { ok: true }; });
 
-route("POST", "/internal/transcribe", async (b, _, __, headers) => {
+route("POST", "/internal/transcribe", async (b, _, query, headers) => {
   if (headers.get("x-tx-token") !== TX.token) throw new HttpError(403, "forbidden");
   const p = resolve(String(b.path || ""));
   if (!p.startsWith(resolve(WORK)) && !p.startsWith("/tmp/")) bad("path outside the work dir");
-  return transcribe(p);
+  return transcribe(p, need(budgets().get(Number(query.video)), "this clip is not being rendered"));
 });
 
+// Asked before the container is put to sleep.
+route("GET", "/api/busy", async () => ({ busy: await busy() }));
 route("GET", "/health", async () => ({ ok: true }));
 route("GET", "/api/health", async () => ({ ok: true }));
 
@@ -267,32 +268,28 @@ export async function handleApi(method: string, url: URL, body: unknown, headers
   }
 }
 
-export async function fileResponse(key: string, downloadName: string | null): Promise<Response> {
-  if (key.includes("..")) return Response.json({ error: "bad key" }, { status: 400 });
-  const file = store.readLocal(key);
+// Photos, voices and clips. The store also holds links and unfinished jobs: those are not for the browser.
+const SERVED = /^(avatars|videos|voices)\/[\w./-]+$/;
+export async function fileResponse(key: string, downloadName: string | null = null, range: string | null = null): Promise<Response> {
+  if (!SERVED.test(key) || key.includes("..")) return Response.json({ error: "not found" }, { status: 404 });
+  const file = await store.open(key, { range });
   if (!file) return Response.json({ error: "not found" }, { status: 404 });
-  const headers: Record<string, string> = { "content-type": file.type, "content-length": String(file.size) };
-  if (downloadName) headers["content-disposition"] = `attachment; filename="${downloadName.replace(/[^\w.-]+/g, "-")}"`;
-  return new Response(Readable.toWeb(createReadStream(file.path)) as ReadableStream, { headers });
+  const headers = new Headers(file.headers);
+  headers.set("cache-control", "private, max-age=604800"); // a link changes with its file (links.ts)
+  headers.set("x-content-type-options", "nosniff");
+  if (downloadName) headers.set("content-disposition", `attachment; filename="${downloadName.replace(/[^\w.-]+/g, "-")}"`);
+  return new Response(file.body, { status: file.status, headers });
 }
 
-export async function mediaResponse(pathname: string): Promise<Response | null> {
-  let m: RegExpMatchArray | null;
-  if ((m = pathname.match(/^\/media\/avatar\/(\d+)$/))) {
-    const a = need(await one("SELECT image_key FROM avatars WHERE id = $1", [m[1]]));
-    return redirectOrFile(a.image_key);
-  }
-  if ((m = pathname.match(/^\/media\/video\/(\d+)\/(final|raw|fixed|voice)$/))) {
-    const v = need(await one("SELECT keys FROM videos WHERE id = $1", [m[1]]));
-    return redirectOrFile(v.keys?.[m[2]]);
-  }
-  return null;
-}
-
-async function redirectOrFile(key: string | undefined): Promise<Response> {
-  if (!key) return Response.json({ error: "not ready" }, { status: 404 });
-  if (!store.isCloud()) return fileResponse(key, null);
-  return new Response(null, { status: 302, headers: { location: await store.url(key, 3600), "cache-control": "private, max-age=300" } });
+export async function mediaResponse(pathname: string, range: string | null = null): Promise<Response | null> {
+  const [, kind, id, part] = pathname.match(/^\/media\/(avatar|video)\/(\d+)(?:\/(final|raw|fixed|voice))?$/) || [];
+  if (!kind || (kind === "video") !== !!part) return null;
+  const row = await one(kind === "avatar" ? "SELECT image_key FROM avatars WHERE id = $1" : "SELECT keys FROM videos WHERE id = $1", [id]);
+  const key = kind === "avatar" ? row?.image_key : row?.keys?.[part];
+  if (!key) return Response.json({ error: row ? "not ready" : "not found" }, { status: 404 });
+  const out = await fileResponse(key, null, range);
+  out.headers.set("cache-control", "private, no-cache"); // the same address for every take
+  return out;
 }
 
 export { seed, startWorker };

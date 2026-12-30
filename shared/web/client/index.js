@@ -28,9 +28,9 @@ export class CallError extends Error {
   }
 }
 
-// One HTTP request. Retries network errors, 429 and 5xx, but not past `until` (a Date.now() value).
-async function http(url, { method = "POST", body, headers, key, tries = 5, who, hints = {}, until = Infinity }) {
-  const h = { "content-type": "application/json", "user-agent": UA, ...headers };
+/** One JSON request. Retries network errors, 429 and 5xx, but not past `until` (a Date.now() value). For google.js. */
+export async function http(url, { method = "POST", body, headers, key, tries = 5, who, hints = {}, until = Infinity }) {
+  const h = { ...(!(body instanceof URLSearchParams) && { "content-type": "application/json" }), "user-agent": UA, ...headers };
   if (key) h.authorization = `Bearer ${key}`;
   for (let n = 0; ; n++) {
     let wait = Math.min(60, 3 * 2 ** n) + Math.random() * 2;
@@ -38,7 +38,7 @@ async function http(url, { method = "POST", body, headers, key, tries = 5, who, 
     const patience = Math.max(1000, Math.min(330_000, until - Date.now()));
     let res, raw;
     try {
-      res = await fetch(url, { method, headers: h, body: body && JSON.stringify(body), signal: AbortSignal.timeout(patience) });
+      res = await fetch(url, { method, headers: h, body: body instanceof URLSearchParams ? body : body && JSON.stringify(body), signal: AbortSignal.timeout(patience) });
       raw = await res.text();
     } catch (e) {
       if (last) throw new CallError(`${who} unreachable: ${e.cause?.code || e.message}`, { retry: true, code: "UNREACHABLE" });
@@ -50,7 +50,7 @@ async function http(url, { method = "POST", body, headers, key, tries = 5, who, 
     // Monid answers a run with the provider's own status, so an answer that holds a run is an answer.
     if (d && (res.ok || d.runId)) return d;
     const code = d?.errorCode;
-    const why = d?.message || d?.errors?.[0]?.message || d?.error?.message || raw.slice(0, 300);
+    const why = d?.message || d?.errors?.[0]?.message || d?.error_description || d?.error?.message || raw.slice(0, 300);
     const retry = res.ok || res.status === 429 || res.status >= 500 || code === "IDEMPOTENCY_KEY_IN_USE";
     if (!retry || last) throw new CallError(`${who} ${res.status} ${code || ""}: ${why}${hints[res.status] || ""}`, { retry, code, fatal: [401, 402, 403].includes(res.status) });
     const after = Number(res.headers.get("retry-after"));
@@ -63,6 +63,12 @@ const monid = (method, path, body, headers, until) => http(MONID + path, {
   method, body, headers, until, who: "Monid", key: process.env.MONID_API_KEY?.trim(),
   hints: { 401: ". No valid Monid key: set the MONID_API_KEY secret.", 402: ". Top up at https://app.monid.ai/wallet" },
 });
+
+/** Search Monid's catalog → [{ provider, endpoint, description, price, … }]. Free. */
+export const discover = async (query) => (await monid("POST", "/v1/discover", { query })).results || [];
+
+/** One endpoint's description, price and input schema. Free. */
+export const inspect = (provider, endpoint) => monid("POST", "/v1/inspect", { provider, endpoint });
 
 /**
  * Start a Monid run, wait for it, return { output, usd, runId }.
@@ -138,7 +144,7 @@ export async function lookup(routes, options) {
 /** What a `pick` throws when the answer is an empty list: the same as a provider's 404. */
 export const nothing = (what = "no results") => new CallError(what, { providerStatus: 404 });
 
-const overBudget = (b) => new CallError(`the spending limit of $${b.limit.toFixed(2)} is reached ($${b.usd.toFixed(3)} spent)`, { code: "BUDGET", fatal: true });
+export const overBudget = (b) => new CallError(`the spending limit of $${b.limit.toFixed(2)} is reached ($${b.usd.toFixed(3)} spent)`, { code: "BUDGET", fatal: true });
 
 // Endpoints that failed three times in a row go to the back of the queue for ten minutes, so a job with a hundred
 // rows does not wait for the same dead endpoint a hundred times.
@@ -182,7 +188,7 @@ export async function runFirst(routes, { key = randomUUID(), budget = new Budget
         body: r.body, query: r.query, path: r.path, maxCost: r.maxCost, key: `${key}|${nameOf(r)}`, timeout: r.timeout || timeout,
       });
       cost = got.usd;
-      const output = r.pick ? r.pick(got.output) : got.output;
+      const output = r.pick ? await r.pick(got.output) : got.output;
       report(r, true);
       return { output, usd: paid + cost, runId: got.runId, route: r };
     } catch (e) {
@@ -219,12 +225,16 @@ const PRICES = {
   "anthropic/claude-sonnet-5.6": [2, 10],
   "anthropic/claude-opus-5.6": [4, 20],
   "openai/gpt-6-luna": [0.1, 0.5],
+  "openai/gpt-6.2-sol": [2, 10],
   "google/gemini-3.8-flash": [0.75, 3.75],
   "google/gemini-3.5-flash": [1.5, 9],
 };
-const priceOf = (model, usage) => {
+/** Dollars for a model's `usage`, in any of the three shapes. Text the provider had cached costs a tenth. */
+export const priceOf = (model, u = {}) => {
   const [i, o] = PRICES[model] || [4, 20];
-  return ((usage?.prompt_tokens ?? usage?.input_tokens ?? 0) * i + (usage?.completion_tokens ?? usage?.output_tokens ?? 0) * o) / 1e6;
+  const cached = u.cache_read_input_tokens ?? 0, reused = u.input_tokens_details?.cached_tokens ?? 0; // the second is part of input_tokens
+  const input = (u.prompt_tokens ?? u.input_tokens ?? 0) - reused * 0.9 + cached * 0.1 + (u.cache_creation_input_tokens ?? 0) * 1.25;
+  return (input * i + (u.completion_tokens ?? u.output_tokens ?? 0) * o) / 1e6;
 };
 
 /** Model lists for `llm`: the first one is asked, the others are its backups. */

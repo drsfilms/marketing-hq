@@ -1,7 +1,8 @@
 // Saved keyword lists.
 import { pool, q, one } from "./db.mjs";
-import { call, dfsResult } from "./tools.mjs";
-import { kwRow, locOf, langOf } from "./seo.mjs";
+import * as seo from "@app/client/seo";
+import { find } from "./tools.mjs";
+import { kwRow, marketOf } from "./seo.mjs";
 
 const FIELDS = ["volume", "kd", "cpc", "intent", "avgRd", "aio", "trend"];
 const slim = (k) => Object.fromEntries(FIELDS.filter((f) => k[f] !== undefined && k[f] !== null).map((f) => [f, k[f]]));
@@ -34,7 +35,7 @@ export async function refreshList(id, { loc = 2840, lang } = {}, ctx = {}) {
   const kws = (await q("SELECT keyword FROM list_keywords WHERE list_id = $1", [id])).map((r) => r.keyword);
   let n = 0;
   for (let i = 0; i < kws.length; i += 700) {
-    const r = dfsResult(await call("dataforseo:labs.keyword_overview.live", { keywords: kws.slice(i, i + 700), locationCode: locOf(loc), languageCode: langOf(lang, loc) }, { ctx, ttlDays: 1 }));
+    const r = await find(ctx, "keyword metrics", seo.keywordMetrics({ keywords: kws.slice(i, i + 700), ...marketOf({ loc, lang }) }), { ttlDays: 1 });
     for (const it of (r && r.items) || []) { const k = kwRow(it); await pool.query("UPDATE list_keywords SET metrics = metrics || $3 WHERE list_id = $1 AND keyword = $2", [id, k.keyword, JSON.stringify(slim(k))]); n++; }
   }
   return { refreshed: n, keywords: kws.length };
@@ -44,6 +45,6 @@ export async function refreshList(id, { loc = 2840, lang } = {}, ctx = {}) {
 export async function listCompetitors(id, { loc = 2840, lang } = {}, ctx = {}) {
   const kws = (await q("SELECT keyword FROM list_keywords WHERE list_id = $1 ORDER BY (metrics->>'volume')::float DESC NULLS LAST LIMIT 200", [id])).map((r) => r.keyword);
   if (!kws.length) return { keywords: 0, domains: [] };
-  const r = dfsResult(await call("dataforseo:labs.serp_competitors.live", { keywords: kws, locationCode: locOf(loc), languageCode: langOf(lang, loc), limit: 100 }, { ctx, ttlDays: 3 }));
+  const r = await find(ctx, "keyword competitors", seo.keywordCompetitors({ keywords: kws, ...marketOf({ loc, lang }) }), { ttlDays: 3 });
   return { keywords: kws.length, domains: ((r && r.items) || []).map((d) => ({ domain: d.domain, keywords: d.keywords_count, avgPos: d.avg_position != null ? Math.round(d.avg_position * 10) / 10 : null, etv: Math.round(d.etv || 0), visibility: d.visibility != null ? Math.round(d.visibility * 100) / 100 : null })) };
 }

@@ -1,5 +1,4 @@
-// Read-only smoke test, run inside the deployed image:
-//   graphed exec --project ai-search --account <act> -- node smoke.mjs
+// Read-only smoke test: node smoke.mjs, in the image or here.
 // Starts a second copy of the server with the worker off, calls the read endpoints, writes nothing.
 import { spawn } from "node:child_process";
 
@@ -23,10 +22,12 @@ try {
   const brands = await get("/api/brands");
   await check("brands", async () => `${brands.length} brands`);
   await check("jobs", async () => `${(await get("/api/jobs")).length} recent jobs`);
-  await check("credits", async () => `${(await get("/api/credits")).d30.toFixed(2)} credits in 30 days`);
-  await check("warehouse sources", async () => { const s = await get("/api/warehouse/sources"); return `${s.gsc.length} Search Console sites, ${s.ga4.length} GA4 properties`; });
+  await check("busy", async () => `busy: ${(await get("/api/busy")).busy}`);
+  await check("spending", async () => `$${(await get("/api/spending")).d30.toFixed(2)} in 30 days`);
+  await check("a sandbox request needs its header", async () => { const r = await fetch(base + "/sandbox/v1/messages", { method: "POST", body: "{}" }); if (r.status !== 403) throw new Error(`status ${r.status}`); });
+  await check("google sources", async () => { const s = await get("/api/google/sources"); if (!s.connected) return "not connected"; return `${s.gsc.length} Search Console sites, ${s.ga4.length} GA4 properties`; });
   for (const b of brands.slice(0, 3)) {
-    await check(`estimate ${b.domain}`, async () => { const e = await get(`/api/brands/${b.id}/estimate`); return `${e.prompts} prompts ≈ ${e.credits} credits a run, schedule ${e.schedule}, limit ${e.daily_cap ?? "none"}`; });
+    await check(`estimate ${b.domain}`, async () => { const e = await get(`/api/brands/${b.id}/estimate`); return `${e.prompts} prompts ≈ $${e.usd} a run, schedule ${e.schedule}, limit ${e.daily_cap ? `$${e.daily_cap} a day` : "none"}`; });
     await check(`overview ${b.domain}`, async () => { const o = await get(`/api/brands/${b.id}/overview?days=7`); return `${o.kpis.answers} answers, visibility ${o.kpis.visibility}%`; });
     await check(`prompts ${b.domain}`, async () => `${(await get(`/api/brands/${b.id}/prompts`)).length} prompts`);
     await check(`citations ${b.domain}`, async () => `${(await get(`/api/brands/${b.id}/citations`)).domains.length} domains`);

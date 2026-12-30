@@ -60,6 +60,28 @@ export function triggers(jobs) {
 
 export const isPublic = (path, patterns = []) => patterns.some((p) => new RegExp(p).test(path));
 
+/**
+ * Whether another website sends this change through the browser of a person who is signed in: the login cookie goes along
+ * with such a request. Browsers say where a request comes from, and a page cannot fake it. Terminals say nothing.
+ */
+export function fromElsewhere(request) {
+  if (request.method === "GET" || request.method === "HEAD") return false;
+  const site = request.headers.get("sec-fetch-site"), origin = request.headers.get("origin");
+  if (site) return site !== "same-origin" && site !== "none";
+  return Boolean(origin) && origin !== new URL(request.url).origin;
+}
+
+/**
+ * The app's answer to a webhook if it comes within `ms`, else an empty answer with the status `late` while the request
+ * goes on. For senders that wait only a few seconds, such as Slack, when the container has to start first.
+ */
+export async function inTime(answer, late, ctx, ms = 2500) {
+  ctx.waitUntil(answer.catch((e) => console.error(`webhook: ${e.message}`)));
+  let timer;
+  const slow = new Promise((r) => { timer = setTimeout(r, ms); }).then(() => new Response(null, { status: late, headers: { "retry-after": "10" } }));
+  return Promise.race([answer, slow]).finally(() => clearTimeout(timer));
+}
+
 /** The hosts whose requests leave through the Worker so it can add a key the container never sees. */
 export const KEYED_HOSTS = ["api.monid.ai", "api.cloudflare.com", "api.venice.ai"];
 export function credential(url, env) {
@@ -73,11 +95,34 @@ export function credential(url, env) {
   return undefined;
 }
 
+/** The headers of a request to a keyed host, with the key in them. */
+export function withKey(url, from, env) {
+  const headers = new Headers(from), key = credential(url, env)?.trim();
+  if (key) headers.set("authorization", `Bearer ${key}`);
+  return headers;
+}
+
+/** The app's way to its sandboxes, and a sandbox's way back to the app. Both names exist only inside the containers. */
+export const SANDBOX_HOST = "sandbox.internal";
+export const APP_HOST = "app.internal";
+
 /** Where the container finds its R2 bucket (`files` in app.json). The name exists only inside the container. */
 export const FILES_HOST = "files.internal";
 export async function fileRequest(bucket, request) {
-  const key = decodeURIComponent(new URL(request.url).pathname.slice(1));
+  const url = new URL(request.url), key = decodeURIComponent(url.pathname.slice(1));
   if (!key) return new Response("no file name", { status: 400 });
+  // A large file in parts: POST ?uploads, PUT ?uploadId=&part=, then POST ?uploadId= with the list, or DELETE ?uploadId=.
+  const uploadId = url.searchParams.get("uploadId");
+  if (request.method === "POST" && url.searchParams.has("uploads")) {
+    const upload = await bucket.createMultipartUpload(key, { httpMetadata: { contentType: request.headers.get("content-type") || "application/octet-stream" } });
+    return Response.json({ uploadId: upload.uploadId });
+  }
+  if (uploadId) {
+    const upload = bucket.resumeMultipartUpload(key, uploadId);
+    if (request.method === "PUT") return Response.json({ etag: (await upload.uploadPart(Number(url.searchParams.get("part")), request.body)).etag });
+    if (request.method === "POST") return Response.json({ size: (await upload.complete(await request.json())).size });
+    if (request.method === "DELETE") { await upload.abort(); return new Response(null, { status: 204 }); }
+  }
   if (request.method === "PUT") {
     await bucket.put(key, request.body, { httpMetadata: { contentType: request.headers.get("content-type") || "application/octet-stream" } });
     return new Response(null, { status: 204 });
@@ -113,6 +158,7 @@ export function containerEnv(env, app) {
     NODE_EXTRA_CA_CERTS: "/etc/cloudflare/certs/cloudflare-containers-ca.crt", // trusts the Worker's interception
   };
   if (app.files) out.FILES_URL = `http://${FILES_HOST}`;
+  if (app.sandbox) out.SANDBOX_URL = `http://${SANDBOX_HOST}`;
   for (const name of ["CLOUDFLARE_ACCOUNT_ID", "AI_GATEWAY_ID", ...(app.env || [])]) {
     if (typeof env[name] === "string" && env[name] !== "") out[name] = env[name];
   }
@@ -130,9 +176,15 @@ export function problems(app) {
   if (!app.health?.startsWith("/")) out.push("health: a path");
   if (app.busy && !app.busy.startsWith("/")) out.push("busy: a path");
   if (app.files !== undefined && typeof app.files !== "boolean") out.push("files: true or false");
+  if (app.sandbox !== undefined && !/^(lite|basic|standard-[1-4])$/.test(app.sandbox)) out.push("sandbox: the size of a sandbox, lite, basic or standard-1 to standard-4");
   for (const p of app.publicPaths || []) {
     try { new RegExp(p); } catch { out.push(`publicPaths: "${p}" is not a regular expression`); }
     if (!p.startsWith("^/")) out.push(`publicPaths: "${p}" must start with ^/`);
+  }
+  for (const [p, late] of Object.entries(app.webhooks || {})) {
+    try { new RegExp(p); } catch { out.push(`webhooks: "${p}" is not a regular expression`); }
+    if (!p.startsWith("^/")) out.push(`webhooks: "${p}" must start with ^/`);
+    if (late !== 200 && late !== 503) out.push(`webhooks: "${p}" needs 200 or 503, the answer while the app is still starting`);
   }
   for (const secret of ["MONID_API_KEY", "AI_GATEWAY_TOKEN", "VENICE_API_KEY", "CLOUDFLARE_API_TOKEN"]) {
     if (app.env?.includes(secret)) out.push(`env: ${secret} stays in the Worker, do not pass it to the container`);

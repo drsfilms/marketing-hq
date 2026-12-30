@@ -2,7 +2,7 @@
 
 Every web app in this repository runs the same way on Cloudflare:
 
-- **One Worker** in front: login through Cloudflare Access, public paths, scheduled jobs, API keys.
+- **One Worker** in front: login through Cloudflare Access, no changes sent by other websites, public paths, scheduled jobs, API keys.
 - **One container** behind it, built from the app's own Dockerfile. It starts on the first visit and stops when idle.
 - **Postgres** outside, reached with `DATABASE_URL`. The apps keep their SQL. PlanetScale works; so does any other Postgres.
 - **Monid** for every outside tool, and **Cloudflare AI Gateway** for language models, through one client.
@@ -12,8 +12,12 @@ Every web app in this repository runs the same way on Cloudflare:
 | `app.mjs` | the only command: `prepare`, `test`, `dev`, `deploy`, `secret`, `call` |
 | `client/index.js` | `run()` and `runFirst()` for Monid, `llm()` and `ask()` for AI Gateway. The JavaScript twin of `shared/monid.py` |
 | `client/steps.js` | common lookups (search, news, company, people, emails, phones …), each with its backup endpoints |
+| `client/seo.js` | Google results, keywords, rankings, backlinks, Lighthouse, and questions to ChatGPT, Perplexity, Gemini, Claude and others |
+| `client/google.js` | Search Console and Google Analytics 4 from Google's own APIs. Free, read-only |
 | `client/files.js` | files an app keeps: R2 on Cloudflare, a folder elsewhere; `share()` makes a link for outside tools |
+| `client/sandbox.js` | short-lived second containers for coding agents and video renders, and `relay()` for the agents' own model calls |
 | `client/images.js` | make, edit and cut out images: Venice credits first, then Monid, each model with a backup |
+| `client/video.js` | make video clips the same way, and let a photo speak a recording |
 | `../models.json` | which image model each step uses, and the order of the providers. Shared with the Python skills |
 | `worker/` | the Worker and the container's life. Copied into `<app>/.cloudflare` when it is needed |
 | `template/` | the smallest app that works. Copy it to start a new one |
@@ -44,6 +48,7 @@ themselves. `packages/client` and `.cloudflare` are generated: they are in `.git
 | `port`, `health` | where the app listens, and a path that answers 200 once it is ready |
 | `busy` | a path that answers `{"busy": true}` while work goes on in the background. The container stays up until it is false |
 | `files` | `true` gives the app its own R2 bucket, made at the first deploy. Used through `@app/client/files` |
+| `sandbox` | the size of the app's sandboxes, for example `standard-2`. What is in them is `sandbox/Dockerfile`. See [Sandboxes](#sandboxes) |
 | `start` | a shell command to use instead of the image's `CMD`, for example `npm run db:migrate && exec node server.js` |
 | `size` | `lite` (256 MB), `basic` (1 GB, the default), `standard-1` (4 GB) and up |
 | `sleepMinutes` | idle time before the container stops; 10 by default |
@@ -51,6 +56,7 @@ themselves. `packages/client` and `.cloudflare` are generated: they are in `.git
 | `required` | the ones in `env` it cannot run without. Until they are set the app says so and does not start |
 | `vars` | values that are not secret |
 | `publicPaths` | regular expressions for paths without a login, such as webhooks. The app must check those requests itself |
+| `webhooks` | public paths whose sender waits only a few seconds, such as Slack's: `{"^/slack/events$": 503}`. When the app does not answer in 2.5 s because it is still starting, the sender gets that status and the request goes on. 503 for a sender that tries again (the app must drop repeats), 200 for one that does not |
 | `jobs` | `name`, `command`, `cron` in the job's own `timezone`, `timeoutSeconds`, `retries` |
 
 ## Keys
@@ -59,7 +65,7 @@ themselves. `packages/client` and `.cloudflare` are generated: they are in `.git
 `api.monid.ai` and to this account's AI Gateway pass through the Worker, which adds the key. An app that asks for one of
 them in `env` is refused.
 
-`VENICE_API_KEY` is optional and works the same way, for apps that make images. Its Venice membership credits are used
+`VENICE_API_KEY` is optional and works the same way, for apps that make images or video. Its Venice membership credits are used
 first. Without it, or when the credits are used up, the same step goes on with Monid.
 
 `AI_GATEWAY_TOKEN` is a Cloudflare API token with the AI Gateway permissions only. Set `AI_GATEWAY_ID` in `vars` to use a
@@ -95,11 +101,56 @@ const { output: email } = await runFirst([
   in `shared/models.json`. It is tried on every provider in order, then its backup model is. A content refusal stops the
   step. To use other models in one project, put a `marketing-models.json` with only the keys that differ in its folder and
   run `app.mjs` from there: `{"steps": {"ad.final": {"model": "krea-3"}}, "providers": ["monid"]}`.
+- `@app/client/video`: `makeVideo({ step: "ugc.clip", prompt, images, audio, seconds })` makes one clip with the step's
+  model, and `film(talkingPhoto({ image, audio, seconds }))` lets a photo speak a recording, word for word. The files go
+  in as https links (`share()`). A clip takes minutes: give a `key`, so that a restarted job waits for the clip that is
+  already being made. No clip was made with it in a paid run yet.
 - Look in `steps.js` before mapping an endpoint yourself. Every route of a step answers in the same shape.
+- `@app/client/seo` and `@app/client/steps` give the routes of a lookup; pass them to `runFirst()` or `lookup()`. A market is
+  `{ country: "us", language: "en" }` everywhere. `askAssistant("chatgpt", question, market)` asks the assistant with web
+  search on and returns its answer and its sources; `ASSISTANTS` lists them with their prices. `askModel("openai", …)`
+  asks the bare model over its API.
+- `@app/client/google`: `searchAnalytics(site, …)` and `analyticsReport(property, …)`. They need `GOOGLE_CREDENTIALS` in the
+  app's `env`; `connected()` says whether it is there. See [Google](#google-search-console-and-analytics).
 - `llm()` takes one model or a list of them, and returns `usd`, worked out from the tokens. `ask()` is the short form for
   a prompt in, text or JSON out. `watch()` is `ask()` with videos, sound, images or YouTube links.
 - An error is a `CallError` with `retry`, `code`, `providerStatus` and what the failed call cost.
-- Look up a new endpoint's schema and price with Monid's `/v1/discover` and `/v1/inspect` first. Both are free.
+- Files larger than 100 MB cannot come in one request. Take them in parts: `startParts()`, `putPart()`, `joinParts()` in
+  `@app/client/files`.
+- Look up a new endpoint's schema and price with `discover(query)` and `inspect(provider, endpoint)` first. Both are free.
+
+## Sandboxes
+
+For work that must not run inside the app: a coding agent that installs what it likes, or a render that needs its own CPU.
+
+```js
+import { open, exec, write, read, close, relay } from "@app/client/sandbox";
+await open("run-7", { minutes: 30 });                       // or finds it still running after a restart of the app
+await write("run-7", "/work/job.json", JSON.stringify(job));
+await exec("run-7", "cd /work && setsid nohup node run.mjs >log.txt 2>&1 &"); // long work goes to the background
+const done = await read("run-7", "/work/result.json");      // null until it is there
+await close("run-7");
+```
+
+- It is stopped after `minutes`, whatever happens to the app. Its disk is lost then; a later call fails with the code `GONE`.
+- It has the internet, but no key and no login. `http://app.internal/sandbox/…` is the app itself. The Worker marks those
+  requests with `x-sandbox: <name>` and removes that header from everyone else's, so the app must check it is there.
+- Its agents ask models through the app: point Claude Code (`ANTHROPIC_BASE_URL`) or Codex (`base_url`) at a path under
+  `http://app.internal/sandbox/` and answer it with `relay()`, which adds the cost to the job's `Budget`.
+- `open(name, { files: true })` also gives it all the app's stored files at `http://files.internal/<key>`. Not for agents.
+- Cloudflare bills the time a sandbox is up, about $0.13 an hour for `standard-2` at full use. That is not in a `Budget`.
+- They work on Cloudflare and under `app.mjs dev`, not in a bare `node server.mjs`; `available()` tells.
+
+## Google Search Console and Analytics
+
+`GOOGLE_CREDENTIALS` is one JSON text: a service account key, or a person's sign-in (`authorized_user`). It is optional, and
+one key serves every app. To make a service account key:
+
+1. In a Google Cloud project, turn on the **Google Search Console API**, the **Google Analytics Data API** and the **Google
+   Analytics Admin API**. Create a service account without any role, and a JSON key for it.
+2. Add its address as a user of the site in Search Console (**Settings**, **Users and permissions**, Restricted is enough),
+   and as a **Viewer** of the GA4 property.
+3. `app.mjs secret <app dir> GOOGLE_CREDENTIALS < key.json`, then delete the file.
 
 ## First deploy of an app
 
@@ -108,7 +159,7 @@ const { output: email } = await runFirst([
    dashboard, **Create PlanetScale**. One cluster can hold one database per app.
 3. `app.mjs deploy <app dir>`. The Worker answers 403 to everyone until the next step.
 4. Turn on the login: **Workers & Pages**, the Worker, its Access setting. Allow the people who may use the app.
-   With public paths, add a bypass for exactly those paths.
+   With public paths or webhooks, add a bypass for exactly those paths.
 5. Store the secrets with `app.mjs secret`: `DATABASE_URL`, `MONID_API_KEY`, and whatever else the app lists.
 6. For calls from a terminal, create an Access service token, add a **Service Auth** policy for it to the same Access
    application, and put it in `CF_ACCESS_CLIENT_ID` and `CF_ACCESS_CLIENT_SECRET`.
@@ -118,7 +169,7 @@ A later `deploy` replaces the container when no work is running in it.
 ## Tests
 
 ```sh
-cd shared/web && node --test client/index.test.js client/steps.test.js client/files.test.js client/images.test.js worker/worker.test.js
+cd shared/web && node --test client/*.test.js worker/*.test.js
 ```
 
 They are offline and free.

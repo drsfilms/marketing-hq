@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { fileRequest } from "../worker/lib.js";
-import { download, get, linkIn, open, put, remove, share, unshare } from "./files.js";
+import { download, dropParts, get, joinParts, linkIn, open, put, putPart, remove, share, startParts, unshare } from "./files.js";
 import { timing } from "./index.js";
 
 timing.second = 0;
@@ -13,8 +13,23 @@ const dir = mkdtempSync(join(tmpdir(), "files-"));
 process.env.FILES_DIR = dir;
 after(() => rmSync(dir, { recursive: true, force: true }));
 
-const objects = new Map();
+const objects = new Map(), pending = new Map();
 const bucket = {
+  async createMultipartUpload(key, { httpMetadata }) { const uploadId = `up-${pending.size + 1}`; pending.set(uploadId, { key, httpMetadata, parts: new Map() }); return { uploadId }; },
+  resumeMultipartUpload(key, id) {
+    const u = pending.get(id);
+    return {
+      async uploadPart(n, body) { u.parts.set(n, Buffer.from(await new Response(body).arrayBuffer())); return { partNumber: n, etag: `e${n}` }; },
+      async complete(list) {
+        for (const p of list) assert.equal(p.etag, `e${p.partNumber}`);
+        const data = Buffer.concat(list.map((p) => u.parts.get(p.partNumber)));
+        objects.set(key, { data, httpMetadata: u.httpMetadata });
+        pending.delete(id);
+        return { size: data.length };
+      },
+      async abort() { pending.delete(id); },
+    };
+  },
   async put(key, body, { httpMetadata }) { objects.set(key, { data: Buffer.from(await new Response(body).arrayBuffer()), httpMetadata }); },
   async delete(key) { objects.delete(key); },
   async get(key, { range } = {}) {
@@ -63,6 +78,30 @@ for (const where of ["a folder", "R2"]) {
       assert.equal(await get("ads/1/a.jpg"), null);
       assert.equal(await open("ads/1/a.jpg"), null);
       for (const bad of ["../x", "a/../../x", "/etc/passwd", "a//b", ""]) await assert.rejects(put(bad, Buffer.from("x")), /not a file key/);
+    } finally { delete process.env.FILES_URL; }
+  });
+}
+
+for (const where of ["a folder", "R2"]) {
+  test(`a large file in ${where} arrives in parts, in any order`, async () => {
+    if (where === "R2") process.env.FILES_URL = "http://files.internal";
+    try {
+      const id = await startParts("videos/a.mp4");
+      const second = await putPart("videos/a.mp4", id, 2, Buffer.from("world"));
+      await assert.rejects(joinParts("videos/a.mp4", id, [second]), /part is missing/);
+      await putPart("videos/a.mp4", id, 1, Buffer.from("wrong"));
+      const one = await putPart("videos/a.mp4", id, 1, Buffer.from("hello "));
+      assert.equal(one.size, 6);
+      assert.equal(await get("videos/a.mp4"), null);
+      await joinParts("videos/a.mp4", id, [second, one]);
+      const whole = await open("videos/a.mp4");
+      assert.equal(await whole.text(), "hello world");
+      assert.equal(whole.headers.get("content-type"), "video/mp4");
+      const left = await startParts("videos/b.mp4");
+      await putPart("videos/b.mp4", left, 1, Buffer.from("x"));
+      await dropParts("videos/b.mp4", left);
+      await assert.rejects(putPart("videos/b.mp4", "../x", 0, Buffer.from("x")), /not a part number/);
+      if (where === "R2") assert.equal(pending.size, 0);
     } finally { delete process.env.FILES_URL; }
   });
 }

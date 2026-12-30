@@ -1,11 +1,8 @@
 **/node_modules
 .git
+.data
 .env*
-.graphed
-.graphed.json
+.cloudflare
 *.log
 test.mjs
-registry
-docs
-seed
-README.md
+sandbox

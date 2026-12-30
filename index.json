@@ -134,7 +134,7 @@
       "name": "ugc-studio",
       "version": "0.1.1",
       "path": "skills/ugc-studio",
-      "summary": "Deploy a hosted UGC video studio: campaigns of scripts x avatars, 65 built-in avatars, scripts from your website's Reddit pains, parallel Seedance renders with word fixes",
+      "summary": "Deploy a hosted UGC video studio: campaigns of scripts x avatars, 65 built-in avatars, scripts from your buyers' Reddit pains, parallel renders with word fixes and backup services, on your own Cloudflare account",
       "thumbnails": {
         "light": "thumbnails/light.webp",
         "dark": "thumbnails/dark.webp"
@@ -154,7 +154,7 @@
       "name": "ai-video-editor",
       "version": "0.1.0",
       "path": "skills/ai-video-editor",
-      "summary": "Deploy a hosted video review and editing app: upload cameras, mics and screen recordings, word-by-word transcripts, an agent-written edit document rendered on parallel Modal sandboxes (a one-hour podcast in about 4 minutes), frame comments, script cuts and an @agent task queue",
+      "summary": "Deploy a hosted video review and editing app: upload cameras, mics and screen recordings, word-by-word transcripts, an agent-written edit document rendered in parallel sandboxes, frame comments, script cuts and an @agent task queue, on your own Cloudflare account",
       "thumbnails": {
         "light": "thumbnails/light.webp",
         "dark": "thumbnails/dark.webp"
@@ -164,7 +164,7 @@
       "name": "ai-seo-tool",
       "version": "0.1.0",
       "path": "skills/ai-seo-tool",
-      "summary": "Deploy a hosted SEO app with an MCP server: site and keyword research, SERP link barrier, backlinks, AI mentions, keyword lists, keyword and link gap, daily rank tracker, Search Console + GA4 from the warehouse, site audit with Lighthouse, AI visibility, and a local rank grid, on DataForSEO and Serper through Graphed Tools",
+      "summary": "Deploy a hosted SEO app with an MCP server: site and keyword research, SERP link barrier, backlinks, AI mentions, keyword lists, keyword and link gap, daily rank tracker, Search Console + GA4 from Google's own APIs, site audit with Lighthouse, AI visibility, and a local rank grid, every lookup with a backup and a price in dollars",
       "thumbnails": {
         "light": "thumbnails/light.webp",
         "dark": "thumbnails/dark.webp"
@@ -174,7 +174,7 @@
       "name": "ai-marketing-agent",
       "version": "0.1.0",
       "path": "skills/ai-marketing-agent",
-      "summary": "Deploy an AI teammate into a Slack workspace with the handle @graphed: mention it or DM it and it runs Claude Code in a Modal sandbox through Graphed Tools with the full graphed CLI, shows each step in plain English, answers in the thread with files and native Slack cards (tables, charts, buttons via json-render and the Chat SDK), keeps a shared memory in project storage, and shows the credits each request used",
+      "summary": "Deploy an AI teammate into a Slack workspace on Cloudflare: mention it or DM it and it runs Claude Code in a private sandbox with about 40 marketing tools (search, companies, people, keywords, backlinks, AI answers, Search Console, GA4, images, transcripts) through Monid, shows each step in plain English, answers in the thread with files and native Slack cards (tables, charts, buttons), keeps a shared memory, and stops at a dollar limit per request and per day",
       "thumbnails": {
         "light": "thumbnails/light.webp",
         "dark": "thumbnails/dark.webp"
@@ -184,7 +184,7 @@
       "name": "ai-search",
       "version": "0.2.0",
       "path": "skills/ai-search",
-      "summary": "Deploy a hosted AI search tracker with an MCP server: buyer prompts from 'best X for Y' searches with volume asked on ChatGPT, Google AI Overview, AI Mode, Gemini, Copilot (cloro through Graphed Tools), Perplexity and Claude; mentions, position, sentiment, cited pages and wrong claims per answer; GA4 + Search Console from the warehouse joined per page; opt-in schedules held to a daily credit limit",
+      "summary": "Deploy a hosted AI search tracker with an MCP server on Cloudflare: buyer prompts from 'best X for Y' searches with volume asked on ChatGPT, Google AI Overview, AI Mode, Gemini, Copilot, Perplexity and Claude; mentions, position, sentiment, cited pages and wrong claims per answer; GA4 + Search Console straight from Google joined per page; opt-in schedules held to a daily limit in dollars",
       "thumbnails": {
         "light": "thumbnails/light.webp",
         "dark": "thumbnails/dark.webp"

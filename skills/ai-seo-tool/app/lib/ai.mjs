@@ -1,16 +1,14 @@
-// AI visibility: buyer prompts × engines × runs. Engines with web search through the Graphed
-// OpenRouter proxy, plus Google AI Overviews from the DataForSEO SERP.
+// AI visibility: buyer prompts × engines × runs. ChatGPT, Perplexity and Gemini are read from their public apps, Claude is
+// asked with its own web search, and Google's AI Overview comes from the results page. Each has a backup.
+import { ASSISTANTS, askAssistant } from "@app/client/seo";
 import { q, one, pool } from "./db.mjs";
-import { chat, chatJson, call, dfsResult, lanes } from "./tools.mjs";
-import { cleanDomain, langOf } from "./seo.mjs";
+import { find, fresh, lanes, write } from "./tools.mjs";
+import { cleanDomain, marketOf } from "./seo.mjs";
 
-export const ENGINES = [
-  { id: "chatgpt", name: "ChatGPT", model: "openai/gpt-5-mini:online", max_tokens: 3000 },
-  { id: "perplexity", name: "Perplexity", model: "perplexity/sonar", max_tokens: 1200 },
-  { id: "gemini", name: "Gemini", model: "google/gemini-2.5-flash:online", max_tokens: 1500 },
-  { id: "claude", name: "Claude", model: "anthropic/claude-haiku-4.5:online", max_tokens: 1500 },
-  { id: "aio", name: "Google AI Overview", model: null },
-];
+// { id, name, usd }: `usd` is about what one answer costs.
+export const ENGINES = ASSISTANTS.filter((a) => ["chatgpt", "perplexity", "gemini", "claude", "aio"].includes(a.id));
+/** Dollars for one prompt: every chosen engine × runs, the AI Overview once. */
+export const promptCost = ({ engines, runs = 3 }) => ENGINES.filter((e) => !engines || engines.includes(e.id)).reduce((s, e) => s + e.usd * (e.id === "aio" ? 1 : runs), 0);
 
 const hostOf = (u) => { try { return new URL(u).hostname.replace(/^www\./, ""); } catch { return ""; } };
 const brandName = (d) => cleanDomain(d).split(".")[0];
@@ -39,14 +37,14 @@ export function analyze(p, text, citations) {
 }
 
 export async function suggestPrompts(p, extra, ctx) {
-  const j = await chatJson([{ role: "user", content:
+  const j = await write(ctx, "prompt ideas",
 `Write 15 questions a real buyer would type into ChatGPT or Perplexity while choosing a product like the one this business sells.
 Business: ${p.domain}
 About: ${p.about || "(infer from the domain)"}
 Competitors: ${(p.competitors || []).join(", ") || "(unknown)"}
 ${extra ? `Keywords they want to win: ${extra}` : ""}
 Rules: do not name the business or any competitor. Mix "best X for Y", "how do I…", "X vs Y alternatives", and problem-first questions with a real constraint (budget, team size, industry, location).
-Return JSON only: {"prompts":["...", ...]}` }], { ctx });
+Return JSON only: {"prompts":["...", ...]}`, { json: true });
   return (j.prompts || []).map((s) => String(s).trim()).filter(Boolean).slice(0, 25);
 }
 
@@ -61,17 +59,10 @@ export async function runAi(p, input, ctx, jobId, progress = () => {}) {
   const failed = {}, errors = [];
   await lanes(tasks, 6, async ({ pr, e, r }) => {
     try {
-      let text = "", citations = [];
-      if (e.id === "aio") {
-        const s = dfsResult(await call("dataforseo:serp.google.organic.live.advanced", { query: pr.prompt, locationCode: p.location || 2840, languageCode: langOf(p.language, p.location), depth: 10 }, { ctx, ttlDays: 3 }));
-        const a = s && (s.items || []).find((i) => i.type === "ai_overview");
-        if (!a) { text = ""; citations = []; }
-        else { text = a.markdown || (a.items || []).map((x) => x.text || "").join("\n"); citations = (a.references || []).map((x) => x.url).filter(Boolean); }
-      } else {
-        const out = await chat(e.model, [{ role: "user", content: pr.prompt }], { ctx, max_tokens: e.max_tokens });
-        text = out.text;
-        citations = out.citations.length ? out.citations : [...new Set((text.match(/https?:\/\/[^\s)\]"'>]+/g) || []))];
-      }
+      const routes = askAssistant(e.id, pr.prompt, marketOf({ loc: p.location, lang: p.language }));
+      const out = e.id === "aio" ? await find(ctx, "ai overview", routes, { ttlDays: 3 }) : await fresh(ctx, `answer: ${e.name}`, routes, `${pr.id}-${e.id}-${r}`);
+      const text = out?.text || "";
+      const citations = out?.citations?.length ? out.citations.map((c) => c.url) : [...new Set(text.match(/https?:\/\/[^\s)\]"'>]+/g) || [])];
       const a = analyze(p, text, citations);
       ok++;
       await pool.query(`INSERT INTO ai_runs (job_id, prompt_id, engine, run_no, mentioned, position, brands, citations, answer) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,

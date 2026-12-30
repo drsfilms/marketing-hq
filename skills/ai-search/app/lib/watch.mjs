@@ -4,7 +4,7 @@
 //   brand / sov      a new brand the engines started naming, a competitor's share of voice moved 3+ points
 //   competitor_page  a competitor's homepage or pricing page changed (own fetch, text hash)
 // With alerts.rerun on, a model change reruns that engine's prompts and a competitor page change reruns the
-// prompts that name that competitor, both held to the brand's daily credit limit. Then alerts go to Slack / webhook.
+// prompts that name that competitor, both held to the brand's daily limit. Then alerts go to Slack / webhook.
 import { createHash } from "node:crypto";
 import { pool, q, one } from "./db.mjs";
 import { changes } from "./metrics.mjs";
@@ -78,7 +78,7 @@ export async function watch(b, input = {}, ctx = {}, progress = () => {}, enqueu
   }
   await pool.query("UPDATE brands SET watch = $2 WHERE id = $1", [b.id, JSON.stringify({ ...w, models: { ...before, ...models }, pages, at: new Date().toISOString() })]);
 
-  // 4. Reruns (opt-in), always inside the daily credit limit.
+  // 4. Reruns (opt-in), always inside the daily limit.
   const a = b.alerts || {};
   if (a.rerun && enqueue) {
     if (changedEngines.length) out.reruns.push((await enqueue("run", { engines: changedEngines, capped: true, force: true, reason: "model change" }, b.id)).id);

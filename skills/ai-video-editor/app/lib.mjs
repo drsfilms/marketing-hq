@@ -1,34 +1,29 @@
-// Shared by server.mjs and cli.mjs: Postgres schema, storage client, project loading.
-import { readFileSync } from "node:fs";
+// Shared by the server, the workers and the renderer: Postgres schema, stored files, project loading, prompts.
 import http from "node:http";
-import { randomBytes } from "node:crypto";
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import pg from "pg";
-import { S3Client, GetObjectCommand, PutObjectCommand, DeleteObjectCommand, CreateMultipartUploadCommand, UploadPartCommand,
-  ListPartsCommand, CompleteMultipartUploadCommand, AbortMultipartUploadCommand } from "@aws-sdk/client-s3";
-import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
+import * as files from "@app/client/files";
 
 export const db = new pg.Pool({ connectionString: process.env.DATABASE_URL, max: 4 });
-export const s3 = new S3Client({
-  region: "us-west-2", endpoint: process.env.GRAPHED_STORAGE_ENDPOINT, forcePathStyle: true,
-  credentials: { accessKeyId: process.env.GRAPHED_STORAGE_ACCESS_KEY_ID,
-                 secretAccessKey: process.env.GRAPHED_STORAGE_SECRET_ACCESS_KEY },
-});
-export const Bucket = process.env.GRAPHED_STORAGE_BUCKET;
 
-export const signGet = (key) => getSignedUrl(s3, new GetObjectCommand({ Bucket, Key: key }), { expiresIn: 3600 });
 // ---------- size-checked reads for ffmpeg and ffprobe ----------
-// One long GET from storage can stop before the end of the object with no error, and ffmpeg then takes what it got
-// for the whole file (a short transcript, a wrong sync). So ffmpeg never reads a storage link. openVerified()
+// One long read from storage can stop before the end of the file with no error, and ffmpeg then takes what it got
+// for the whole file (a short transcript, a wrong sync). So ffmpeg never reads storage itself. openVerified()
 // gives it a local link. Behind that link every byte range ffmpeg asks for is fetched from storage in pieces of
 // a known size; a piece that stops early is asked for again from the byte where it stopped. When a range cannot be
 // completed, the local connection is cut and failed() returns the error: the caller throws its output away.
-// The object's size comes from storage and must equal `size` (the uploaded size) when that is given.
+// The file's size comes from storage and must equal `size` (the uploaded size) when that is given.
 const waitDrain = (res) => new Promise((ok) => { const done = () => { res.off("drain", done); res.off("close", done); ok(); }; res.on("drain", done); res.on("close", done); });
-export async function openVerified(key, { size, sign = signGet, piece = 8 * 1024 * 1024 } = {}) {
-  const first = await fetch(await sign(key), { headers: { Range: "bytes=0-0" } });
-  const total = Number((first.headers.get("content-range") || "").split("/")[1]);
-  await first.arrayBuffer().catch(() => {});
-  if (!(total > 0)) throw new Error(`storage gave no size for ${key} (HTTP ${first.status})`);
+const readRange = (key, range) => files.open(key, { range });
+/** Bytes of a stored file, or 0 when it is not there. */
+export async function sizeOf(key, read = readRange) {
+  const r = await read(key, "bytes=0-0");
+  await r?.arrayBuffer().catch(() => {});
+  return Number((r?.headers.get("content-range") || "").split("/")[1]) || 0;
+}
+export async function openVerified(key, { size, read = readRange, piece = 8 * 1024 * 1024 } = {}) {
+  const total = await sizeOf(key, read);
+  if (!total) throw new Error(`storage gave no size for ${key}`);
   if (size != null && Number(size) !== total) throw new Error(`${key} is ${total} bytes in storage, ${size} bytes expected`);
   let error = null;
   const server = http.createServer(async (req, res) => {
@@ -42,11 +37,11 @@ export async function openVerified(key, { size, sign = signGet, piece = 8 * 1024
     res.on("close", () => { gone = true; });                 // ffmpeg seeks by dropping the connection and opening a new one
     try {
       while (at <= end && !gone) {
-        const to = Math.min(end, at + piece - 1), before = at, ac = new AbortController(), stop = () => ac.abort();
+        const to = Math.min(end, at + piece - 1), before = at;
         let err = null;
-        res.on("close", stop);
         try {
-          const r = await fetch(await sign(key), { headers: { Range: `bytes=${at}-${to}` }, signal: ac.signal });
+          const r = await read(key, `bytes=${at}-${to}`);
+          if (!r) throw new Error("the file is gone");
           if (r.status !== 206) { await r.arrayBuffer().catch(() => {}); throw new Error(`storage answered HTTP ${r.status} for bytes ${at}-${to}`); }
           for await (const chunk of r.body) {
             const buf = at + chunk.length > to + 1 ? chunk.subarray(0, to + 1 - at) : chunk;
@@ -55,7 +50,6 @@ export async function openVerified(key, { size, sign = signGet, piece = 8 * 1024
             if (at > to || gone) break;
           }
         } catch (e) { err = e; }
-        finally { res.off("close", stop); }
         if (gone) return;
         // the piece stopped early: the next turn asks again from `at`. Six turns with no new byte = give up.
         if (at > before) stuck = 0;
@@ -78,39 +72,65 @@ export async function withVerified(key, opts, fn) {
   finally { v.close(); }
 }
 
-// presigned PUT for a sandbox to upload one render output (one PUT is at most 64 MiB at the gateway)
-export const signPut = (key) => getSignedUrl(s3, new PutObjectCommand({ Bucket, Key: key }), { expiresIn: 3600 });
+export const getText = async (key) => {
+  const data = await files.get(key);
+  if (!data) throw new Error(`no such file: ${key}`);
+  return data.toString("utf8");
+};
 
-// Browser multipart upload (same as hd-recorder): the server opens the upload and signs each part,
-// the browser PUTs parts straight to storage, the server reads the ETags back with ListParts and completes.
-export const PART_SIZE = 16 * 1024 * 1024;   // gateway takes up to 64 MiB per part; S3 minimum is 5 MiB
-export async function createMultipart(key, contentType) {
-  return (await s3.send(new CreateMultipartUploadCommand({ Bucket, Key: key, ContentType: contentType || "application/octet-stream" }))).UploadId;
+// ---------- links that need no login ----------
+// A coding agent's curl and the upload script get links that work for one file and one hour. They live under /agent/,
+// which is open, so the signature is what lets a request in. The key is made once and kept in the database.
+let linkKey;
+const signature = async (path, exp) => {
+  linkKey ||= (await db.query(`select value from settings where key = 'link_key'`)).rows[0].value;
+  return createHmac("sha256", linkKey).update(`${path}\n${exp}`).digest("base64url");
+};
+export async function signLink(path, seconds = 3600) {
+  const exp = Math.floor(Date.now() / 1000) + seconds;
+  return `${SITE}${path}?exp=${exp}&sig=${await signature(path, exp)}`;
 }
-export const signPart = (key, uploadId, n) =>
-  getSignedUrl(s3, new UploadPartCommand({ Bucket, Key: key, UploadId: uploadId, PartNumber: n }), { expiresIn: 3600 });
-export async function listParts(key, uploadId) {
-  const parts = []; let marker;
-  do {
-    const r = await s3.send(new ListPartsCommand({ Bucket, Key: key, UploadId: uploadId, PartNumberMarker: marker }));
-    for (const p of r.Parts ?? []) parts.push({ PartNumber: p.PartNumber, ETag: p.ETag, Size: p.Size });
-    marker = r.IsTruncated ? r.NextPartNumberMarker : undefined;
-  } while (marker);
-  return parts.sort((a, b) => a.PartNumber - b.PartNumber);
+export async function linkIsGood(path, params) {
+  const exp = Number(params.get("exp")), given = Buffer.from(params.get("sig") || ""), right = Buffer.from(await signature(path, exp));
+  return exp > Date.now() / 1000 && given.length === right.length && timingSafeEqual(given, right);
 }
-export async function completeMultipart(key, uploadId) {
-  const parts = await listParts(key, uploadId);
-  if (!parts.length) throw new Error("no parts uploaded");
-  await s3.send(new CompleteMultipartUploadCommand({ Bucket, Key: key, UploadId: uploadId,
-    MultipartUpload: { Parts: parts.map(({ PartNumber, ETag }) => ({ PartNumber, ETag })) } }));
-  return parts.reduce((n, p) => n + (p.Size || 0), 0);
+
+// ---------- uploads ----------
+// Source files are far larger than one request may be, so they come in parts of 16 MiB (files.PART). Each part that has
+// arrived is a row in source_parts: that list joins the file, and tells a script that starts again what is left.
+export const PART_SIZE = files.PART;
+export async function startSource(slug, { file_name, size, label, content_type }) {
+  const bytes = Number(size), name = String(file_name || "").slice(0, 200);
+  if (!name || !(bytes > 0)) throw new Error("file_name and size required");
+  const { rows: [row] } = await db.query(`insert into sources (project, label, file_name, content_type, size, key) values ($1,$2,$3,$4,$5,'') returning id, label`,
+    [slug, (label?.trim() || name.replace(/\.[^.]+$/, "")).slice(0, 120), name, content_type || null, bytes]);
+  const key = `videos/${slug}/sources/${row.id}-${name.replace(/[^\w.-]+/g, "_").slice(-120)}`;
+  try {
+    const upload = await files.startParts(key, content_type || undefined);
+    await db.query(`update sources set key = $2, upload_id = $3 where id = $1`, [row.id, key, upload]);
+  } catch (e) { await db.query(`delete from sources where id = $1`, [row.id]); throw e; }
+  return { id: row.id, label: row.label, part_size: PART_SIZE, parts: Math.ceil(bytes / PART_SIZE) };
 }
-export const abortMultipart = (key, uploadId) => s3.send(new AbortMultipartUploadCommand({ Bucket, Key: key, UploadId: uploadId }));
-export async function getText(key) {
-  const r = await s3.send(new GetObjectCommand({ Bucket, Key: key }));
-  return r.Body.transformToString();
+export const partBytes = (s, n) => Math.min(PART_SIZE, Number(s.size) - (n - 1) * PART_SIZE);
+export async function storePart(s, n, data) {
+  if (s.status !== "uploading") throw new Error("this upload is already finished");
+  if (data.length !== partBytes(s, n)) throw new Error(`part ${n} has ${data.length} bytes, ${partBytes(s, n)} expected`);
+  const p = await files.putPart(s.key, s.upload_id, n, data);
+  await db.query(`insert into source_parts (source, part, etag, size) values ($1,$2,$3,$4) on conflict (source, part) do update set etag = excluded.etag, size = excluded.size`,
+    [s.id, n, p.etag, p.size]);
 }
-export const delObject = (key) => s3.send(new DeleteObjectCommand({ Bucket, Key: key }));
+export const storedParts = async (s) => (await db.query(`select part, etag, size from source_parts where source = $1 order by part`, [s.id])).rows;
+export async function finishSource(s) {
+  const parts = await storedParts(s), bytes = parts.reduce((n, p) => n + p.size, 0);
+  if (bytes !== Number(s.size)) throw new Error(`the upload is not complete: ${bytes} of ${s.size} bytes have arrived`);
+  // a second try after a lost answer finds the file already joined
+  try { await files.joinParts(s.key, s.upload_id, parts); } catch (e) { if (await sizeOf(s.key).catch(() => 0) !== bytes) throw e; }
+  await db.query(`update sources set status = 'ready', upload_id = null where id = $1`, [s.id]);
+  await db.query(`delete from source_parts where source = $1`, [s.id]);
+  return bytes;
+}
+
+export const delObject = (key) => files.remove(key);
 // Delete many keys, 16 at a time. Returns how many delete calls went through.
 export async function delKeys(keys) {
   let removed = 0;
@@ -120,10 +140,14 @@ export async function delKeys(keys) {
 }
 // A source's files: the upload itself (or its unfinished multipart) and the audio the transcription step made from it.
 export const sourceAudioKey = (s) => `videos/${s.project}/sources/${s.id}-audio.mp3`;
+export const partName = (audioKey, n) => audioKey.replace(/\.mp3$/, `-part${n}.mp3`);
+// what a transcription that failed half-way left behind (speech.mjs)
+export const speechLeftovers = (audioKey) => [`${audioKey}.json`, ...Array.from({ length: 12 }, (_, i) => partName(audioKey, i + 1)).flatMap((k) => [k, `${k}.json`])];
 export async function removeSource(s) {
-  try { if (s.status === "uploading" && s.upload_id) await abortMultipart(s.key, s.upload_id); else if (s.key) await delObject(s.key); }
+  try { if (s.status === "uploading" && s.upload_id) await files.dropParts(s.key, s.upload_id); else if (s.key) await delObject(s.key); }
   catch (e) { console.warn(`source ${s.id} storage cleanup: ${e.message}`); }
   await delObject(sourceAudioKey(s)).catch(() => {});
+  if (s.tx_status === "failed") await delKeys(speechLeftovers(sourceAudioKey(s)));
   await db.query(`delete from sources where id = $1`, [s.id]);
 }
 
@@ -198,12 +222,16 @@ export async function migrate() {
     upload_id text,                     -- set while uploading
     status text not null default 'uploading',   -- uploading | ready
     created_at timestamptz not null default now())`);
+  await db.query(`create table if not exists source_parts (
+    source integer not null references sources(id) on delete cascade, part integer not null, etag text not null, size integer not null,
+    primary key (source, part))`);
   await db.query(`create index if not exists sources_project on sources(project, id)`);
   // per-source transcript: one mic per speaker, so every word in a source gets the source label as speaker
   await db.query(`alter table sources add column if not exists tx_status text not null default 'none'`);  // none|queued|working|done|failed|skipped
   await db.query(`alter table sources add column if not exists tx_error text`);
   await db.query(`alter table sources add column if not exists tx_words integer`);
   await db.query(`alter table sources add column if not exists transcript jsonb`);
+  await db.query(`alter table sources add column if not exists tx_usd real`);
   // agent access: one bearer token per project for /agent/* (REST + MCP)
   await db.query(`alter table projects add column if not exists agent_token text unique`);
   // "@agent ..." comments become tasks an agent claims, works and answers
@@ -251,12 +279,24 @@ export async function migrate() {
     project text not null references projects(slug) on delete cascade,
     ref text not null, status text not null default 'queued', error text, attempts integer not null default 0,
     created_at timestamptz not null default now(), started_at timestamptz, finished_at timestamptz)`);
-  // the app's own public URL, learned from the first page request (setSite) and kept for the CLI and the workers
+  // the app's own public URL, learned from the first page request (setSite) and kept for the workers
   await db.query(`create table if not exists settings (key text primary key, value text)`);
+  await db.query(`insert into settings (key, value) values ('link_key', $1) on conflict (key) do nothing`, [randomBytes(32).toString("base64url")]);
+  // the language people speak in a project's recordings: two letters, or null to have it detected
+  await db.query(`alter table projects add column if not exists language text`);
+  // what was spent, kept when a project is deleted. kind: transcript (real price) | render (worked out from the time)
+  await db.query(`create table if not exists spending (id serial primary key, project text not null, kind text not null, what text, usd real not null,
+    created_at timestamptz not null default now())`);
   if (!process.env.PUBLIC_URL) SITE = (await db.query(`select value from settings where key = 'site'`)).rows[0]?.value || SITE;
 }
 
-// Every storage key the database knows for a project (project storage has no list call): the files of each
+export const spent = (project, kind, what, usd) => (usd > 0 ? db.query(`insert into spending (project, kind, what, usd) values ($1,$2,$3,$4)`, [project, kind, what, usd]) : null);
+export async function spending(days = 30) {
+  const { rows } = await db.query(`select project, kind, count(*)::int as n, sum(usd)::float as usd from spending where created_at > now() - make_interval(days => $1) group by 1, 2 order by 4 desc`, [days]);
+  return { days, usd: rows.reduce((t, r) => t + r.usd, 0), rows };
+}
+
+// Every storage key the database knows for a project (storage has no list call): the files of each
 // imported version, every rendered chunk, and the project-level files. Call it before the rows are deleted.
 // Sources and the audio made from them go one by one (removeSource).
 export async function projectKeys(p) {
@@ -267,7 +307,8 @@ export async function projectKeys(p) {
   for (const v of new Set([p.version, ...imported])) {
     if (!/^[\w.-]{1,20}$/.test(v || "")) continue;
     const vp = `${base}${v}/`;
-    keys.add(vp + "meta.json"); keys.add(vp + "transcript.json");
+    for (const f of ["meta.json", "transcript.json", "audio.mp3", "speech.mp3"]) keys.add(vp + f);
+    if ((await db.query(`select 1 from jobs where project = $1 and kind = 'version_tx' and status = 'failed' limit 1`, [p.slug])).rowCount) speechLeftovers(vp + "speech.mp3").forEach((k) => keys.add(k));
     try { hls(vp + "hls/", await getText(vp + "hls/index.m3u8")); } catch { /* this version has no files of its own */ }
   }
   for (const c of (await db.query(`select key, playlist from chunk_cache where project = $1`, [p.slug])).rows)
@@ -293,7 +334,7 @@ export async function upsertProject(p) {
 }
 
 
-// ---------- edit notes (server export + cli.mjs notes) ----------
+// ---------- edit notes (the page's export and the agent's get_notes) ----------
 export const tc = (ms) => {
   const s = Math.floor(ms / 1000), f = Math.floor((ms % 1000) / (1000 / 30));
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}:${String(f).padStart(2, "0")}`;
@@ -330,9 +371,9 @@ export async function exportList(p, fmt) {   // p needs slug, title, version, W 
 
 // ---------- prompts a person copies into a coding agent (Claude Code, Cursor) ----------
 // The app's public URL: PUBLIC_URL when set, else learned from the first trusted request and kept in the
-// settings table, so the CLI and the workers know it too.
+// settings table, so the workers know it too.
 export let SITE = (process.env.PUBLIC_URL || "").replace(/\/$/, "");
-// Set once, from a request that is already trusted (a page behind the Graphed login, or an agent call with a
+// Set once, from a request that is already trusted (a page behind the login, or an agent call with a
 // valid token): a later request with another Host header cannot move it. PUBLIC_URL overrides it.
 export function setSite(req) {
   if (process.env.PUBLIC_URL || SITE) return;
@@ -342,64 +383,37 @@ export function setSite(req) {
   SITE = origin;
   db.query(`insert into settings (key, value) values ('site', $1) on conflict (key) do update set value = excluded.value`, [origin]).catch(() => {});
 }
-// This Graphed project's slug (graphed.yaml), for the commands the prompts print.
-export const PROJECT_SLUG = (() => {
-  try { return readFileSync(new URL("./graphed.yaml", import.meta.url), "utf8").match(/^slug:\s*(\S+)/m)?.[1] || "ai-video-editor"; }
-  catch { return "ai-video-editor"; }
-})();
 const gb = (n) => n >= 1e9 ? `${(n / 1e9).toFixed(2)} GB` : `${Math.max(1, Math.round(n / 1e6))} MB`;
 
-// Same setup block in every prompt.
-const SETUP = `Setup (check once before you start; install only what is missing):
-- Graphed CLI: \`graphed --version\`. If missing: \`npm i -g @graphed-inc/cli\` then \`graphed login\`.
-  Then \`graphed skills sync\`: it installs the Graphed skills, with /graphed:ai-video-editor (the runbook for this app).
-- ffmpeg: \`ffmpeg -version\` (macOS: \`brew install ffmpeg\`). You need it to measure files and to publish a finished MP4.
-- Motion graphics are optional and are made on this machine: /graphed:tesseract-motion.
-`;
-
-export function newVideoPrompt() {
-  return `Add a finished video to the AI Video Editor (the review app for our video edits): ${SITE}
-
-Read the guide first: ${SITE}/AGENTS.md (Graphed login), or the /graphed:ai-video-editor skill.
-
-${SETUP}
-Then:
-1. Ask me for the video file path, a title and the speaker names if I did not give them.
-2. From the app's folder (apps/${PROJECT_SLUG}, where scripts/ is), run (pick a short lowercase slug from the title):
-   node scripts/add-video.mjs <video.mp4> --slug <slug> --title "<title>" --speakers "<Name 1>,<Name 2>" --site ${SITE}
-   It makes an HLS stream with ffmpeg, uploads it to Graphed project storage, transcribes it with
-   Graphed transcription (about 0.14 credits per second of audio: tell me the cost first) and adds the project.
-   It starts private. Add --no-transcript to skip the transcript. A re-run continues where it stopped.
-3. Give me the review link: ${SITE}/p/<slug>/
-
-To edit raw files (cameras, mics, screen recordings) with the agent, make a New project in the app, upload the
-files there and use that project's Copy for agent prompt.
-`;
-}
+// What a transcript costs and may cost. The first price is what the cheapest service asks for an hour (2026-12-29), the
+// limit leaves room for the backups. See speech.mjs.
+export const HOUR_USD = (language) => (language === "en" ? 0.10 : 0.06);
+export const spendingLimit = (usd) => Math.ceil((usd * 2 + 0.25) * 100) / 100;
 
 export async function projectPrompt(slug) {
-  const p = (await db.query(`select slug, title, version, playlist is not null as has_edit from projects where slug = $1`, [slug])).rows[0];
+  const p = (await db.query(`select slug, title, version, language, playlist is not null as has_edit from projects where slug = $1`, [slug])).rows[0];
   if (!p) throw new Error("no such project");
   const src = (await db.query(`select id, label, file_name, size, tx_status from sources where project = $1 and status = 'ready' order by id`, [slug])).rows;
   const notes = (await db.query(`select count(*)::int as n from comments where asset = $1 and parent_id is null and not resolved`, [slug])).rows[0].n;
   const tasks = (await db.query(`select count(*)::int as n from agent_tasks where project = $1 and status = 'queued'`, [slug])).rows[0].n;
-  let token = (await db.query(`select agent_token from projects where slug = $1`, [slug])).rows[0].agent_token;
-  if (!token) {
-    const { newAgentToken } = await import("./agent.mjs");
-    token = newAgentToken();
-    await db.query(`update projects set agent_token = $2 where slug = $1 and agent_token is null`, [slug, token]);
-    token = (await db.query(`select agent_token from projects where slug = $1`, [slug])).rows[0].agent_token;
-  }
+  const { agentToken } = await import("./agent.mjs");
+  const token = await agentToken(slug);
   const next = p.has_edit ? Number(String(p.version).replace(/\D/g, "") || 1) + 1 : 1;
+  const price = `about $${HOUR_USD(p.language).toFixed(2)} for an hour of sound, up to $0.22 when a backup service has to do it`;
   return `Help me edit the video project "${p.title}" in the AI Video Editor (our review app).
 
 Read the guide first: the get_guide tool (MCP), or GET ${SITE}/agent/guide with the token below. It has the rules,
-every tool and the step-by-step workflows. The /graphed:ai-video-editor skill is the runbook for the whole job.
+every tool and the step-by-step workflows. The ai-video-editor skill is the runbook for the whole job.
 Project slug: ${p.slug}
-Review page (Graphed login): ${SITE}/p/${p.slug}/
+Review page (private): ${SITE}/p/${p.slug}/
 Review video: ${p.has_edit ? `${p.version} is up` : "none yet"}${notes ? `, ${notes} open comments` : ""}
 
-${SETUP}
+Setup (check once; install only what is missing):
+- Node 22 and ffmpeg: \`node --version\`, \`ffmpeg -version\` (macOS: \`brew install node ffmpeg\`). You need them to measure
+  and upload files.
+- Two upload scripts: curl -fsSO ${SITE}/agent/scripts/upload-sources.mjs -fsSO ${SITE}/agent/scripts/add-video.mjs
+- Motion graphics are optional and are made on this machine, for example with the tesseract-motion skill.
+
 Agent access (this project only; keep the token private):
   Token: ${token}
   MCP for Claude Code (run once):
@@ -411,13 +425,13 @@ Agent access (this project only; keep the token private):
 
 Source files${src.length ? "" : ": none uploaded yet"}${src.length ? ` (each is transcribed on upload; one file = one speaker, so
 get_transcript {"sources": true} gives clean speaker labels):\n` + src.map((s) => `- #${s.id} ${s.label}: ${s.file_name}, ${gb(Number(s.size))}, transcript ${s.tx_status}`).join("\n") : ""}
-Upload more from this machine (scripts/ is in the app folder, apps/${PROJECT_SLUG}). Transcription starts on upload
-and costs about 0.144 credits per second of audio: tell me the cost and wait for my yes first.
-  AVE_TOKEN=${token} node scripts/upload-sources.mjs --site ${SITE} "<file>=<who or what is on it>"
+Upload more from this machine. The transcript starts by itself after the upload and costs money
+(${price}): tell me the cost and wait for my yes first.
+  AVE_TOKEN=${token} node upload-sources.mjs --site ${SITE} "<file>=<who or what is on it>"
 
 Make the edit in the cloud (guide section 7a): put the sources on one clock (sync_sources for same-room recordings,
-offsets by hand for remote ones), write the clips, save_edit, render, then poll render_status. A one-hour video
-renders in about 4 minutes, and a change renders only its chunks. The new version shows up on the review page.
+offsets by hand for remote ones), write the clips, save_edit, render, then poll render_status. A change renders only the
+chunks it touches. The new version shows up on the review page.
 
 @agent queue${tasks ? ` (${tasks} waiting)` : ""}: reviewers write "@agent ..." on a comment or a script range. The owner can
 also ask for a first cut from the sources (a task with kind first_cut and a brief: follow guide section 7). To work it:
@@ -425,9 +439,9 @@ also ask for a first cut from the sources (a task with kind first_cut and a brie
   what changed (it resolves the comment). Use update_task for progress lines. To keep watching, run in Claude Code:
   /loop 15m work the @agent queue for video project ${p.slug}
 
-Motion graphics are not in the cloud edit. Make those on this machine, then publish the finished MP4 as a version:
-  node scripts/add-video.mjs <edit.mp4> --slug ${p.slug} --version v${next} --site ${SITE} \\
-    --token ${token} --changes "<what changed in this cut>"
-That path transcribes the MP4 again (about 0.14 credits per second): ask me before you run it.
+A video made somewhere else (motion graphics, a finished cut) becomes a version with:
+  AVE_TOKEN=${token} node add-video.mjs <edit.mp4> --site ${SITE} --version v${next} \\
+    --speakers "<Name 1>,<Name 2>" --changes "<what changed in this cut>"
+That transcribes the finished video (the same price): ask me before you run it, or add --no-transcript.
 `;
 }

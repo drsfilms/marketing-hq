@@ -10,6 +10,7 @@
 // Seen for real: anyapi, Anymail Finder's finder, Hunter, Apollo match, LiteScrape's reader, DataForSEO, ScrapeCreators.
 // The other answers are read by the names in their documentation, with room for small differences.
 
+import { download, linkIn } from "./files.js";
 import { nothing } from "./index.js";
 
 const get = (o, path) => path.split(".").reduce((x, k) => x?.[k], o);
@@ -50,6 +51,12 @@ const day = (v) => {
   return Number.isNaN(d.getTime()) ? undefined : d.toISOString().slice(0, 10);
 };
 const has = (o) => Object.values(o).some(Boolean);
+// DataForSEO sometimes gives Google's own redirect in place of a result's address. Those rows are of no use.
+const direct = (rows) => {
+  const ok = rows.filter((r) => !/^https?:\/\/(www\.)?google\.[a-z.]+\/(goto|url)\b/.test(r.url));
+  if (rows.length && !ok.length) throw new Error("answered with redirect links only");
+  return ok;
+};
 
 // ---------------------------------------------------------------- web
 
@@ -66,7 +73,7 @@ export function webSearch({ q, num: n = 10, country = "us", language = "en" }) {
   const pages = Math.max(1, Math.ceil(n / 10));
   const row = (r, i) => ({ title: r.title, url: first(r, "url", "link"), snippet: first(r, "description", "snippet"), domain: domainOf(first(r, "url", "link")), position: first(r, "rank_group", "rank", "position") || i + 1 });
   return [
-    { provider: "dataforseo", endpoint: "/serp/google-organic", body: { keyword: q, location_code: seo(country), language_code: language, depth: pages * 10 }, maxCost: cost(0.002 * pages), pick: (o) => list(serp(o, "organic"), row, "url").slice(0, n) },
+    { provider: "dataforseo", endpoint: "/serp/google-organic", body: { keyword: q, location_code: seo(country), language_code: language, depth: pages * 10 }, maxCost: cost(0.002 * pages), pick: (o) => direct(list(serp(o, "organic"), row, "url")).slice(0, n) },
     { provider: "crawl4ai", endpoint: "/web/serp", body: { q, num: pages * 10, country, language }, maxCost: cost(0.00043 * pages), pick: (o) => list(first(o, "rows", "results", "organic") || o?.rows, row, "url").slice(0, n) },
   ];
 }
@@ -76,7 +83,7 @@ export function news({ q, num: n = 10, country = "us", language = "en" }) {
   const pages = Math.max(1, Math.ceil(n / 10));
   const row = (r) => ({ title: r.title, url: first(r, "url", "link"), source: first(r, "source.name", "source", "domain"), date: first(r, "timestamp", "time", "published_at", "published", "date"), snippet: first(r, "snippet", "summary", "description") });
   return [
-    { provider: "dataforseo", endpoint: "/serp/google-news", body: { keyword: q, location_code: seo(country), language_code: language, depth: pages * 10 }, maxCost: cost(0.002 * pages), pick: (o) => list(serp(o), row, "url").slice(0, n) },
+    { provider: "dataforseo", endpoint: "/serp/google-news", body: { keyword: q, location_code: seo(country), language_code: language, depth: pages * 10 }, maxCost: cost(0.002 * pages), pick: (o) => direct(list(serp(o), row, "url")).slice(0, n) },
     { provider: "crawl4ai", endpoint: "/google/news", body: { query: q, limit: n, lang: language, country: country.toUpperCase() }, maxCost: cost(0.00012), pick: (o) => list(o?.rows, row, "url").slice(0, n) },
     { provider: "litescrape", endpoint: "/google/news", query: { q, hl: language, gl: country, limit: n }, maxCost: cost(0.00015), pick: (o) => list(first(o, "articles", "news_results") || o?.articles, row, "url").slice(0, n) },
   ];
@@ -614,4 +621,70 @@ export function findPhone(p) {
     }),
     by && { provider: "anyapi", endpoint: "/mobile_phone.ai_ark", body: { ...by, max_cost_usd: 0.084 }, maxCost: cost(0.084), pick: (o) => (o?.found === false ? null : o?.data ? (first(o.data, "phone", "phones.0") ? { phone: first(o.data, "phone", "phones.0") } : null) : unreadable(o, "data")) },
   ].filter(Boolean);
+}
+
+// ---------------------------------------------------------------- speech
+const OPUS_LANGUAGES = ["en", "de", "es", "fr", "id", "it", "ja", "ko", "pt", "ru", "zh"];
+
+// Fish Audio times every word but leaves the punctuation out. It is in the text of the turns, so it is put back.
+function punctuated(words, turns) {
+  const text = (turns || []).map((t) => t.text).join(" "), low = text.toLowerCase();
+  let at = 0;
+  return words.map((w) => {
+    const i = low.indexOf(w.word.toLowerCase(), at);
+    if (i < 0 || i - at > 60) return w;
+    at = i + w.word.length;
+    const mark = /^[^\s\p{L}\p{N}[<]+/u.exec(text.slice(at))?.[0] || "";
+    at += mark.length;
+    return { ...w, word: w.word + mark };
+  });
+}
+
+/**
+ * Speech in a recording, word by word → { words: [{ word, start, end, speaker }], seconds, language }. Times are in
+ * seconds. `url` is a link the providers can fetch (`share()` in @app/client/files makes one), `seconds` the length of
+ * the recording. A quiet recording has no words, which is an answer.
+ *
+ * language   two letters, or left out to have it detected.
+ * speakers   tell the speakers apart. Left out for a recording of one person.
+ * fillers    keep "um", "uh" and false starts, for someone who is going to cut them (English).
+ * Prices of 2026-12-29, for an hour: Fish Audio $0.06 (at most an hour), OpusClip $0.10, ElevenLabs $0.22.
+ */
+export function transcribe({ url, seconds, language, speakers = false, fillers = false }) {
+  const hours = Math.max(seconds, 60) / 3600, minutes = Math.max(1, Math.ceil(seconds / 60));
+  const read = (rows, language) => {
+    const words = rows.filter((w) => !w.type || w.type === "word").map((w) => ({ word: String(first(w, "word", "text") ?? "").trim(), start: num(w.start), end: num(w.end), speaker: first(w, "speaker_id", "speaker") })).filter((w) => w.word);
+    if (words.length && words.every((w) => w.start === undefined)) unreadable(rows[0], "word times");
+    return { words: words.map(clean), seconds, language };
+  };
+  // A long answer comes as a link to a file.
+  const full = async (o) => (!o?.words && linkIn(o) ? JSON.parse((await download(linkIn(o))).toString("utf8")) : o);
+  const fish = seconds <= 3600 && {
+    provider: "fishaudio", endpoint: "/speech-to-text", maxCost: cost(0.06), timeout: 900, // the hold is a whole hour, the bill the real length
+    body: { audio_url: url, ignore_timestamps: false, tag_audio_events: false, ...(language && { language }) },
+    pick: (o) => {
+      if (!Array.isArray(o?.segments)) unreadable(o, "segments");
+      if (!o.segments.length && /[\p{L}\p{N}]/u.test(String(o.text || "").replace(/<\|[^>]*>/g, ""))) throw new Error("answered without word times");
+      const got = read(o.segments, o.language_code || language);
+      const turns = (o.speaker_turns || []).filter((t) => t.speaker);
+      if (speakers) for (const w of got.words) w.speaker = (turns.find((t) => w.start >= t.start - 0.05 && w.start < t.end + 0.05) || turns[0])?.speaker;
+      return { ...got, words: punctuated(got.words, turns) };
+    },
+  };
+  const labels = speakers && seconds <= 900; // OpusClip tells speakers apart in 15 minutes at most
+  const opus = OPUS_LANGUAGES.includes(language) && {
+    provider: "opusclip", endpoint: "/speech-to-text", maxCost: cost(0.1 * hours * (labels ? 1.2 : 1)), timeout: 1800,
+    body: {
+      audio_url: url, model: "opusclip/steno-v1-flash", language, timestamp_granularities: ["word"], expected_duration_minutes: minutes,
+      ...(labels && { diarize: true }), ...(fillers && language === "en" && { keep_fillers: true }),
+    },
+    pick: async (o) => { const all = await full(o); return Array.isArray(all?.words) ? read(all.words, all.language_code || language) : unreadable(all, "words"); },
+  };
+  const eleven = {
+    provider: "elevenlabs", endpoint: "/v1/speech-to-text", maxCost: cost(0.22 * Math.max(hours, minutes / 60)), timeout: 1800,
+    body: { audio_url: url, diarize: speakers, tag_audio_events: false, timestamps_granularity: "word", expected_duration_minutes: minutes, ...(language && { language_code: language }) },
+    pick: async (o) => { const all = await full(o); return Array.isArray(all?.words) ? read(all.words, all.language_code || language) : unreadable(all, "words"); },
+  };
+  const order = speakers && !labels ? [fish, eleven, opus] : fillers && language === "en" ? [opus, fish, eleven] : [fish, opus, eleven];
+  return order.filter(Boolean);
 }

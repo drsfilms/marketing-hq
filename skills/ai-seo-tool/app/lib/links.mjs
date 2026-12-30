@@ -1,11 +1,12 @@
-// Backlinks explorer + link gap on the DataForSEO backlinks endpoints in Graphed Tools.
-import { call, dfsResult, lanes } from "./tools.mjs";
+// Backlinks explorer + link gap.
+import * as seo from "@app/client/seo";
+import { lanes, maybe } from "./tools.mjs";
 import { cleanDomain, backlinkSummary } from "./seo.mjs";
 
 const day = (s) => (s ? String(s).slice(0, 10) : null);
 const monthsAgo = (n) => { const d = new Date(); d.setUTCMonth(d.getUTCMonth() - n); return d.toISOString().slice(0, 10); };
-const items = (r) => ((dfsResult(r) || {}).items) || [];
-const total = (r) => (dfsResult(r) || {}).total_count ?? null;
+const items = (r) => (r || {}).items || [];
+const total = (r) => (r || {}).total_count ?? null;
 
 // One domain: backlinks, referring domains, anchors, top linked pages, history, new / lost per month.
 export async function linksReport(input, ctx, progress = () => {}) {
@@ -13,29 +14,26 @@ export async function linksReport(input, ctx, progress = () => {}) {
   if (!domain.includes(".")) throw new Error("enter a domain, like example.com");
   const limit = Math.min(Number(input.limit) || 1000, 5000);
   const comps = [...new Set((input.competitors || []).map(cleanDomain).filter((d) => d && d !== domain))].slice(0, 4);
-  const filters = input.dofollow ? ["dofollow", "=", true] : undefined;
-  const mode = input.allLinks ? "as_is" : "one_per_domain";
   progress("backlinks, referring domains, anchors, pages, history");
-  const safe = (p) => p.catch((e) => { console.error("links", e.message); return null; });
   const [sum, bl, rd, an, pg, hist, nl] = await Promise.all([
-    safe(call("dataforseo:backlinks.summary.live", { target: domain }, { ctx })),
-    safe(call("dataforseo:backlinks.backlinks.live", { target: domain, limit, mode, order_by: ["rank,desc"], backlinks_status_type: "live", ...(filters ? { filters } : {}) }, { ctx })),
-    safe(call("dataforseo:backlinks.referring_domains.live", { target: domain, limit, order_by: ["rank,desc"] }, { ctx })),
-    safe(call("dataforseo:backlinks.anchors.live", { target: domain, limit: 300, order_by: ["backlinks,desc"] }, { ctx })),
-    safe(call("dataforseo:backlinks.domain_pages_summary.live", { target: domain, limit: 300, order_by: ["referring_domains,desc"] }, { ctx })),
-    safe(call("dataforseo:backlinks.history.live", { target: domain, date_from: monthsAgo(24) }, { ctx })),
-    safe(call("dataforseo:backlinks.timeseries_new_lost_summary.live", { target: domain, date_from: monthsAgo(12), date_to: new Date().toISOString().slice(0, 10), group_range: "month" }, { ctx })),
+    maybe(ctx, "backlink summary", seo.backlinkSummary(domain)),
+    maybe(ctx, "backlinks", seo.backlinks({ target: domain, limit, dofollow: !!input.dofollow, all: !!input.allLinks })),
+    maybe(ctx, "referring domains", seo.referringDomains({ target: domain, limit })),
+    maybe(ctx, "anchors", seo.anchors({ target: domain, limit: 300 })),
+    maybe(ctx, "linked pages", seo.linkedPages({ target: domain, limit: 300 })),
+    maybe(ctx, "backlink history", seo.backlinkHistory({ target: domain, since: monthsAgo(24) })),
+    maybe(ctx, "new and lost links", seo.newAndLost({ target: domain, since: monthsAgo(12) })),
   ]);
   if (!bl && !rd) throw new Error("backlink data is not available for this domain");
   const compare = [];
   if (comps.length) {
     progress(`comparing with ${comps.length} competitors`);
-    await lanes(comps, 4, async (d) => { compare.push(backlinkSummary(dfsResult(await safe(call("dataforseo:backlinks.summary.live", { target: d }, { ctx })))) || { target: d }); });
+    await lanes(comps, 4, async (d) => { compare.push(backlinkSummary(await maybe(ctx, "backlink summary", seo.backlinkSummary(d))) || { target: d }); });
     compare.sort((a, b) => comps.indexOf(cleanDomain(a.target)) - comps.indexOf(cleanDomain(b.target)));
   }
-  const summary = backlinkSummary(dfsResult(sum));
+  const summary = backlinkSummary(sum);
   return {
-    domain, summary, compare: summary ? [summary, ...compare] : compare,
+    domain, partial: [bl, rd, an, pg, sum].map((r) => r?.partial).find(Boolean), summary, compare: summary ? [summary, ...compare] : compare,
     totals: { backlinks: total(bl), referringDomains: total(rd), anchors: total(an), pages: total(pg) },
     backlinks: items(bl).map((b) => ({
       from: b.url_from, domainFrom: String(b.domain_from || "").replace(/^www\./, ""), title: b.page_from_title || "", to: b.url_to, anchor: b.anchor || b.alt || "",
@@ -62,10 +60,10 @@ export async function linkGapReport(input, ctx, progress = () => {}) {
   progress(`sites that link to ${comps.join(", ")} and not to ${you}`);
   // One call per competitor (sites that link to it and not to you), plus one call for the sites that link to
   // every competitor. DataForSEO's own intersection only returns sites that link to 2 or more targets.
-  const one = (targets, order) => call("dataforseo:backlinks.domain_intersection.live", { targets, exclude_targets: [you], limit, order_by: [order] }, { ctx }).then(dfsResult).catch((e) => { console.error("linkgap", e.message); return null; });
+  const shared = (targets) => maybe(ctx, "link gap", seo.sharedLinks({ targets, except: [you], limit }));
   const [all, ...singles] = await Promise.all([
-    comps.length > 1 ? one(Object.fromEntries(comps.map((d, i) => [String(i + 1), d])), "1.rank,desc") : Promise.resolve(null),
-    ...comps.map((c) => one({ 1: c }, "1.rank,desc")),
+    comps.length > 1 ? shared(comps) : null,
+    ...comps.map((c) => shared([c])),
   ]);
   const map = new Map();
   const add = (v, comp) => {
