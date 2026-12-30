@@ -78,6 +78,7 @@ test("the container never gets the keys", () => {
   assert.deepEqual(Object.keys(env).sort(), ["DATABASE_URL", "HOSTNAME", "NODE_EXTRA_CA_CERTS", "PORT"]);
   assert.match(problems({ slug: "a", port: 1, health: "/h", env: ["MONID_API_KEY"] }).join(), /stays in the Worker/);
   assert.match(problems({ slug: "a", port: 1, health: "/h", vars: { MONID_API_KEY: "m" } }).join(), /is a secret/);
+  assert.match(problems({ slug: "a", port: 1, health: "/h", vars: { DAILY_LIMIT_USD: 1, ON: true } }).join(), /DAILY_LIMIT_USD": "1".*ON": "true"/);
   assert.equal(containerEnv({ DAILY_LIMIT_USD: "3" }, { port: 3000, vars: { DAILY_LIMIT_USD: "3" } }).DAILY_LIMIT_USD, "3");
 });
 

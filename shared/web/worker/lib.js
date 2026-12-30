@@ -190,6 +190,7 @@ export function problems(app) {
     if (app.env?.includes(secret)) out.push(`env: ${secret} stays in the Worker, do not pass it to the container`);
     if (app.vars && secret in app.vars) out.push(`vars: ${secret} is a secret, set it with \`secret\``);
   }
+  for (const [name, value] of Object.entries(app.vars || {})) if (typeof value !== "string") out.push(`vars: ${name} needs quotes, the container only gets texts: "${name}": ${JSON.stringify(String(value))}`);
   for (const name of app.required || []) if (!app.env?.includes(name)) out.push(`required: ${name} is not listed in env`);
   const names = new Set();
   for (const job of app.jobs || []) {

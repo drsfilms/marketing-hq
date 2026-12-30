@@ -55,7 +55,7 @@ themselves. `packages/client` and `.cloudflare` are generated: they are in `.git
 | `sleepMinutes` | idle time before the container stops; 10 by default |
 | `env` | names of secrets and variables the container may see |
 | `required` | the ones in `env` it cannot run without. Until they are set the app says so and does not start |
-| `vars` | values that are not secret. The container sees them too |
+| `vars` | values that are not secret, each in quotes. The container sees them too |
 | `publicPaths` | regular expressions for paths without a login, such as webhooks. The app must check those requests itself |
 | `webhooks` | public paths whose sender waits only a few seconds, such as Slack's: `{"^/slack/events$": 503}`. When the app does not answer in 2.5 s because it is still starting, the sender gets that status and the request goes on. 503 for a sender that tries again (the app must drop repeats), 200 for one that does not |
 | `jobs` | `name`, `command`, `cron` in the job's own `timezone`, `timeoutSeconds`, `retries` |
