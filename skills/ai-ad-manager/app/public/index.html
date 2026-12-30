@@ -1083,6 +1083,7 @@
       }).join("") + "</tr>").join("");
   }
 
+  const homeAmount=(n,currency)=>(currency||"Currency unknown")+" "+Number(n||0).toLocaleString(undefined,{maximumFractionDigits:2});
   async function loadRoi(spend) {
     const box = document.getElementById("roiTiles");
     try {
@@ -1095,31 +1096,31 @@
       document.getElementById("dealsSub").textContent = anyTouch
         ? `Deals with ${roi.channelDetail} in any lead source (detail 1 or first detail 1). Includes deals created (create date), qualified (qualified date) or won/lost (close date) in the selected timeframe.`
         : "Deals whose first touch is this channel. Includes deals created (create date), qualified (qualified date) or won/lost (close date) in the selected timeframe.";
-      const roas = spend>0 ? roi.revenue/spend : null;
-      const cpq = roi.qualifiedDeals>0 ? spend/roi.qualifiedDeals : null;
+      const roas = !roi.currencyWarning && spend>0 ? roi.revenue/spend : null;
+      const cpq = !roi.currencyWarning && roi.qualifiedDeals>0 ? spend/roi.qualifiedDeals : null;
       const tiles = [
-        ["Pipeline created", usd(roi.pipeline), `${int(roi.pipelineDeals)} deals`],
-        ["Qualified pipeline", roi.qualifiedDeals==null?"not set":usd(roi.qualifiedPipeline), roi.qualifiedDeals==null?"Check the HubSpot field":`${int(roi.qualifiedDeals)} deals`],
-        ["Revenue (won)", usd(roi.revenue), `${int(roi.wonDeals)} won`],
+        ["Pipeline created", homeAmount(roi.pipeline,roi.currency), `${int(roi.pipelineDeals)} deals`],
+        ["Qualified pipeline", roi.qualifiedDeals==null?"not set":homeAmount(roi.qualifiedPipeline,roi.currency), roi.qualifiedDeals==null?"Check the HubSpot field":`${int(roi.qualifiedDeals)} deals`],
+        ["Revenue (won)", homeAmount(roi.revenue,roi.currency), `${int(roi.wonDeals)} won`],
         ["Win rate", roi.winRate==null?"—":Math.round(roi.winRate*100)+"%", `${int(roi.wonDeals)}W / ${int(roi.lostDeals)}L`],
-        ["ROAS", roas==null?"—":roas.toFixed(1)+"x", "revenue ÷ spend"],
-        ["Cost / qualified", cpq==null?"—":usd(cpq), "spend ÷ qual deals"],
+        ["ROAS", roas==null?"—":roas.toFixed(1)+"x", roi.currencyWarning || "revenue ÷ spend"],
+        ["Cost / qualified", cpq==null?"—":usd(cpq), roi.currencyWarning || "spend ÷ qual deals"],
       ];
       box.innerHTML = (roi.freshness?.stale ? '<p class="err">HubSpot data is stale. Sync in Settings.</p>' : "")+tiles.map(([l,v,s]) =>
-        `<div class="tile"><div class="label">${l}</div><div class="value">${v}</div><div class="spark">${s}</div></div>`).join("");
+        `<div class="tile"><div class="label">${esc(l)}</div><div class="value">${esc(v)}</div><div class="spark">${esc(s)}</div></div>`).join("");
     } catch (e) { box.innerHTML = `<div class="err">ROI unavailable: ${esc(e.message)}</div>`; }
   }
 
   async function loadDeals() {
     const body = document.getElementById("dealRows");
     try {
-      const { deals,qualifiedAvailable } = await (await fetch(`/api/deals?channel=${state.channel}&range=${state.range}`)).json();
+      const { deals,qualifiedAvailable,currency } = await (await fetch(`/api/deals?channel=${state.channel}&range=${state.range}`)).json();
       const rows = deals || [];
       if (!rows.length) { body.innerHTML = `<tr><td class="l" colspan="9">No deals sourced in this timeframe.</td></tr>`;
         document.getElementById("dealsFoot").textContent = ""; return; }
       body.innerHTML = rows.map(d => `<tr>
         <td class="l">${d.url ? `<a href="${safeUrl(d.url)}" target="_blank" rel="noopener">${esc(d.name)||"(unnamed)"} ↗</a>` : esc(d.name)||"(unnamed)"}</td>
-        <td>${usd(d.amount)}</td>
+        <td>${esc(homeAmount(d.amount,currency))}</td>
         <td class="l">${esc(d.stage)||"—"}</td>
         <td class="l">${esc(d.owner)||"—"}</td>
         <td class="l">${esc(d.leadSourceDetail1)||"—"}</td>
@@ -1128,7 +1129,7 @@
         <td class="l">${esc(d.firstLeadSourceDetail2)||"—"}</td>
         <td class="l">${esc(d.utmContent)||"—"}</td></tr>`).join("");
       // Totals per tile, each on its own date basis — reconciles with the ROI tiles.
-      const sum = (f) => { const r = rows.filter(f); return `${usd(r.reduce((s,d)=>s+(d.amount||0),0))} (${int(r.length)})`; };
+      const sum = (f) => { const r = rows.filter(f); return `${homeAmount(r.reduce((s,d)=>s+(d.amount||0),0),currency)} (${int(r.length)})`; };
       document.getElementById("dealsFoot").textContent =
         `${rows.length} deals · created ${sum(d=>d.inCreated)} · qualified ${qualifiedAvailable?sum(d=>d.inQualified):"not set"} · won ${sum(d=>d.inWon)}`;
     } catch (e) { body.innerHTML = `<tr><td class="l" colspan="9" style="color:#b23">Deals unavailable: ${esc(e.message)}</td></tr>`; }
@@ -1410,11 +1411,11 @@
       <td>${l.id}${l.retry_of?`<div class="sub">retry of #${l.retry_of}</div>`:""}</td><td class="l">${esc((l.package||{}).name||(l.package||{}).newName)||"—"}</td>
       <td class="l"><span class="pill">${esc(l.channel==="google"?"Google":l.channel==="reddit"?"Reddit":"Meta")}</span></td>
       <td class="l">${l.status==="pushed" && histFailed(l).length
-            ? `<span class="pill" style="background:#f5c26b;color:#3a2a00" title="Some items failed. Check the errors.">partial · ${histFailed(l).length} of ${histTargets(l).length} failed</span>`
+            ? `<span class="pill" style="background:#f5c26b;color:#3a2a00" title="Some items failed. Check the errors.">partial · ${histFailed(l).length} of ${l.package.results.length} incomplete</span>`
             : `<span class="pill">${esc(l.status)}</span>`}</td>
       <td class="l">${l.external_id?`<span class="pill">${esc(l.external_id)}</span>`:"—"}${l.error?`<div class="sub err" style="max-width:520px" title="${esc(l.error)}">${esc(l.error.slice(0,120))}${l.error.length>120?"…":""}</div>`:""}</td>
-      <td style="white-space:nowrap">${((l.package||{}).type==="clone_adset" && l.status==="pushed" && l.external_id && /^partial:/.test(l.error||""))
-            ? `<button class="btn" onclick="copyMissing(${l.id})">Copy missing ads</button> `:""}${canRetry(l)
+      <td style="white-space:nowrap">${(["clone_adset","clone_adgroup"].includes(l.package.type) && l.external_id && l.package.results.some(r=>r.state!=="ok"))
+            ? `<button class="btn" ${l.status!=="pushed"?'disabled title="Review the interrupted copy first"':""} onclick="copyMissing(${l.id})">Copy missing ads</button> `:""}${canRetry(l)
             ? `<button class="btn primary" onclick="retryLaunch(${l.id})">Retry</button> `:""}${l.can_delete?`<button class="btn danger" onclick="del(${l.id})">Delete</button>`:""}</td></tr>`).join("");
 
     loadLaunched();
@@ -1432,49 +1433,29 @@
   }
   function histFailed(l){
     const r = Array.isArray((l.package||{}).results) ? l.package.results : [];
-    return r.filter(x => x.ok===false && x.adSetId);
+    return r.filter(x=>["failed","not_sent"].includes(x.state));
   }
   function canRetry(l){
-    return !l.external_id && ["failed","rejected"].includes(l.status);
+    return ["failed","rejected","approved","pushed"].includes(l.status) && histFailed(l).length>0 &&
+      !(l.package.type && l.external_id) && !l.package.results.some(r=>r.state==="unknown");
   }
   async function retryLaunch(id){
     const l = histCache.find(x => String(x.id)===String(id));
     if (!l) return;
     const p = l.package||{};
     const isClone = /^clone_/.test(p.type||"");
-    const targets = histTargets(l), failed = histFailed(l);
-    const failedIds = new Set(failed.map(f => String(f.adSetId)));
-    const errFor = new Map(failed.map(f => [String(f.adSetId), String(f.error||"")]));
-    const pickable = !isClone && targets.length>1;
-    const rows = pickable ? targets.map(t => {
-      const bad = failedIds.has(String(t.adSetId));
-      const pre = failed.length ? bad : true;   // no per-target record → retry them all
-      const e = errFor.get(String(t.adSetId)) || "";
-      // Short tag only (first clause) — the full text is in the row tooltip and the
-      // distinct reasons are summarised above; long strings make every row 3 lines.
-      const tag = e ? e.split(/[.(]/)[0].trim().slice(0,34) : "";
-      return `<label class="ck"${bad&&e?` title="${esc(e)}"`:""}><input type="checkbox" class="retryCk" value="${esc(t.adSetId)}" data-name="${esc(t.adSetName||t.adSetId)}" ${pre?"checked":""}>
-        <span>${esc(t.adSetName||t.adSetId)}${bad
-          ? ` <span class="err" style="padding:0">— failed${tag?`: ${esc(tag)}`:""}</span>`
-          : (failed.length?' <span class="muted">— already pushed, leave unchecked</span>':"")}</span></label>`;
-    }).join("") : "";
-    // Distinct causes, not the raw concatenation — a 6-ad-set failure usually has
-    // only one or two real reasons and each may need a different fix.
-    const reasons = [...new Set(failed.map(f => String(f.error||"").trim()).filter(Boolean))];
-    let why = "";
-    if (reasons.length) {
-      why = `<div class="modal-note warn"><b>Last attempt failed — ${failed.length} of ${targets.length} ad set${targets.length===1?"":"s"}:</b>`
-        + reasons.slice(0,3).map(r=>`<div style="margin-top:5px">• ${esc(r.slice(0,200))}${r.length>200?"…":""}</div>`).join("")
-        + (reasons.length>3?`<div style="margin-top:5px">+ ${reasons.length-3} more</div>`:"") + `</div>`;
-    } else if (l.error) {
-      why = `<div class="modal-note warn"><b>Last attempt failed:</b> ${esc(String(l.error).slice(0,240))}${String(l.error).length>240?"…":""}</div>`;
-    } else if (l.status==="rejected") {
-      why = `<div class="modal-note">This launch was rejected. Retrying puts it back in the queue for approval.</div>`;
-    }
+    const failed=histFailed(l);
+    const targets=isClone ? histTargets(l) : failed;
+    const pickable=!isClone && targets.length>1;
+    const rows=pickable ? targets.map(t=>`<label class="ck"><input type="checkbox" class="retryCk"
+      value="${esc(t.adSetId)}" data-name="${esc(t.adSetName||t.adSetId)}" checked>
+      ${esc(t.adSetName||t.adSetId)} · ${esc(t.error || "Not sent")}</label>`).join("") : "";
+    const why=l.error ? `<div class="modal-note warn">${esc(l.error)}</div>` :
+      `<div class="modal-note">${l.status==="approved"?"The last approval was a dry run.":"The previous launch was rejected."}</div>`;
     const ok = await modalSelect({
       title: `Retry launch #${l.id}${p.name?` · ${esc(p.name)}`:""}`,
       body: `${why}
-             ${pickable ? `<label class="modal-lbl">Ad sets to retry — failed ones are pre-checked so the ads that already landed aren’t duplicated.</label>
+             ${pickable ? `<label class="modal-lbl">Ad sets to retry — only missing targets are listed.</label>
              <div class="cklist">${rows}</div>` : `<div class="modal-note">Re-queues this launch into <b>${esc((targets[0]||{}).adSetName || (targets[0]||{}).adSetId || "its original target")}</b>.</div>`}
              <div class="modal-note">Fix the cause first if it was a real block (e.g. delete dead ads when an ad set hit Meta’s 50-ad cap). This creates a <b>new pending launch</b> — you still approve it before anything spends. Launch #${l.id} stays in history.</div>
              <div class="modal-note">Need different ad sets instead? Push the creative again from the <b>Creative library</b>.</div>`,
@@ -2952,24 +2933,30 @@
       if(d.warning) alert(d.warning);
       const rr=d.result||{};
       if(rr.dryRun) alert("Approved (dry-run) — nothing pushed.");
-      else if(shown.channel==="reddit") alert("Reddit accepted the request.");
-      else if(rr.newAdGroupId!==undefined) alert(`Created PAUSED ad group ${rr.newAdGroupId} with ${(rr.createdAdIds||[]).length} ad(s)${rr.createdKeywordCount?` + ${rr.createdKeywordCount} keyword(s)`:""} copied.\n\nActivate it in Google Ads after you review it.`+(rr.adErrors?`\n\n⚠️ ${rr.adErrors.length} item(s) failed — check the history detail.`:""));
-      else if(rr.createdAdIds!==undefined) alert(`Created PAUSED ad set ${rr.adId} with ${rr.createdAdIds.length} ad(s) copied.\n\nActivate it in Ads Manager after you review it.`+(rr.adErrors?`\n\n⚠️ ${rr.adErrors.length} ad(s) failed to copy:\n\n`+rr.adErrors.map(e=>`• ${e.sourceAdId}: ${e.userTitle||e.error}${e.subcode?` (subcode ${e.subcode})`:""}`).join("\n")+`\n\nThis is saved on the launch — use "Copy missing ads" in history to retry just those.`:""));
-      else alert(rr.adId ? ((paused?"Created PAUSED! Ad id ":"Pushed LIVE! Ad id ")+rr.adId+(paused?" — activate it in the platform when ready.":" — now delivering.")) : "Approved.");
+      else if(shown.channel==="reddit") alert("Reddit accepted the request."+(rr.adId?" Id "+rr.adId:""));
+      else if(rr.createdAdIds) {
+        const container=rr.newAdGroupId?"ad group "+rr.newAdGroupId:"ad set "+rr.adId;
+        const keywords=rr.createdKeywordCount?" · "+rr.createdKeywordCount+" keywords":"";
+        alert("Created PAUSED "+container+keywords+"\nAd ids "+(rr.createdAdIds.join(", ")||"none"));
+      } else {
+        const state=paused || d.launch.package.paused || d.launch.package.type==="clone_ad" ? "PAUSED" : "LIVE";
+        alert("Created "+state+" · Ad id "+d.launch.external_id);
+      }
     }
     loadApprovals();
   }
   // Retry only the ads a partial clone failed to copy (already-present ads are
   // skipped server-side, so this is safe to click more than once).
   async function copyMissing(id){
-    if(!confirm("Copy the ads this clone couldn't copy into its ad set?\n\nAds already there are skipped. New ones land PAUSED.")) return;
+    if(!confirm("Copy the missing items into the existing clone?\n\nAds already there are skipped. New ones land PAUSED.")) return;
     const btn=event&&event.target; if(btn){btn.disabled=true;btn.textContent="⏳ Copying…";}
     try{
       const r=await fetch(`/api/launch/${id}/copy-missing-ads`,{method:"POST"}); const d=await r.json();
       if(!r.ok) alert("Copy failed: "+(d.error||r.statusText));
       else{
         const rr=d.result||{};
-        alert(`Attempted ${rr.attempted} ad(s) · copied ${(rr.createdAdIds||[]).length} · already there ${(rr.alreadyPresent||[]).length}`
+        if (rr.dryRun) return alert("Dry run. No ads were copied.");
+        alert(`Copied ${(rr.createdAdIds||[]).length} ad(s) · already there ${(rr.alreadyPresent||[]).length}`
           +(rr.adErrors?`\n\n⚠️ still failing:\n`+rr.adErrors.map(e=>`• ${e.sourceAdId}: ${e.userTitle||e.error}${e.subcode?` (subcode ${e.subcode})`:""}`).join("\n"):""));
       }
     } finally { loadApprovals(); }

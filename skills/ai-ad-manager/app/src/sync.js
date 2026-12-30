@@ -52,7 +52,7 @@ const watched = ["status","name","effective_status","daily_budget","lifetime_bud
   "approvalStatus","creative","finalUrls","headlines","descriptions","optimization_goal","billing_event"];
 const settings = data => data ? JSON.stringify(watched.map(k => k==="creative" ? data.creative?.id : data[k] ?? null)) : null;
 
-async function replace(source,account,report,start,end,rows,kind) {
+async function replace(source,account,report,start,end,rows,kind,listsComplete=false) {
   const ids = [source,account,report];
   const entries = new Map();
   for (const data of rows) {
@@ -77,21 +77,14 @@ async function replace(source,account,report,start,end,rows,kind) {
         }
       }
     }
-    if (kind !== "delta") await db.query(`WITH incoming AS MATERIALIZED (SELECT day,key FROM ${input})
-      DELETE FROM report_rows r WHERE source=$1 AND account=$2 AND report=$3
-      AND (r.source<>'meta' OR r.report NOT IN ('campaignDays','adDays') OR EXISTS (
-        SELECT FROM report_rows live WHERE live.source=r.source AND live.account=r.account
-        AND live.report=CASE r.report WHEN 'campaignDays' THEN 'campaigns' ELSE 'ads' END
-        AND live.data->>'id'=coalesce(r.data->>'ad_id',r.data->>'campaign_id')
-        AND coalesce(live.data->>'effective_status',live.data->>'status','') NOT IN ('ARCHIVED','DELETED','ADSET_ARCHIVED','CAMPAIGN_ARCHIVED')
-        AND (r.report='campaignDays' OR r.data->>'campaign_id' IS NULL OR EXISTS (
-          SELECT FROM report_rows c WHERE c.source=r.source AND c.account=r.account AND c.report='campaigns'
-            AND c.data->>'id'=r.data->>'campaign_id' AND coalesce(c.data->>'effective_status',c.data->>'status','') NOT IN ('ARCHIVED','DELETED')))
-        AND (r.data->>'adset_id' IS NULL OR EXISTS (SELECT FROM report_rows sets
-          WHERE sets.source=r.source AND sets.account=r.account AND sets.report='adSets'
-            AND sets.data->>'id'=r.data->>'adset_id' AND coalesce(sets.data->>'effective_status',sets.data->>'status','') NOT IN ('ARCHIVED','DELETED','CAMPAIGN_ARCHIVED')))
-      ))
-      AND day BETWEEN $4 AND $5 AND NOT EXISTS (SELECT FROM incoming i WHERE i.day=r.day AND i.key=r.key)`,args);
+    // A missing object can have been archived between the list and insights reads.
+    if (kind !== "delta" && (source!=="meta" || kind!=="daily" || listsComplete)) {
+      const seen = source==="meta" && kind==="daily" ? "AND EXISTS (SELECT FROM incoming WHERE key=r.key)" : "";
+      await db.query(`WITH incoming AS MATERIALIZED (SELECT day,key FROM ${input})
+        DELETE FROM report_rows r WHERE source=$1 AND account=$2 AND report=$3
+        AND day BETWEEN $4 AND $5 ${seen}
+        AND NOT EXISTS (SELECT FROM incoming i WHERE i.day=r.day AND i.key=r.key)`,args);
+    }
     await db.query(`INSERT INTO report_rows SELECT $1,$2,$3,i.day,i.key,i.data FROM ${input}
       WHERE i.day BETWEEN $4 AND $5 ON CONFLICT(source,account,report,day,key)
       DO UPDATE SET data=excluded.data WHERE report_rows.data IS DISTINCT FROM excluded.data`,args);
@@ -167,9 +160,8 @@ function periods(source, report, end, last) {
   return ranges;
 }
 
-async function metaDays(account,level,range,backfill) {
+async function metaDays(account,level,range) {
   const rows=await meta.insights(account,{...range,level});
-  if (!backfill) return rows;
   const archived=await meta.all(account+"/insights",{
     level,time_increment:1,time_range:{since:range.start,until:range.end},limit:500,
     fields:"campaign_id,campaign_name,"+(level==="ad"?"adset_id,ad_id,ad_name,":"")+"date_start,spend,impressions,reach,inline_link_clicks,actions",
@@ -180,7 +172,7 @@ async function metaDays(account,level,range,backfill) {
     (r.actions||[]).map(a=>[a.action_type,Number(a.value)]))})),...rows];
 }
 
-async function pull(source,account,report,end,last) {
+async function pull(source,account,report,end,last,listsComplete) {
   const api = source === "meta" ? meta : Object.hasOwn(inventory,report) ? inventory : google;
   if (state[source].includes(report)) return replace(source,account,report,fixed,fixed,await api[report](account),"state");
   const ranges = periods(source,report,end,last);
@@ -188,9 +180,9 @@ async function pull(source,account,report,end,last) {
     for (let start=from; start<=until; start=shift(start,14)) {
       const range = { start, end: shift(start,13) < until ? shift(start,13) : until };
       const rows = report.startsWith("keyword") ? await keywordMetrics(account,report,range)
-        : source === "meta" ? await metaDays(account,report==="adDays"?"ad":"campaign",range,!last?.first_day || start<last.first_day)
+        : source === "meta" ? await metaDays(account,report==="adDays"?"ad":"campaign",range)
         : report.endsWith("Conversions") ? await conversions(account,report,range) : await api[report](account,range);
-      await replace(source,account,report,start,range.end,rows,"daily");
+      await replace(source,account,report,start,range.end,rows,"daily",listsComplete);
     }
   }
   const start = ranges[0][0];
@@ -234,6 +226,7 @@ async function syncSource(source,mode) {
   }
   const end = today(zone);
   const selected = mode === "ads" ? ["ads"] : mode === "job" ? required(source) : reports[source];
+  const completed=new Set();
   for (const report of selected) {
     const ids = [source,account,report];
     const last = (await pool.query("SELECT last_success,last_full,properties,first_day::text,complete_day::text FROM sync_state WHERE source=$1 AND account=$2 AND report=$3",ids)).rows[0];
@@ -243,7 +236,7 @@ async function syncSource(source,mode) {
       const started = new Date();
       let snapshot, firstDay;
       if (source === "hubspot") snapshot = await crm(account,report,last,started);
-      else firstDay = await pull(source,account,report,end,last);
+      else firstDay = await pull(source,account,report,end,last,state[source].every(name=>completed.has(name)));
       const newest = snapshot || state[source]?.includes(report) ? end :
         (await pool.query("SELECT max(day)::text newest FROM report_rows WHERE source=$1 AND account=$2 AND report=$3",ids)).rows[0].newest;
       await record(`INSERT INTO sync_state(source,account,report,last_success,newest_day,complete_day,last_full,properties,first_day,available)
@@ -251,6 +244,7 @@ async function syncSource(source,mode) {
         last_success=excluded.last_success,last_error=null,newest_day=excluded.newest_day,
         available=excluded.available,first_day=excluded.first_day,complete_day=excluded.complete_day,last_full=excluded.last_full,properties=excluded.properties`,
         [...ids,started,newest,shift(end,-1),snapshot?.full ? started : last?.last_full ?? null,snapshot?.signature ?? null,firstDay ?? null,snapshot?.available ?? null]);
+      completed.add(report);
     } catch (e) {
       if (e.code === "LEASE_LOST") throw e;
       const message = String(e.message || e).slice(0,300);

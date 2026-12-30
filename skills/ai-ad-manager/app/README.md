@@ -53,9 +53,9 @@ settings. `PUT /api/config/:name` merges objects and replaces arrays. It rejects
 `clients/` supply defaults only. A server refreshes within a minute. Jobs refresh at startup. Advanced settings include
 the [UTM registry](docs/utm_naming_convention.md), Google setup plans, dated adjustments, campaign rules and copy.
 
-Set a mapping entry to `null` to remove it. Registered UTM slugs stay fixed. A bad stored setting keeps the last
-valid value, or the template at first boot. Settings and the JSON API show a warning. Writes stay locked until
-the setting is fixed. The health check works without refreshing settings.
+Set a mapping entry to `null` to remove it. Registered UTM slugs stay fixed. Settings and the JSON API name invalid stored fields.
+On save the app merges into the stored value. Only invalid fields fall back to template defaults. Unsupported
+entries drop out. Valid fields survive a restart and the next save. Warnings lock writes until the settings are fixed. The health check works without refreshing settings.
 
 The six-hour sync also updates the PMax and video asset reports. Search jobs skip these reports.
 The first ad sync covers 90 days by default. Set `sources.meta.launch_date` to start Meta reports on the launch
@@ -63,13 +63,18 @@ day, up to 37 months ago. The API also accepts `sources.launch_date`. Moving the
 days at the next sync. Account settings shows the first covered day, including days without impressions.
 The app reads ad reports in periods of up to 14 days. Subsequent syncs read 14 days of
 impression share and 30 days of reports that include conversions. HubSpot gets a full read daily and a 15-minute overlap on incremental reads.
-Each ad report period is replaced in a transaction. Removed rows drop out of that period. Meta also imports archived
-campaigns and ads. It keeps earlier spend when the campaign, ad set or ad leaves the live inventory. Current objects keep a history of changes to watched settings.
+Each ad report period runs in a transaction. Every Meta period includes archived campaigns and ads.
+A missing object keeps its history. An omitted day drops out only if the same period includes the object
+and all object lists succeeded in that sync. Current objects keep a history of changes to watched settings.
 An error marks that report stale while the rest continue. A day follows the ad account's time zone. Year-to-date and
 longer ranges start at the first covered day if it falls inside the range. Spend, deals and revenue use that same
 start. HubSpot uses `amount_in_home_currency` before `amount`. The qualification date defaults to
 `hs_v2_date_entered_qualifiedtobuy`. A missing field shows as “not set”. Reach sums daily campaign reach and can count the same person more than
-once. Use accounts in the same currency for comparisons. The app does no currency conversion.
+once.
+
+Enter the portal’s three-letter home currency in Settings under HubSpot (`sources.hubspot_currency`). The shared
+client has no account details call. HubSpot amounts use this code. The app leaves ROAS and cost per qualified
+deal blank with a reason if either currency is missing or they differ. It does no currency conversion.
 
 | Job | America/New_York | Work |
 | --- | --- | --- |
@@ -88,9 +93,14 @@ Save edits and check the complete package before approving. The card sends `{"ha
 checks file hashes and reuses a Meta video id only for the same key. Google clones use the staged source copy,
 pins and keyword status. Pause and Resume also control a cloned group or ad set.
 
-Reject only a pending launch. Delete only an unsent one. Retry creates a new card for a failed or rejected launch
-without a created object. A revision pauses each old ad after its replacement succeeds. Check the result and history
-for failed pauses or partial copies. Stage a new clone to change its copy.
+Reject only a pending launch. Delete only an unsent one. Retry creates a new approval card for failed or unsent targets.
+It works after a rejection, failure, dry run or partial push. Resolve every unknown first. For an existing cloned
+group or ad set, **Copy missing ads** fills the gaps in place. Stage a new clone to change its copy.
+
+Each target starts as `not_sent` and can become `ok`, `failed` or `unknown`. Approval shows the ids and whether
+the ads started live or paused. A revision pauses each old ad after its replacement succeeds. This also applies
+when a person confirms the new ad or a job recovers an interrupted push. Check warnings for old ads still
+running. Revising the parent again includes only the ads it still manages.
 
 ## Write switches
 
@@ -110,9 +120,10 @@ landing pages, headlines, descriptions and total daily budget cap before enablin
 
 The app blocks writes when required reports are missing, failed or older than 12 hours. It records the action before
 sending. A lost answer blocks more writes to the account. Check the platform, including the object id, status and time.
-In Account settings mark the action applied or failed only after confirming the result. Enter the ad id if known.
-This updates the linked launch without sending again. An interrupted push or core apply becomes unknown once its
-lease expires.
+In Account settings mark the action applied or failed only after confirming the result. Enter the confirmed id
+when an ad or copy was created. Confirming an upload or creative leaves the target failed and ready to retry.
+Reviewing a revision can pause old ads. An interrupted launch or core negative without an open action has its own
+review in Settings. Unsent negatives go back to pending.
 The next sync, status check or send marks an interrupted send unknown once its lease is free. Jobs have no automatic retries. `/health` shows the locks and
 `/api/busy` reports work in progress.
 

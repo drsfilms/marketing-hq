@@ -4,6 +4,14 @@ const { pool } = require("./database");
 const config = require("./config_store");
 const {rangeStart,RANGES}=require("./channels");
 const fields = () => config.get("sources").hubspot;
+function currencies(channel) {
+  const currency=config.get("sources").hubspot_currency || null;
+  const adCurrency=config.currency(channel);
+  const currencyWarning=!currency ? "Set the HubSpot home currency in Settings" :
+    !adCurrency ? "Sync the ad account currency" :
+    currency!==adCurrency ? `HubSpot uses ${currency}. Ad spend uses ${adCurrency}.` : null;
+  return {currency,adCurrency,currencyWarning};
+}
 const portalId = () => fields().portal_id;
 const dealUrl = id => portalId() ? `https://app.hubspot.com/contacts/${encodeURIComponent(portalId())}/record/0-3/${encodeURIComponent(id)}` : null;
 
@@ -33,7 +41,7 @@ async function roiForChannel(channel,range) {
     count(*) FILTER(WHERE lost)::int "lostDeals"`);
   if (!await qualifiedAvailable()) r.qualifiedPipeline=r.qualifiedDeals=null;
   const closed = r.wonDeals + r.lostDeals;
-  return { ...r, start:await rangeStart(channel,RANGES[range]),channelDetail, mode:h.mode, winRate:closed ? r.wonDeals/closed : null,
+  return { ...r,...currencies(channel), start:await rangeStart(channel,RANGES[range]),channelDetail, mode:h.mode, winRate:closed ? r.wonDeals/closed : null,
     freshness: await require("./sync").freshness("hubspot",["deals"]) };
 }
 async function dealsForChannel(channel,range) {
@@ -41,7 +49,7 @@ async function dealsForChannel(channel,range) {
   if (!config.account("hubspot") || !fields().first_source_field) return [];
   return (await query(channel,range,"SELECT data,round(amount)::float8 amount,made,qual,won,lost")).map(r => {
     const p = r.data.properties;
-    return { dealId:r.data.id,url:dealUrl(r.data.id),name:p.dealname,amount:r.amount,stage:p.stage || p.dealstage || null,
+    return { currency:currencies(channel).currency,dealId:r.data.id,url:dealUrl(r.data.id),name:p.dealname,amount:r.amount,stage:p.stage || p.dealstage || null,
       owner:p.owner || p.hubspot_owner_id || null,leadSourceDetail1:p[d.source_detail_1] || null,
       firstLeadSourceDetail1:p[d.first_source_detail_1] || null,leadSourceDetail2:p[d.source_detail_2] || null,
       firstLeadSourceDetail2:p[d.first_source_detail_2] || null,utmContent:p[d.utm_content] || null,
@@ -55,4 +63,4 @@ async function qualifiedAvailable() {
     AND report='deals' AND $1=ANY(available)) AS ok`,[h.qualified_date_field]);
   return known.rows[0].ok;
 }
-module.exports = { qualifiedAvailable, roiForChannel,dealsForChannel,portalId,dealUrl,get CHANNEL_DETAIL() { return fields().channel_values; } };
+module.exports = { currencies,qualifiedAvailable, roiForChannel,dealsForChannel,portalId,dealUrl,get CHANNEL_DETAIL() { return fields().channel_values; } };

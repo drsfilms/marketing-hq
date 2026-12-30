@@ -511,6 +511,7 @@ async function weekly(c, meta) {
   const hi = num(c.weekly.high_cpc) || 100;
 
   const qualified = await require("./hubspot").qualifiedAvailable();
+  const units=require("./hubspot").currencies("google");
   const [perf, cpcBand, lp, bidHist] = await Promise.all([
     q`SELECT id,
           coalesce(sum(cost_micros) FILTER (WHERE date BETWEEN ${start} AND ${end}),0)/1e6 AS sp,
@@ -579,7 +580,7 @@ async function weekly(c, meta) {
           WHERE strpos(lower(data->'properties'->>${h.display.source_detail_2}),lower(p))>0 OR strpos(lower(data->'properties'->>'utm_campaign'),lower(p))>0))
         SELECT count(*) FILTER(WHERE made) deals,count(*) FILTER(WHERE qual) qual,sum(amount) FILTER(WHERE qual) qamt,
           count(*) FILTER(WHERE won) won,sum(amount) FILTER(WHERE won) wamt FROM matches`;
-      hs[id] = { deals: num(r?.deals), qual: qualified?num(r?.qual):null, qamt: qualified?num(r?.qamt):null, won: num(r?.won), wamt: num(r?.wamt) };
+      hs[id] = { ...units, deals: num(r?.deals), qual: qualified?num(r?.qual):null, qamt: qualified?num(r?.qamt):null, won: num(r?.won), wamt: num(r?.wamt) };
     } catch (e) { console.warn(`[gcore] hubspot ${id}: ${e.message}`); }
   }
 
@@ -594,7 +595,7 @@ async function weekly(c, meta) {
     const sp = num(p.sp), cv = num(p.cv), psp = num(p.psp), pcv = num(p.pcv);
     const cpa = cv ? sp / cv : null, pcpa = pcv ? psp / pcv : null;
     const h = hs[id] || null;
-    const ppd = qualified && h && num(p.sp90) > 0 ? h.qamt / num(p.sp90) : null;
+    const ppd = !units.currencyWarning && qualified && h && num(p.sp90) > 0 ? h.qamt / num(p.sp90) : null;
     const band = cpcBand.find((x) => String(x.cid) === id);
     const hiShare = band && num(band.vis) > 0 ? num(band.hi) / num(band.vis) : 0;
     const mix = lpMix[id];

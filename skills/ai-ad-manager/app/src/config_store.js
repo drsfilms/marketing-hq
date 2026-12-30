@@ -16,6 +16,7 @@ const url = text.url().regex(/^https?:\/\//);
 const field = text.regex(/^[a-zA-Z0-9_]+$/).nullable();
 const day = text.date().or(z.literal(""));
 const fields = {
+  hubspot_currency: text.trim().toUpperCase().regex(/^([A-Z]{3})?$/),
   client_key:text.regex(/^[a-zA-Z0-9_-]+$/),source:text.regex(/^[a-z0-9-]+$/),medium:text.regex(/^[a-z0-9-]+$/),
   site: url.or(z.literal("")), signup_url: url.or(z.literal("")), landing_page_url: url.or(z.literal("")),
   default_ad_set: z.object({ id: id.nullable(), name: text.nullable() }).strict(),
@@ -102,17 +103,40 @@ function account(name) {
     reddit: process.env.REDDIT_AD_ACCOUNT_ID };
   return accounts[name]?.account || fallback[name] || "";
 }
+// Repair the stored group before applying a patch. Never repair user input.
+function stored(name,value) {
+  const template=defaults[name];
+  const invalid=new Set();
+  const data=structuredClone(merge(template,value));
+  if (!data || typeof data!=="object" || Array.isArray(data)) return {data:template,invalid:[name]};
+  for (;;) {
+    const parsed=schemas[name].safeParse(data);
+    if (parsed.success) return {data:parsed.data,invalid:[...invalid]};
+    const issue=parsed.error.issues[0];
+    const path=[...issue.path];
+    if (issue.code==="unrecognized_keys") path.push(issue.keys[0]);
+    if (!path.length) return {data:template,invalid:[name]};
+    invalid.add(path.join("."));
+    let dest=data,base=template;
+    // A dynamic record has no template for an individual entry.
+    for (const key of path.slice(0,-1)) {
+      if (!Object.hasOwn(base,key) || !base[key] || Array.isArray(base[key])) break;
+      dest=dest[key];base=base[key];path.shift();
+    }
+    const key=path[0];
+    if (Object.hasOwn(base,key)) dest[key]=structuredClone(base[key]);
+    else delete dest[key];
+  }
+}
+
 async function refresh(force = false) {
   if (!force && loaded > Date.now() - 60000) return;
   const next = { ...defaults }, errors = {};
   for (const {name,value} of (await pool.query("SELECT name,value FROM app_config")).rows) {
     if (!Object.hasOwn(schemas,name)) continue;
-    try {
-      next[name] = schemas[name].parse(merge(defaults[name],normalize(name,value)));
-    } catch(e) {
-      next[name] = current[name];
-      errors[name] = "Stored setting invalid. Using the last good value. Check "+(e.issues?.map(i=>i.path.join(".")).join(", ") || name);
-    }
+    const {data,invalid}=stored(name,value);
+    next[name]=data;
+    if (invalid.length) errors[name]="Using template defaults or dropping unsupported entries for "+invalid.join(", ")+".";
   }
   accounts = Object.fromEntries((await pool.query("SELECT * FROM ad_accounts")).rows.map(a => [a.source,a]));
   hasConversion = await conversionSeen(next.sources.meta.conversion_action);
@@ -136,10 +160,10 @@ async function update(name, patch, by) {
   await transaction(async db => {
     await db.query("SELECT pg_advisory_xact_lock(88013)");
     const old = (await db.query("SELECT value FROM app_config WHERE name=$1", [name])).rows[0]?.value;
-    const base=warnings[name] ? current[name] : merge(defaults[name],normalize(name,old || {}));
+    const base=stored(name,old || {}).data;
     const next = schemas[name].safeParse(merge(base,patch,schemas[name]));
     if (!next.success) throw new Error(next.error.issues.map(e => e.path.join(".") + " " + e.message).join(", "));
-    if (name === "utm_registry") for (const [key,row] of Object.entries(old?.adSets || {})) {
+    if (name === "utm_registry") for (const [key,row] of Object.entries(base.adSets || {})) {
       if (row.slug !== next.data.adSets[key]?.slug) throw new Error("An existing slug cannot change");
     }
     if (name === "client") {

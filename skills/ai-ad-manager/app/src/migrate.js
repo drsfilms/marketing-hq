@@ -404,8 +404,6 @@ CREATE TABLE IF NOT EXISTS setting_changes (
   source text, account text, report text, key text, changed_at timestamptz DEFAULT now(),
   previous jsonb, current_value jsonb
 );
-CREATE INDEX IF NOT EXISTS meta_objects ON report_rows(source,account,report,(data->>'id'))
-  WHERE source='meta' AND report IN ('campaigns','adSets','ads');
 CREATE OR REPLACE VIEW synced AS SELECT r.*,a.zone FROM report_rows r JOIN ad_accounts a USING(source,account);
 `;
 

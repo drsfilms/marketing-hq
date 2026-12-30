@@ -61,6 +61,9 @@ async function post(path, body, { customer = customerId(), scope = "agent" } = {
   catch (error) { throw Object.assign(error,{sent:false}); }
   const call = async () => {
     const result = await api.mutateResource(customer, resource, ops, { validateOnly, partialFailure: body.partialFailure === true });
+    if (!validateOnly && ["adGroupAds","adGroups"].includes(resource) &&
+        ops.some((op,i)=>op.create && !result.results?.[i]?.resourceName))
+      throw Object.assign(Error("Missing Google Ads resource id"),{sent:null});
     if (!validateOnly && (result.results || result.mutateOperationResponses)?.length !== ops.length)
       throw Object.assign(new Error("Incomplete Google Ads response"), { sent: null });
     return result;
@@ -715,7 +718,8 @@ async function duplicateAdGroup(pkg, opts = {}) {
   if (!destCampaignId) throw new Error("clone_adgroup needs a destinationCampaignId");
   if (!pkg.newName) throw new Error("clone_adgroup needs a newName");
 
-  const {ctx,destCampaign,ads:allAds,keywords} = pkg.snapshot;
+  const {ctx,destCampaign,ads:allAds} = pkg.snapshot;
+  const keywords=opts.missing && !opts.missing.has("keywords") ? [] : pkg.snapshot.keywords;
   if (ctx.error) throw new Error(`can't read source ad group: ${ctx.error}`);
 
   if (!destCampaign) throw new Error(`destination campaign ${destCampaignId} not found`);
@@ -726,7 +730,7 @@ async function duplicateAdGroup(pkg, opts = {}) {
   }
 
 
-  const clonable = allAds.filter((a) => a.clonable && a.link);
+  const clonable = allAds.filter((a) => a.clonable && a.link && (!opts.missing || opts.missing.has(String(a.id))));
   const wanted = Array.isArray(pkg.adIds) && pkg.adIds.length
     ? clonable.filter((a) => pkg.adIds.map(String).includes(String(a.id)))
     : clonable;
@@ -781,9 +785,8 @@ async function duplicateAdGroup(pkg, opts = {}) {
   }
 
   // Live: create the ad group, then fan out its ads + keywords.
-  const ag = await createAdGroup({ campaignId: destCampaignId, name: pkg.newName, type: agType, cpcBidMicros });
-  const newAdGroupId = ag.id;
-  const createdAdIds = [];
+  const newAdGroupId = opts.existingGroup || (await createAdGroup({ campaignId: destCampaignId, name: pkg.newName, type: agType, cpcBidMicros })).id;
+  const createdAdIds = [], copies=[];
   const adErrors = [];
   for (const a of wanted) {
     try {
@@ -792,17 +795,19 @@ async function duplicateAdGroup(pkg, opts = {}) {
       if (assets.errors.length) throw new Error(assets.errors.join("; "));
       const utm = a.utm;
       const op = buildAdOperation(adPkg, { finalUrlSuffix: utm.suffix, status: "PAUSED" }, assets);
-      const out = await mutate("adGroupAds", [op]);
+      const out = await writes.track({targetId:String(a.id)},()=>mutate("adGroupAds", [op]));
       const rn = out.results?.[0]?.resourceName || null;
       createdAdIds.push(rn ? rn.split("~").pop() : null);
+      copies.push({sourceAdId:a.id,adId:createdAdIds.at(-1)});
     } catch (e) {
-      adErrors.push({ unknown:e.sent===null, ad: a.name || a.id, error: e.message });
+      adErrors.push({ unknown:e.sent===null, sourceAdId:a.id, ad: a.name || a.id, error: e.message });
+      if (e.sent===null) break;
     }
   }
   let createdKeywordCount = 0;
-  if (keywords.length) {
+  if (keywords.length && !adErrors.some(e=>e.unknown)) {
     try {
-      const kw = await createKeywords(newAdGroupId, keywords);
+      const kw = await writes.track({targetId:"keywords"},()=>createKeywords(newAdGroupId, keywords));
       createdKeywordCount = kw.created;
     } catch (e) {
       adErrors.push({ unknown:e.sent===null, keywords: true, error: e.message });
@@ -811,7 +816,7 @@ async function duplicateAdGroup(pkg, opts = {}) {
   return {
     dryRun: false,
     adId: newAdGroupId, // → external_id
-    newAdGroupId,
+    newAdGroupId,copies,
     createdAdIds: createdAdIds.filter(Boolean),
     createdKeywordCount,
     adErrors: adErrors.length ? adErrors : undefined,

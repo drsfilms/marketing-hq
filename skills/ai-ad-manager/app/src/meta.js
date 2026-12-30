@@ -1652,16 +1652,16 @@ function metaErrInfo(e) {
 }
 
 async function copyAdsIntoAdSet(adIds, destAdSetId, { attempts = 3, version, rescueLegacy = true } = {}) {
-  const createdAdIds = [];
+  const copies = [];
   const adErrors = [];
   const rebuilt = [];
   for (const id of adIds) {
     let last = null;
     for (let attempt = 1; attempt <= attempts; attempt++) {
       try {
-        const r = await graphPost(`${id}/copies`, { adset_id: destAdSetId, status_option: "PAUSED" }, { version });
+        const r = await writes.track({targetId:String(id)},()=>graphPost(`${id}/copies`, { adset_id: destAdSetId, status_option: "PAUSED" }, { version }));
         const cid = r.copied_ad_id || r.id || (Array.isArray(r.ad_object_ids) && r.ad_object_ids[0]);
-        if (cid) createdAdIds.push(cid);
+        if (cid) copies.push({sourceAdId:id,adId:cid});
         last = null;
         break;
       } catch (e) {
@@ -1679,8 +1679,8 @@ async function copyAdsIntoAdSet(adIds, destAdSetId, { attempts = 3, version, res
     // rather than leaving the ad behind. Any other error is a real failure.
     if (last?.sent === false && rescueLegacy && (LEGACY_CREATIVE_SUBCODES.has(metaErrInfo(last).subcode) || /deprecated creative|creative field.*no longer supported/i.test(last.message))) {
       try {
-        const r = await copyAdViaRebuild(id, destAdSetId, { version });
-        createdAdIds.push(r.adId);
+        const r = await writes.track({targetId:String(id)},()=>copyAdViaRebuild(id, destAdSetId, { version }));
+        copies.push({sourceAdId:id,adId:r.adId});
         rebuilt.push({ sourceAdId: id, ...r, because: metaErrInfo(last).userTitle });
         console.error(`[clone] ad ${id} rescued via ${r.mode}: new ad ${r.adId}, dropped ${JSON.stringify(r.droppedFields)}, diffs ${JSON.stringify(r.diffs)}`);
         last = null;
@@ -1690,11 +1690,12 @@ async function copyAdsIntoAdSet(adIds, destAdSetId, { attempts = 3, version, res
       }
     }
     if (last) adErrors.push({ unknown:last.sent===null, sourceAdId: id, ...metaErrInfo(last) });
+    if (last?.sent===null) break;
   }
   if (adErrors.length) {
     console.error(`[clone] ${adErrors.length}/${adIds.length} ad copies failed into ${destAdSetId}`);
   }
-  return { createdAdIds, adErrors, rebuilt: rebuilt.length ? rebuilt : undefined };
+  return { copies,createdAdIds:copies.map(c=>c.adId), adErrors, rebuilt: rebuilt.length ? rebuilt : undefined };
 }
 
 async function duplicateAdSet(pkg, opts = {}) {
@@ -1797,13 +1798,13 @@ async function duplicateAdSet(pkg, opts = {}) {
   }
 
   // 3) copy the checked ads into the new ad set (each lands PAUSED)
-  const { createdAdIds, adErrors, rebuilt } = await copyAdsIntoAdSet(adIds, newAdSetId);
+  const { copies, createdAdIds, adErrors, rebuilt } = await copyAdsIntoAdSet(adIds, newAdSetId);
 
   return {
     dryRun: false,
     adId: newAdSetId, // stored as the launch's external_id (the new ad set)
     adSetId: newAdSetId,
-    createdAdIds,
+    copies,createdAdIds,
     adErrors: adErrors.length ? adErrors : undefined,
     rebuilt,
     plan: appliedRules,
@@ -1820,20 +1821,20 @@ async function copyMissingAds(adIds, destAdSetId, { version, limit } = {}) {
     listAdsInAdSet(destAdSetId,true),
     Promise.all(adIds.map((id) => adCreativeShape(id).catch(() => ({ adId: id, name: null })))),
   ]);
-  const present = new Set(
-    dest.map((a) => String(a.name || "").replace(/\s+-\s+Copy(\s+\d+)?$/i, "").trim())
+  const present = new Map(
+    dest.map((a) => [String(a.name || "").replace(/\s+-\s+Copy(\s+\d+)?$/i, "").trim(),a.id])
   );
   const already = [];
   const todo = [];
   for (const s of sources) {
     const base = String(s.name || "").trim();
-    if (base && present.has(base)) already.push({ sourceAdId: s.adId, name: s.name });
+    if (base && present.has(base)) already.push({ sourceAdId:s.adId,adId:present.get(base),name:s.name });
     else todo.push(s.adId);
   }
   // `limit` exists to prove a repair on one ad before committing the whole batch.
   const batch = limit ? todo.slice(0, Number(limit)) : todo;
   if (!live()) return { dryRun: true, destAdSetId, wouldCopy: batch, alreadyPresent: already };
-  const { createdAdIds, adErrors, rebuilt } = await copyAdsIntoAdSet(batch, destAdSetId, { version });
+  const { copies, createdAdIds, adErrors, rebuilt } = await copyAdsIntoAdSet(batch, destAdSetId, { version });
   return {
     dryRun: false,
     destAdSetId,
@@ -1842,6 +1843,7 @@ async function copyMissingAds(adIds, destAdSetId, { version, limit } = {}) {
     attempted: batch.length,
     remaining: todo.length - batch.length,
     alreadyPresent: already.map((a) => a.name),
+    copies:[...already,...copies],
     createdAdIds,
     adErrors: adErrors.length ? adErrors : undefined,
   };

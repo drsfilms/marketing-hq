@@ -67,10 +67,13 @@ Save edits and check the complete card again, including files and every target. 
 A revision pauses the old ad in each target that succeeded. Check warnings for old ads still running.
 Queue Reddit writes in Approvals too. Review the account, method, path and body.
 
-Only retry a failed or rejected launch with no live result. Check unknown sends in the account first.
-Record the outcome and any known ad id in Settings. Never send again to find out what happened.
+Retry only failed or unsent targets. This includes dry runs and partial launches. For a clone that already
+has a group or ad set, use **Copy missing ads**. Check unknown sends first. Enter the confirmed id for a
+created ad or copy in Settings. An uploaded image, video or creative still needs an ad. Reviewing a successful
+revision can pause its old ad.
 
-Set limits in the ad account currency. Compare HubSpot home amounts with spend only when the currencies agree.
+Set limits in the ad account currency. Enter the HubSpot home currency in Settings. The app shows return on
+ad spend and cost per qualified deal only when the two currencies are known and match.
 Check the first covered day and the sync notices before reporting return on spend. Choose a conversion present
 in the imported history before enabling automatic pauses. Resume uses the manual switch. Only a person can edit
 blocked promotion terms in Settings.

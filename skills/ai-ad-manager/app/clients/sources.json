@@ -29,6 +29,7 @@
     },
     "always_video_ad_sets": []
   },
+  "hubspot_currency": "",
   "hubspot": {
     "portal_id": "",
     "mode": "first",

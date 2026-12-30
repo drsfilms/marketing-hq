@@ -2,6 +2,7 @@
 
 // Data access for the launch queue + audit trail (schema in src/migrate.js).
 const { pool } = require("./database");
+const delivery = require("./targets");
 const { badStorageKey } = require("./guards");
 const enabled = () => true;
 
@@ -34,6 +35,7 @@ async function createLaunch({channel,adSetId,package:input,parentId=null,retryOf
     pkg.utm=await require("./google").tracking(pkg);
   if (channel==="google" && pkg.type?.startsWith("clone_") && !pkg.snapshot)
     pkg.snapshot = await require("./google").snapshot(pkg);
+  pkg.results=delivery.initial(pkg,adSetId);
   const {rows} = await pool.query(`INSERT INTO launches(channel,status,ad_set_id,package,parent_id,retry_of)
     VALUES ($1,'pending_approval',$2,$3,$4,$5) RETURNING ${launchColumns}`,
     [channel,adSetId,pkg,parentId,retryOf]);
@@ -100,25 +102,36 @@ async function deleteLaunch(id) {
 }
 async function listLaunched() {
   return (await pool.query(`SELECT * FROM launches WHERE channel<>'reddit'
-    AND (status='pushed' OR (status='unknown' AND external_id IS NOT NULL))
+    AND status IN ('pushed','unknown') AND external_id IS NOT NULL
     AND superseded_by IS NULL ORDER BY created_at DESC LIMIT 200`)).rows;
 }
 
 async function createRevision(parentId,patch) {
   const parent = await getLaunch(parentId);
   if (parent?.status!=="pushed" || parent.package.type?.startsWith("clone_") || parent.channel==="reddit") return null;
-  return createLaunch({channel:parent.channel,adSetId:parent.ad_set_id,package:{...parent.package,...patch},parentId});
+  const live=delivery.live(parent);
+  if (!live.length) return null;
+  const pkg={...parent.package,...patch};
+  delivery.restrict(pkg,live);
+  return createLaunch({channel:parent.channel,adSetId:live[0].adSetId,package:pkg,parentId});
 }
 
 async function createRetry(sourceId,{targets,patch}={}) {
   const src = await getLaunch(sourceId);
-  if (!src || !["failed","rejected"].includes(src.status) || src.external_id) return null;
+  if (!src) return null;
+  let remaining=delivery.retryable(src);
+  if (targets?.length) {
+    const ids=new Set(targets.map(t=>String(t.adSetId)));
+    remaining=remaining.filter(t=>ids.has(t.target));
+    if (remaining.length!==ids.size) return null;
+  }
+  if (!remaining.length) return null;
   const pkg = {...src.package,...patch,retryOf:Number(sourceId)};
   delete pkg.videoCheck;
   if (pkg.metaVideos) pkg.metaVideos = Object.fromEntries(Object.entries(pkg.metaVideos)
     .filter(([size,v])=>v?.key && v.key===pkg.videoKeys?.[size] && v.state!=="error"));
-  if (targets?.length) Object.assign(pkg,{targets,...targets[0]});
-  return createLaunch({channel:src.channel,adSetId:targets?.[0]?.adSetId || src.ad_set_id,
+  delivery.restrict(pkg,remaining);
+  return createLaunch({channel:src.channel,adSetId:remaining[0].adSetId || src.ad_set_id,
     package:pkg,parentId:src.parent_id,retryOf:sourceId});
 }
 

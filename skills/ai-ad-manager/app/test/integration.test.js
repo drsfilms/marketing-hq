@@ -121,6 +121,15 @@ test("Local app",async t=>{
   assert.equal((await get("/api/deals?channel=meta")).deals[0].name,"<img> '");
   const [deal]=(await get("/api/deals?channel=meta")).deals;
   assert.equal(deal.amount,120);
+  assert.match(roi.currencyWarning,/Set the HubSpot/);
+  await put(settings,{hubspot_currency:"US"},400);
+  await put(settings,{hubspot_currency:"usd"});
+  const mixed=(await get("/api/roi?channel=meta")).roi;
+  assert.equal(mixed.currency,"USD");
+  assert.match(mixed.currencyWarning,/USD.*JPY/);
+  assert.equal((await get("/api/deals?channel=meta")).deals[0].currency,"USD");
+  await put(settings,{hubspot_currency:"JPY"});
+  assert.equal((await get("/api/roi?channel=meta")).roi.currencyWarning,null);
   await put(settings,{hubspot:{qualified_date_field:"missing"}});
   assert.equal((await get("/api/roi?channel=meta")).roi.qualifiedDeals,null);
   assert.equal((await get("/api/deals?channel=meta")).qualifiedAvailable,false);
@@ -187,7 +196,8 @@ test("Local app",async t=>{
   const result=(await post(approve,{hash:launch.hash})).results[0];
   assert.ok(result.dryRun && result.payloads);
   await post(approve,{},409);
-  await pool.query("INSERT INTO launches(channel,status,package,external_id) VALUES('meta','pushed','{}','3')");
+  await pool.query("INSERT INTO launches(channel,status,package,external_id) VALUES('meta','pushed',$1,'3')",
+    [{results:[{target:"2",adSetId:"2",state:"ok",adId:"3",replaced:false}]}]);
   assert.equal((await get("/api/launched")).launched[0].liveStatus,"ACTIVE");
   const g=require("../src/google");
   const lookup=require("../src/research").lookup;

@@ -105,8 +105,11 @@ async function load(){
     add(box,"p","Check the account first. Mark the outcome only when you know what happened.");
     for(const status of ["applied","failed"])button(box,"Mark "+status,async()=>{
       if(!confirm("Confirmed in the account that this "+status+"?"))return false;
-      const adId=status==="applied" && row.launch_id && row.source!=="reddit" ? prompt("Ad id if known") : null;
-      if(!(await api("actions/"+row.id+"/review","POST",{status,adId})).length)throw Error("Still in progress or already reviewed");
+      const adId=status==="applied" && row.requiresId ? prompt("Enter the confirmed ad or copy id") : null;
+      if(status==="applied" && row.requiresId && !adId)return false;
+      const [out]=await api("actions/"+row.id+"/review","POST",{status,adId});
+      if(!out)throw Error("Still in progress or already reviewed");
+      if(out.warning)alert(out.warning);
     });
   }
   const sync=add(main,"section");
@@ -124,7 +127,7 @@ async function load(){
     ["meta.conversion_action","Counted conversion · last 30 days",d.actions.map(a=>[a.name,a.name+" ("+a.volume+")"])],
     ["meta.default_ad_set.id","Default ad set",d.adSets.map(a=>[a.id,a.name])],
     ["meta.conversion_label"],["meta.launch_date","Meta launch date (YYYY-MM-DD)"],["writes_enabled","Allow manual changes"]]);
-  group("HubSpot","sources",d.sources,[["hubspot.mode","Attribution",[["first","First touch"],["any","Any touch"]]],
+  group("HubSpot","sources",d.sources,[["hubspot_currency","Home currency (three-letter code)"],["hubspot.mode","Attribution",[["first","First touch"],["any","Any touch"]]],
     ["hubspot.portal_id","Portal ID for deal links (optional)"],["hubspot.first_source_field"],["hubspot.source_field"],["hubspot.qualified_date_field"],
     ["hubspot.channel_values.meta","Meta source value"],["hubspot.channel_values.google","Google source value"]]);
   const fields=(obj,key)=>Object.keys(obj[key]).map(k=>[key+"."+k]);

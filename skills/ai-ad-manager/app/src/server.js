@@ -191,7 +191,7 @@ app.put("/api/config/:name", route(req => config.update(req.params.name, req.bod
 app.post("/api/sync", route(req => sync.run(req.body?.source)));
 app.get("/api/actions", route(async () => {
   await writes.recover();
-  return (await pool.query("SELECT * FROM ad_actions ORDER BY (status IN ('unknown','sending')) DESC,id DESC LIMIT 100")).rows;
+  return writes.outstanding();
 }));
 app.post("/api/actions/:id/review",route(req=>writes.review(req.params.id,req.body,whoIs(req))));
 
@@ -611,7 +611,7 @@ app.get("/api/deals", async (req, res) => {
   const range = Object.hasOwn(RANGES,req.query.range) ? req.query.range : "30d";
   try {
     const deals = await hubspot.dealsForChannel(channelKey, range);
-    res.json({ channelKey, range, deals, qualifiedAvailable:await hubspot.qualifiedAvailable() });
+    res.json({ channelKey, range, deals,...hubspot.currencies(channelKey), qualifiedAvailable:await hubspot.qualifiedAvailable() });
   } catch (err) {
     console.error(`/api/deals (${channelKey}/${range}) failed:`, err.message);
     res.status(502).json({ error: err.message });
@@ -1915,29 +1915,16 @@ app.post("/api/launch/:id/copy-missing-ads", withLaunch(async (req, res) => {
     const launch = await db.getLaunch(id);
     if (!launch) return res.status(404).json({ error: "not found" });
     const p = launch.package || {};
-    if (p.type !== "clone_adset") return res.status(400).json({ error: "only for clone_adset launches" });
-    if (launch.status!=="pushed" || launch.package.account!==config.account("meta") || !launch.external_id) return res.status(409).json({ error: "no ad set was created for this launch yet" });
+    if (!require("./targets").group(p)) return res.status(400).json({error:"Choose a cloned ad set or group"});
+    if (launch.status!=="pushed" || launch.package.account!==config.account(launch.channel) || !launch.external_id) return res.status(409).json({ error: "no ad set was created for this launch yet" });
     // ?apiVersion=v20.0 pins the copy calls to an older Graph version — the escape
     // hatch for legacy creatives a newer version won't re-create (subcodes 3858504
     // / 2490085). Reads stay on the app's version.
     if (req.query.apiVersion && !/^v?\d{1,3}\.\d{1,2}$/.test(String(req.query.apiVersion))) {
       return res.status(400).json({ error: "apiVersion must look like v20.0" });
     }
-    const result = await writes.track({launchId:id,account:p.account,targetId:launch.external_id},()=>meta.copyMissingAds(p.adIds || [], launch.external_id, {
-      version: req.query.apiVersion || undefined,
-      limit: req.query.limit || undefined,
-    }));
-    const failed = result.adErrors || [];
-    if (!result.dryRun) {
-      const results=[...launches.ads(launch),...result.createdAdIds.map(adId=>({ok:true,adSetId:launch.external_id,adId}))];
-      await db.transition(id,["pushed"],failed.some(f=>f.unknown)?"unknown":"pushed",{
-        results,error:failed.length ? "partial: "+failed.map(f=>f.error).join(" | ") : null});
-      await db.addEvent(id, { actor: whoIs(req), action: "copy_missing_ads", detail: result });
-      if (result.rebuilt) {
-        await db.addEvent(id, { actor: whoIs(req), action: "legacy_creatives_rebuilt", detail: { rebuilt: result.rebuilt } });
-      }
-    }
-    res.json({ result });
+    const out=await launches.repair(launch,{version:req.query.apiVersion,limit:req.query.limit},whoIs(req));
+    res.status(out.code || 200).json(out);
   } catch (err) {
     console.error("/api/launch/:id/copy-missing-ads failed:", err.message);
     res.status(502).json({ error: err.message, detail: err.meta || null });
@@ -2006,53 +1993,14 @@ app.post("/api/launch/:id/reject", withLaunch(async (req,res)=>{
 }));
 
 // --- Launches: retry a terminal launch ---------------------------------------
-function launchTargets(launch) {
-  const p = launch.package || {};
-  return Array.isArray(p.targets) && p.targets.length
-    ? p.targets
-    : [{ adSetId: launch.ad_set_id, adSetName: p.adSetName || null }];
-}
-function failedTargets(launch) {
-  const results = Array.isArray((launch.package || {}).results) ? launch.package.results : [];
-  return results
-    .filter((r) => r.ok === false && r.adSetId)
-    .map((r) => ({ adSetId: r.adSetId, adSetName: r.adSetName || null }));
-}
-
-app.post("/api/launch/:id/retry", async (req, res) => {
+app.post("/api/launch/:id/retry", withLaunch(async (req, res) => {
   try {
-    const b = req.body || {};
-    const id = Number(req.params.id);
-    const launch = await db.getLaunch(id);
-    if (!launch) return res.status(404).json({ error: "not found" });
-    if (!["failed","rejected"].includes(launch.status) || launch.external_id) {
-      return res.status(409).json({ error: `launch is '${launch.status}' — nothing to retry yet` });
-    }
-    const p = launch.package || {};
-    const failed = failedTargets(launch);
-    // Clone launches are not idempotent: a clone that already created its ad set
-    // would make a SECOND one on retry. Repair those with copy-missing-ads instead.
-    let targets = null;
-    if (Array.isArray(b.adSets) && b.adSets.length) {
-      targets = b.adSets.filter((t) => t && (t.adSetId || t.id))
-        .map((t) => ({ adSetId: t.adSetId || t.id, adSetName: t.adSetName || t.name || null }));
-    } else if (b.scope === "all" || !failed.length) {
-      targets = launchTargets(launch);
-    } else {
-      targets = failed;
-    }
-    if (!/^clone_/.test(p.type || "") && !targets.length) {
-      return res.status(400).json({ error: "no targets to retry" });
-    }
-    // Refresh the IMAGE KEYS ONLY from the source creative. Creatives get re-rendered
-    // in place (design fixes) and the superseded storage objects are deleted, so an
-    // old launch package can point at keys that no longer exist.
-    //
-    // COPY IS NEVER REFRESHED HERE. The launch package is the authoritative record of
-    // what gets pushed (see PATCH /api/launch/:id) — it carries any edits made on the
-    // approval card, and re-reading the creative would silently throw them away and
-    // resurrect the creative generator's original wording. Edits now flow the other way: saving
-    // them on a launch writes them back to the creative.
+    const id=Number(req.params.id);
+    const launch=await db.getLaunch(id);
+    if (!launch) return res.status(404).json({error:"not found"});
+    const p=launch.package;
+    const requested=req.body?.adSets?.map(t=>({adSetId:t.adSetId || t.id}));
+    // Keep the approved copy. A corrected creative may have new files.
     let refresh = null;
     if (p.sourceCreativeId) {
       const c = await db.getCreative(Number(p.sourceCreativeId));
@@ -2061,11 +2009,9 @@ app.post("/api/launch/:id/retry", async (req, res) => {
         refresh = { imageKey:img.imageKey, imageKeys:img.imageKeys, videoKeys:img.videoKeys || null, mediaType:img.videoKeys?"video":"image" };
       }
     }
-    const retry = await db.createRetry(id, {
-      targets: launch.channel!=="meta" || p.type==="clone_adset" ? null : targets,
-      patch: refresh,
-    });
-    if (!retry) return res.status(404).json({ error: "not found" });
+    const retry=await db.createRetry(id,{targets:requested,patch:refresh});
+    if (!retry) return res.status(409).json({error:"Review unknown results first. Only failed or unsent targets can be retried."});
+    const targets=retry.package.targets || [{adSetId:retry.ad_set_id}];
     await db.addEvent(retry.id, {
       actor: whoIs(req),
       action: "created",
@@ -2091,7 +2037,7 @@ app.post("/api/launch/:id/retry", async (req, res) => {
     console.error("/api/launch/:id/retry failed:", err.message);
     res.status(502).json({ error: err.message });
   }
-});
+}));
 
 // --- Launches: delete (clear terminal test rows from approvals history) ---
 app.delete("/api/launch/:id", withLaunch(async (req, res) => {
@@ -2108,7 +2054,8 @@ app.delete("/api/launch/:id", withLaunch(async (req, res) => {
 app.post("/api/launched/refresh", route(() => sync.run(null,"ads")));
 app.get("/api/launched", async (_req, res) => {
   try {
-    const live = (await db.listLaunched()).filter(l=>!l.package.account || l.package.account===config.account(l.channel));
+    const live = (await db.listLaunched()).filter(l=>(!l.package.account || l.package.account===config.account(l.channel))
+      && (launches.ads(l).length || require("./targets").group(l.package)));
     const ids=live.flatMap(l=>launches.ads(l).map(a=>String(a.adId)));
     const {rows}=await pool.query(`SELECT source,data FROM synced WHERE report='ads' AND data->>'id'=ANY($1::text[])`,[ids]);
     const stale=new Set();

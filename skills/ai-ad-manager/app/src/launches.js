@@ -1,141 +1,215 @@
 "use strict";
 
 const db = require("./db");
-const {exclusive, ownedTransaction} = require("./database");
+const {pool,exclusive,ownedTransaction} = require("./database");
 const writes = require("./actions");
 const config = require("./config_store");
 const meta = require("./meta");
 const google = require("./google");
 const reddit = require("./reddit");
 const storage = require("./storage");
+const {live:ads,group,missing} = require("./targets");
 
-const api = {meta,google};
-function targets(l) {
-  return l.package.targets?.length ? l.package.targets :
-    [{adSetId:l.ad_set_id,adSetName:l.package.adSetName}];
+function locked(id,fn) {
+  return exclusive("launch-"+id,async()=>{
+    const l=await db.getLaunch(id);
+    if (!l) throw Error("Launch not found");
+    return l.parent_id ? exclusive("launch-"+l.parent_id,()=>fn(l)) : fn(l);
+  });
 }
 
-function ads(l) {
-  const results = l.package.results;
-  if (results?.length || l.package.type==="clone_adset" || l.package.type==="clone_adgroup")
-    return (results || []).filter(r=>r.ok && r.adId && !r.replaced);
-  return String(l.external_id || "").split(",").filter(Boolean).map((adId,i)=>({
-    adId,ok:true,adSetId:l.package.destinationAdGroupId || targets(l)[i]?.adSetId || l.ad_set_id,
-  }));
-}
-
-async function setStatus(channel,t,status) {
+function setStatus(channel,t,status) {
   return channel==="google" ? google.setAdStatus(t.adSetId,t.adId,status) : meta.setAdStatus(t.adId,status);
 }
 
-async function replace(parent,results,id) {
-  const old = ads(parent);
-  const errors = [];
-  for (const t of old) {
-    if (!results.some(r=>r.ok && !r.dryRun && String(r.adSetId)===String(t.adSetId))) continue;
-    try {
-      const out=await writes.track({account:parent.package.account},()=>setStatus(parent.channel,t,"PAUSED"));
-      if (out.dryRun) throw Error("Manual writes locked");
-      t.replaced=true;
-    } catch(e) { errors.push("Old ad "+t.adId+" was not confirmed paused. "+e.message); }
+function record(r,state,adId=null,error=null) {
+  Object.assign(r,{state,adId,error});
+}
+function fail(r,e) {
+  record(r,e.sent===null?"unknown":"failed",null,e.message);
+  r.apiError=e.meta||e.google;
+}
+function identity(l) {
+  const p=l.package;
+  const container=p.results.find(r=>r.target==="container")?.adId || p.destinationAdGroupId;
+  if (container) for (const r of p.results) r.adSetId=container;
+  const externalId=group(p) ? container : ads(l).map(r=>r.adId).join(",") || null;
+  return {container,externalId};
+}
+
+async function save(l,status,fields={},tx) {
+  const update=conn=>db.transition(l.id,[l.status],status,{
+    hash:l.hash,results:l.package.results,...identity(l),...fields,
+  },conn);
+  const row=await (tx ? update(tx) : ownedTransaction(update));
+  if (!row) throw Error("Launch changed during delivery");
+  l.hash=row.hash;
+  l.status=row.status;
+  return row;
+}
+
+async function replace(l) {
+  const parent=await db.getLaunch(l.parent_id);
+  const warnings=[];
+  for (const old of ads(parent)) {
+    const target=l.package.results.find(r=>r.target===old.target);
+    if (!target) continue;
+    let reason=target.error || "Replacement was not sent";
+    if (target.state==="ok") {
+      try {
+        const targetId="pause:"+old.target;
+        const {rows:[prior]}=await pool.query("SELECT status FROM ad_actions WHERE launch_id=$1 AND target_id=$2 ORDER BY id DESC LIMIT 1",[l.id,targetId]);
+        if (prior && prior.status!=="applied") throw Error("Check the previous pause request in Settings");
+        if (!prior) {
+          const result=await writes.track({account:parent.package.account,launchId:l.id,targetId},
+            ()=>setStatus(parent.channel,old,"PAUSED"));
+          if (result.dryRun) throw Error("Manual writes locked");
+        }
+        old.replaced=true;
+        continue;
+      } catch(e) { reason=e.message; }
+    }
+    warnings.push("Old ad "+old.adId+" may still be running. "+reason);
   }
-  const done=old.length && old.every(t=>t.replaced);
-  await db.transition(parent.id,["pushed"],done?"superseded":"pushed",
-    {results:old,supersededBy:done?id:null,error:errors.join(" | ")});
-  return errors;
+  const done=!ads(parent).length && !missing(parent).length;
+  if (parent.status==="pushed") await save(parent,done?"superseded":"pushed",
+    {supersededBy:done?l.id:null,error:done?null:warnings.join(" | ") || null});
+  return warnings;
+}
+
+// Delivery, crash recovery and human review all end here.
+async function finish(l,actor,result) {
+  const results=l.package.results;
+  const dry=results.every(r=>r.dryRun);
+  const any=results.some(r=>r.state==="ok");
+  const status=results.some(r=>r.state==="unknown")?"unknown":dry?"approved":any?"pushed":"failed";
+  const errors=results.filter(r=>!r.dryRun && r.state!=="ok").map(r=>r.target+" — "+(r.error||"Not sent"));
+  if (l.parent_id && !dry) errors.push(...await replace(l));
+  const error=errors.length ? (any?"partial: ":"")+errors.join(" | ") : null;
+  const launch=await save(l,status,{error});
+  await db.addEvent(l.id,{actor,action:status,detail:{results,error}});
+  const out={launch,results,result:result || (dry?{dryRun:true}:undefined),warning:error};
+  if (["failed","unknown"].includes(status)) Object.assign(out,{code:502,error,detail:results.find(r=>r.apiError)?.apiError});
+  return out;
+}
+
+function accept(r,response) {
+  if (response.dryRun) {
+    r.dryRun=true;
+    r.payloads=response.payloads;
+    return;
+  }
+  record(r,"ok",response.adId);
+}
+
+function copies(l,result) {
+  const rows=l.package.results;
+  const container=rows.find(r=>r.target==="container");
+  if (result.dryRun) {
+    if (!l.external_id) for (const r of rows) r.dryRun=true;
+    return;
+  }
+  if (result.adId) record(container,"ok",result.adId);
+  for (const e of result.adErrors || []) {
+    const target=rows.find(r=>r.target===(e.keywords?"keywords":String(e.sourceAdId)));
+    if (target) record(target,e.unknown?"unknown":"failed",null,e.error);
+  }
+  for (const {sourceAdId,adId} of result.copies || []) {
+    const target=rows.find(r=>r.target===String(sourceAdId));
+    if (target) record(target,"ok",adId);
+  }
+  const keywords=rows.find(r=>r.target==="keywords");
+  if (keywords && result.createdKeywordCount) record(keywords,"ok");
 }
 
 async function push(l) {
-  const p = l.package, id=l.id;
-  if (l.channel==="reddit") return {result:await reddit.push(p),results:[]};
-  if (p.type?.startsWith("clone_")) {
-    const clone={clone_adset:meta.duplicateAdSet,clone_ad:google.duplicateAd,clone_adgroup:google.duplicateAdGroup}[p.type];
-    const result=await clone(p);
-    const container=result.adSetId || result.newAdGroupId || p.destinationAdGroupId;
-    const ids=result.createdAdIds || (p.type==="clone_ad" && result.adId ? [result.adId] : []);
-    return {result,container,results:[
-      ...ids.map(adId=>({adSetId:container,adId,ok:true})),
-      ...(result.adErrors||[]).map(e=>({...e,ok:false,adSetId:container})),
-    ]};
-  }
-  async function checkpoint(fields) {
-    const row=await ownedTransaction(tx=>db.transition(id,["pushing"],"pushing",{hash:l.hash,...fields},tx));
-    if (!row) throw Error("Push ownership changed");
-    l.hash=row.hash;
+  const p=l.package;
+  if (group(p)) {
+    const clone=p.type==="clone_adset"?meta.duplicateAdSet:google.duplicateAdGroup;
+    const result=await writes.track({targetId:"container"},()=>clone(p));
+    copies(l,result);
+    return result;
   }
   const saveVideos=async metaVideos=>{
-    await checkpoint({metaVideos});
+    await save(l,"pushing",{metaVideos});
     p.metaVideos=metaVideos;
   };
-  const results=[];
-  for (const t of targets(l)) {
+  let result;
+  for (const r of p.results) {
     try {
-      const r=await writes.track({launchId:id,targetId:t.adSetId},()=>api[l.channel].createAd({
-        ...p,adSetId:t.adSetId,adGroupId:t.adSetId,adSetName:t.adSetName,
-      },saveVideos));
-      results.push({...t,adId:r.adId,dryRun:!!r.dryRun,payloads:r.payloads,ok:true});
+      const response=await writes.track({targetId:r.target},()=>{
+        if (l.channel==="reddit") return reddit.push(p);
+        if (p.type==="clone_ad") return google.duplicateAd(p);
+        const api=l.channel==="google"?google:meta;
+        return api.createAd({...p,adSetId:r.adSetId,adGroupId:r.adSetId,adSetName:r.adSetName},saveVideos);
+      });
+      accept(r,response);
+      if (p.type || l.channel==="reddit") result=response;
     } catch(e) {
-      results.push({...t,ok:false,unknown:e.sent===null,error:e.message,apiError:e.meta||e.google});
-      if (e.sent===null) break;
+      fail(r,e);
+      if (r.state==="unknown") break;
     }
-    await checkpoint({results,externalId:results.filter(r=>r.adId).map(r=>r.adId).join(",")||null});
+    await save(l,"pushing");
   }
-  return {results};
-}
-
-async function approve(id,actor,hash,banned) {
-  const l=await db.transition(id,["pending_approval"],"pushing",{hash});
-  if (!l) return {code:409,error:"Launch changed or already handled. Reload and review again."};
-  let parent;
-  try {
-    const p=l.package;
-    if (p.account!==config.account(l.channel)) throw Error("Switch back to the staged account");
-    if (l.channel!=="reddit" && !p.type && (!p.link || banned(p.link))) throw Error("Choose an allowed destination URL");
-    if (l.channel==="google" && p.snapshot?.ads.some(a=>a.link && banned(a.link)))
-      throw Error("Source contains a banned destination URL");
-    if (l.channel==="meta") {
-      if (p.currency!==config.currency("meta")) throw Error("Currency changed. Stage a new launch.");
-      await storage.verify(p);
-    }
-    if (l.parent_id) {
-      parent=await db.getLaunch(l.parent_id);
-      if (parent?.status!=="pushed" || !targets(l).every(t=>ads(parent).some(a=>String(a.adSetId)===String(t.adSetId))))
-        throw Error("The parent ad was replaced or is no longer live");
-    }
-    await db.addEvent(id,{actor,action:"approved",detail:{hash}});
-  } catch(e) {
-    await db.transition(id,["pushing"],"pending_approval",{error:e.message});
-    return {code:409,error:e.message};
-  }
-  let out;
-  try {
-    out=await writes.track({account:l.package.account,launchId:id,targetId:l.package.destinationAdGroupId || l.ad_set_id},()=>push(l));
-  } catch(e) {
-    const status=e.sent===null ? "unknown" : "failed";
-    await ownedTransaction(tx=>db.transition(id,["pushing"],status,{externalId:e.newAdSetId,error:e.message},tx));
-    await db.addEvent(id,{actor,action:status,detail:{error:e.message}});
-    return {code:502,error:e.message,detail:e.meta||e.google};
-  }
-  const {result,results,container}=out;
-  const ok=results.filter(r=>r.ok);
-  const failed=results.filter(r=>!r.ok);
-  const dry=result ? result.dryRun : ok.length && ok.every(r=>r.dryRun);
-  const status=failed.some(r=>r.unknown) ? "unknown" : dry ? "approved" : result || ok.length ? "pushed" : "failed";
-  const externalId=result?.adId || ok.filter(r=>r.adId).map(r=>r.adId).join(",") || null;
-  const errors=failed.map(r=>r.error || "Copy failed");
-  if (parent && ok.some(r=>!r.dryRun)) errors.push(...await replace(parent,results,id));
-  const error=(errors.length && ((ok.length || result ? "partial: " : "")+errors.join(" | "))) || null;
-  const launch=await ownedTransaction(tx=>db.transition(id,["pushing"],status,{results,externalId,error,container},tx));
-  await db.addEvent(id,{actor,action:status,detail:{results,error,adErrors:result?.adErrors}});
-  if (status==="failed" || status==="unknown") return {code:502,error,launch,results,detail:failed[0]?.apiError};
-  return {launch,results,result:result || (dry ? {dryRun:true} : undefined),warning:error};
+  return result;
 }
 
 function approveLaunch(id,actor,hash,banned) {
-  return exclusive("launch-"+id,async()=>{
-    const parent=(await db.getLaunch(id))?.parent_id;
-    const run=()=>approve(id,actor,hash,banned);
-    return parent ? exclusive("launch-"+parent,run) : run();
+  return locked(id,async()=>{
+    const l=await db.transition(id,["pending_approval"],"pushing",{hash});
+    if (!l) return {code:409,error:"Launch changed or already handled. Reload and review again."};
+    const p=l.package;
+    try {
+      if (p.account!==config.account(l.channel)) throw Error("Switch back to the staged account");
+      if (l.channel!=="reddit" && !p.type && (!p.link || banned(p.link))) throw Error("Choose an allowed destination URL");
+      if (l.channel==="google" && p.snapshot?.ads.some(a=>a.link && banned(a.link))) throw Error("Source contains a banned destination URL");
+      if (l.channel==="meta") {
+        if (p.currency!==config.currency("meta")) throw Error("Currency changed. Stage a new launch.");
+        await storage.verify(p);
+      }
+      if (l.parent_id) {
+        const parent=await db.getLaunch(l.parent_id);
+        if (parent?.status!=="pushed" || !p.results.every(r=>ads(parent).some(a=>a.target===r.target)))
+          throw Error("The parent ad was replaced or is no longer live");
+      }
+      await db.addEvent(id,{actor,action:"approved",detail:{hash}});
+    } catch(e) {
+      await save(l,"pending_approval",{error:e.message});
+      return {code:409,error:e.message};
+    }
+    let result;
+    try {
+      result=await writes.track({account:p.account,launchId:id},()=>push(l));
+    } catch(e) {
+      if (!group(p) || e.code==="LEASE_LOST") throw e;
+      const container=p.results[0];
+      fail(container,e);
+      if (e.newAdSetId) container.adId=e.newAdSetId;
+    }
+    await save(l,"pushing");
+    return finish(l,actor,result);
   });
 }
-module.exports={approveLaunch,ads,setStatus};
+
+async function repair(l,opts,actor) {
+  if (l.status!=="pushed" || !l.external_id || l.package.account!==config.account(l.channel))
+    throw Error("Review the launch and account before copying more ads");
+  const todo=missing(l).filter(r=>r.target!=="container");
+  if (!todo.length || !group(l.package)) throw Error("No missing ads");
+  await save(l,"pushing");
+  let result;
+  try {
+    result=await writes.track({launchId:l.id,account:l.package.account},()=>l.channel==="google"
+      ? google.duplicateAdGroup(l.package,{existingGroup:l.external_id,missing:new Set(todo.map(r=>r.target))})
+      : meta.copyMissingAds(todo.map(r=>r.sourceAdId),l.external_id,opts));
+    copies(l,result);
+  } catch(e) {
+    if (e.code==="LEASE_LOST") throw e;
+    fail(todo[0],e);
+    await finish(l,actor);
+    throw e;
+  }
+  return finish(l,actor,result);
+}
+
+module.exports={approveLaunch,ads,setStatus,locked,save,finish,record,repair};
