@@ -1,9 +1,8 @@
 import { parseArgs } from "node:util";
-import { Graphed } from "@graphed-inc/sdk";
 import { destroyDb, getDb } from "@app/core";
 import { applyOpenerPreview, runOpeners } from "@app/core/tam/openers";
 
-// Model-written opening lines (core/tam/openers.ts). Opus 5.5 via the Graphed OpenRouter proxy, ~1–2¢ a line, $3 cap a run.
+// Model-written opening lines (core/tam/openers.ts). Opus 5.6 through AI Gateway, ~1–2¢ a line, $3 cap a run.
 //   npm run openers -- --top 50 --dry-run     drafts only → app_settings.opener_preview
 //   npm run openers -- --top 50               saves them on the accounts (shown on the account page)
 //   npm run openers -- --ids 123,456          rewrite specific accounts
@@ -13,7 +12,7 @@ const { values } = parseArgs({ options: { top: { type: "string" }, ids: { type: 
 
 try {
   if (values["apply-preview"]) await applyOpenerPreview(getDb());
-  else await runOpeners(getDb(), new Graphed(), {
+  else await runOpeners(getDb(), {
     top: values.top ? Number(values.top) : 50,
     ids: values.ids ? values.ids.split(",").map((s) => s.trim()).filter(Boolean) : undefined,
     dryRun: !!values["dry-run"],

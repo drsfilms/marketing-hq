@@ -23,7 +23,6 @@
   },
   "dependencies": {
     "@app/core": "*",
-    "@graphed-inc/sdk": "^0.0.4",
     "kysely": "^0.27.6"
   }
 }

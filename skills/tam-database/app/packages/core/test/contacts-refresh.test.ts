@@ -19,16 +19,16 @@ describe("founderBucket", () => {
 describe("decideDeparture", () => {
   const c = { title: "Controller", linkedin_url: "https://www.linkedin.com/in/x" };
   const doms = ["acme.com", "acmeshop.co"];
-  it("same domain is still_here", () => assert.equal(decideDeparture(c, { company_domain: "acme.com", current_employer: "Acme" }, doms, "Acme"), "still_here"));
+  it("same domain is still_here", () => assert.equal(decideDeparture(c, { domain: "acme.com", company: "Acme" }, doms, "Acme"), "still_here"));
   it("subdomain relation is still_here", () => {
-    assert.equal(decideDeparture(c, { company_domain: "shop.acme.com" }, doms, "Acme"), "still_here");
-    assert.equal(decideDeparture(c, { current_employer_website: "https://www.acme.com/" }, ["shop.acme.com"], "Acme"), "still_here");
+    assert.equal(decideDeparture(c, { domain: "shop.acme.com" }, doms, "Acme"), "still_here");
+    assert.equal(decideDeparture(c, { domain: "https://www.acme.com/" }, ["shop.acme.com"], "Acme"), "still_here");
   });
-  it("different domain but same employer name is still_here", () => assert.equal(decideDeparture(c, { company_domain: "acmebrands.io", current_employer: "Acme Brands Inc." }, doms, "Acme Brands"), "still_here"));
-  it("different company is left", () => assert.equal(decideDeparture(c, { company_domain: "globex.com", current_employer: "Globex Corporation" }, doms, "Acme Brands"), "left"));
+  it("different domain but same employer name is still_here", () => assert.equal(decideDeparture(c, { domain: "acmebrands.io", company: "Acme Brands Inc." }, doms, "Acme Brands"), "still_here"));
+  it("different company is left", () => assert.equal(decideDeparture(c, { domain: "globex.com", company: "Globex Corporation" }, doms, "Acme Brands"), "left"));
   it("null or no-employer result is unknown", () => {
     assert.equal(decideDeparture(c, null, doms, "Acme"), "unknown");
     assert.equal(decideDeparture(c, {}, doms, "Acme"), "unknown");
-    assert.equal(decideDeparture(c, { current_employer: "Globex" }, doms, "Acme"), "unknown");
+    assert.equal(decideDeparture(c, { company: "Globex" }, doms, "Acme"), "unknown");
   });
 });

@@ -1,11 +1,12 @@
 import { parseArgs } from "node:util";
 import { sql } from "kysely";
-import { Graphed } from "@graphed-inc/sdk";
+import { Services } from "@app/core/services";
 import { destroyDb, getDb } from "@app/core";
 import { approveJob, planEnrichment, runJob, settleBilling } from "@app/core/tam/enrichment";
+import { TOOLS } from "@app/core/tools";
 import { DEFAULT_CRM_EXCLUDE } from "@app/core/tam/crm-lifecycle";
 
-// SaaS revenue via Apollo organization enrich (apollo:organizations.enrich, $0.0092/match, a no-match is not billed).
+// SaaS revenue from the full company record (Apollo, $0.026 a company).
 // SaaS accounts often have a revenue band but no dollar figure; tier 1 = the ones with a live signal.
 //
 //   npm run saas-revenue -- --dry-run                      selection + cost + budget headroom, writes NOTHING
@@ -13,8 +14,8 @@ import { DEFAULT_CRM_EXCLUDE } from "@app/core/tam/crm-lifecycle";
 //   npm run saas-revenue -- --probe 25 --cap 0.25 --approval "<approver's words>" --by "<name>"
 //   npm run saas-revenue -- --tier signals --cap 24 --approval "<approver's words>" --by "<name>" [--chunk 250] [--concurrency 4]
 //
-// Resumable and loop-safe: accounts that already have an Apollo org lookup in the last 180 days (any adapter: apollo_org,
-// factors_apollo_org, funding_apollo_org) are not selected again, so a chunk can never re-plan the same accounts; a chunk
+// Resumable and loop-safe: accounts that already have an Apollo org lookup in the last 180 days (any adapter
+// in COMPANY_ADAPTERS) are not selected again, so a chunk can never re-plan the same accounts; a chunk
 // that makes no fresh calls (or a repeated account) stops the run. The approval text is whatever the caller passes, recorded
 // verbatim with a hard cap; nothing is hard-coded. Paid enrichment must already be enabled (admin paid enable).
 //
@@ -29,9 +30,9 @@ const { values } = parseArgs({
   },
 });
 
-const UNIT_USD = 0.0092;
+const { usd: UNIT_USD, maxUsd: MAX_USD } = TOOLS.company_full;
 const BY_PREFIX = "saas-revenue-apollo";
-const APOLLO_ADAPTERS = ["apollo_org", "factors_apollo_org", "funding_apollo_org"];
+const COMPANY_ADAPTERS = ["company_full", "apollo_org", "factors_apollo_org", "funding_apollo_org"];
 const db = getDb();
 const log = (m: string) => console.log(`${new Date().toISOString()} ${m}`);
 
@@ -43,7 +44,7 @@ const candidatesSql = (limit: number, opts: { probe?: boolean; excludeIds?: stri
     and a.hit_any_signal is true
     and (a.signal_expires->>'hit_any_signal' is null or (a.signal_expires->>'hit_any_signal')::timestamptz > now())
     and (a.crm_lifecycle is null or a.crm_lifecycle <> all(${[...DEFAULT_CRM_EXCLUDE]}::text[]))
-    and not exists (select 1 from provider_runs r where r.account_id = a.id and r.adapter = any(${APOLLO_ADAPTERS}::text[]) and r.created_at > now() - interval '180 days'
+    and not exists (select 1 from provider_runs r where r.account_id = a.id and r.adapter = any(${COMPANY_ADAPTERS}::text[]) and r.created_at > now() - interval '180 days'
       and (r.status in ('parsed', 'ready', 'reserved', 'started') or (r.status = 'failed' and r.attempts >= 2)))
     ${opts.excludeIds?.length ? sql`and a.id <> all(${opts.excludeIds}::bigint[])` : sql``}
   order by ${opts.probe ? sql`md5(a.id::text)` : sql`(a.sig_new_leader is true) desc, f.v desc nulls last,
@@ -95,8 +96,8 @@ async function dryRun(): Promise<void> {
     mode: "dry-run (nothing planned, approved or called)",
     selection: sel,
     wouldProbe: n || null,
-    worstCaseUsd: { probe25: Math.round(25 * UNIT_USD * 10000) / 10000, tier1: Math.round(sel.tier1_selectable_now * UNIT_USD * 100) / 100 },
-    adapter: { key: "apollo_org", toolId: "apollo:organizations.enrich", unitUsd: UNIT_USD, group: "revenue", note: "no-match is not billed; revenue only written for non-ecom when annual_revenue > 0" },
+    worstCaseUsd: { probe25: Math.round(25 * MAX_USD * 10000) / 10000, tier1: Math.round(sel.tier1_selectable_now * MAX_USD * 100) / 100 },
+    adapter: { key: "company_full", toolId: "company_full", unitUsd: UNIT_USD, group: "revenue", note: "revenue only written for non-ecom when annual_revenue > 0" },
     firstTenInOrder: top.rows,
     headroom: await headroom(),
   }, null, 2));
@@ -106,14 +107,14 @@ async function run(phase: "probe" | "tier", total: number, cap: number, approval
   const by = `${BY_PREFIX}-${phase}`;
   const chunk = phase === "probe" ? total : Number(values.chunk);
   const concurrency = Number(values.concurrency);
-  const graphed = new Graphed();
+  const services = new Services();
   const seen = new Set<string>();
   let done = 0;
   while (done < total) {
     const spent = await committed(BY_PREFIX);
     const remaining = Math.round((cap - spent) * 10000) / 10000;
-    if (remaining < UNIT_USD) { log(`cap $${cap} reached (committed $${spent.toFixed(4)})`); break; }
-    const want = Math.min(chunk, total - done, Math.floor(remaining / UNIT_USD));
+    if (remaining < MAX_USD) { log(`cap $${cap} reached (committed $${spent.toFixed(4)})`); break; }
+    const want = Math.min(chunk, total - done, Math.floor(remaining / MAX_USD));
     const ids = (await candidatesSql(want, { probe: phase === "probe", excludeIds: [...seen] }).execute(db)).rows.map((r) => r.id);
     if (!ids.length) { log("no accounts left to look up"); break; }
     if (ids.some((id) => seen.has(id))) { log("STOP: chunk repeats an account already attempted this run"); break; }
@@ -121,13 +122,13 @@ async function run(phase: "probe" | "tier", total: number, cap: number, approval
     const plan = await planEnrichment(db, { accountIds: ids, groups: ["revenue"], createdBy: by, stage: "batch" });
     if (plan.fetchCalls === 0) { log("nothing to buy in this chunk — stopping"); break; }
     await approveJob(db, plan.jobId, { capUsd: Math.min(plan.maxUsd, remaining), by: values.by!, approvalText: `${approval} [saas-revenue ${phase}; total cap $${cap}; chunk of ${ids.length}]` });
-    const report = await runJob(db, graphed.tools, plan.jobId, { concurrency, waitSeconds: 120 });
+    const report = await runJob(db, services.tools, plan.jobId, { concurrency, waitSeconds: 120 });
     done += ids.length;
     log(`${phase}: job ${plan.jobId} — ${report.items.freshCalls} lookups, ${report.accounts.enriched} with revenue, $${(report.usd.actualSettled + report.usd.pendingBillingWorstCase).toFixed(4)}; committed $${(await committed(BY_PREFIX)).toFixed(4)}`);
     if (report.stopReason) { log(`STOP — ${report.stopReason}`); break; }
     if (report.items.freshCalls === 0) { log("chunk made no fresh calls — stopping (loop guard)"); break; } // the instagram loop bug, not repeated
   }
-  await settleBilling(db, graphed.tools);
+  await settleBilling(db, services.tools);
   await status();
 }
 

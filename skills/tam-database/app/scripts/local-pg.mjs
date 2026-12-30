@@ -6,7 +6,7 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-// Data lives OUTSIDE the repo so `graphed deploy` can never upload it.
+// Data lives OUTSIDE the repo so it never ends up in an image.
 const DATA_DIR = join(homedir(), ".local/share/tam-database-pgdata");
 
 const pg = new EmbeddedPostgres({

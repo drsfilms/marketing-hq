@@ -1,8 +1,8 @@
-# TAM Database — shared account database on Graphed
+# TAM Database: a shared account database
 
-One persistent Postgres database (Graphed-managed) that holds a company's total addressable market (TAM): every
+One Postgres database that holds a company's total addressable market (TAM): every
 target account, the evidence behind every value, and what the go-to-market team knows about it. On top of it: a
-private team web app, a read-only agent API, budget-capped enrichment through Graphed Tools, and daily jobs that
+private team web app, a read-only agent API, budget-capped enrichment, and daily jobs that
 keep HubSpot state, website intent and sales-call intel on each account.
 
 **Rule:** query the database first, reuse what was already bought, enrich only the missing or stale fields for a
@@ -15,7 +15,7 @@ agents: [TEAM_ACCOUNT_DATABASE.md](TEAM_ACCOUNT_DATABASE.md).
 | --- | --- | --- |
 | Accounts | One account per domain from TAM imports (CSV / XLSX), HubSpot and discovery sources, each value with its source and date | `importer.ts`, `current.ts`, `fields.ts` |
 | HubSpot state | Lifecycle stage, owner, last contacted, lost deals and their competitor, free sign-ups; customers and open deals hidden by default | `crm-lifecycle.ts`, `crm-deals.ts`, `signups.ts` |
-| Enrichment | Revenue, firmographics, store / brand age, competitor tech, international, social, through Graphed Tools on credits, plan → approve → run with caps | `enrichment.ts`, `adapters.ts`, `prices.ts` |
+| Enrichment | Revenue, firmographics, store / brand age, competitor tech, international, social: paid lookups through Monid, plan → approve → run with caps | `enrichment.ts`, `adapters.ts`, `../tools.ts` |
 | Website intent (optional) | Visits to your site resolved to companies (Factors), page types, trend, intent score | `factors.ts`, `factors-run.ts` |
 | Call intel | Meeting notes and lost deals read by a model: tool in use, renewal, pains, trigger, real lost reason | `call-intel.ts`, `call-taxonomy.ts` |
 | Why now | A stored score per account from dated signals (visits, renewals, hires, sign-ups, lost-deal revisits, growth) | `why-now.ts`, `priority.ts` |
@@ -59,24 +59,25 @@ Every model prompt, play line, brief line, proof match and website rule reads th
 
 Keys starting with `_` are notes and are ignored.
 
-### `clients/hubspot.json` — where your CRM is
+### `clients/hubspot.json` — how your CRM is read
+
+The key is the secret `HUBSPOT_TOKEN` (a Service Key or private app token with read scopes). Without it the app works, and
+nothing is known about customers.
 
 | Key | Meaning |
 | --- | --- |
-| `schema` | The warehouse schema of your HubSpot connector, e.g. `hubspot_ab12cd`. Find it with `graphed warehouse query -- "SELECT name FROM system.databases WHERE name LIKE 'hubspot_%'"`. |
 | `portal_id` | Your HubSpot portal id. Only used to link accounts to their HubSpot record; empty = no links. |
 | `signup_form_id` | The HubSpot form whose submissions count as free product sign-ups. Empty = no sign-up signals. |
 | `min_companies` | A sync that reads fewer HubSpot companies than this is treated as an outage and writes nothing. |
 | `lifecycle_stages` | Extra `lifecyclestage` values per app stage, for portals with custom stages, e.g. `{"churned": ["1001"]}`. HubSpot's standard stages are mapped already. |
 | `signup_fields` | Optional HubSpot contact properties your product writes for a sign-up: `score` (a number), `flag` (a yes/no), `integration` (what they connected), each `{ "property": "...", "label": "..." }`. Shown on the account page and used by the sign-up play. |
-| `fields` | Your portal's custom properties, by role: `missing_integration`, `how_heard`, `contact_how_heard`, `competition`, `identify_pain`, `closed_lost_reason`, `lost_reason_picklist`, `competitor_used`, `contact_competitor_used`, `competitor_renewal_date` (deal / contact), `business_segment`, `parent_industry`, `enrich_status` (company). Value = the property's internal name (`property_` prefix optional); `""` turns a role off. Missing roles use neutral defaults (`property_competitor_used`, …). |
+| `fields` | Your portal's custom properties, by role: `missing_integration`, `how_heard`, `contact_how_heard`, `competition`, `identify_pain`, `closed_lost_reason`, `lost_reason_picklist`, `competitor_used`, `contact_competitor_used`, `competitor_renewal_date` (deal / contact), `business_segment`, `parent_industry`, `enrich_status` (company). Value = the property's internal name; `""` turns a role off. Missing roles use neutral defaults (`competitor_used`, …). |
 | `sales_pipeline_label` | The deal pipeline (its HubSpot label) whose lost deals are read for real lost reasons. `""` = every pipeline. |
 | `call_notes` | Which HubSpot notes are recorded sales calls: `host` = a link every recorder note contains (default `app.fireflies.ai`), `exclude_markers` = words that mark notes to skip (e.g. headings of AI research notes). |
 
 Portals differ: custom properties are read when the portal has them and read as empty when it does not
 (`hf()` / `hcf()` in `packages/core/src/tam/hubspot.ts`), so the same SQL runs on any portal. Config values that reach
-warehouse SQL are checked when the file is read (property names `property_[a-z0-9_]+`, hosts, markers, slugs) or sent
-as query parameters.
+SQL are checked when the file is read (property names `[a-z0-9_]+`, hosts, markers, slugs) or sent as query parameters.
 
 ## Layout
 
@@ -88,7 +89,10 @@ as query parameters.
 | `packages/core/src/tam/importer.ts` | Idempotent, resumable CSV / XLSX import with review queue and reconciliation. |
 | `packages/core/src/tam/current.ts` | Observations → current best values (precedence, then newest). |
 | `packages/core/src/tam/query.ts` | Allowlisted filters shared by UI, API and export. |
-| `packages/core/src/tam/enrichment.ts`, `adapters.ts`, `prices.ts` | Plan → approve → run / resume / settle; budget reservations; provider adapters. |
+| `packages/core/src/tools.ts` | Every paid lookup: its sources in order, its price and its limit. The calls themselves are in `@app/client` (shared/web/client). |
+| `packages/core/src/tam/enrichment.ts`, `adapters.ts` | Plan → approve → run / resume / settle; budget reservations; what each lookup fills in. |
+| `packages/core/src/tam/hubspot-sync.ts` | Copies the HubSpot records the app reads into the `hs_…` tables. |
+| `packages/core/src/admin-run.ts` | Runs the admin commands over HTTP. |
 | `packages/core/src/migrations/` | Numbered TypeScript migrations (Kysely). |
 | `packages/dashboard` | Next.js app: Accounts, account page, Top, Plays, Segments, Data dictionary, Admin; `/api/v1/*` read API. |
 | `packages/jobs/src/*.ts` | Admin commands and the scheduled jobs. |
@@ -99,6 +103,7 @@ as query parameters.
 No Docker needed: the repo ships an embedded Postgres.
 
 ```sh
+node ../../../shared/web/app.mjs prepare .   # copies @app/client in; npm install needs it (give the right path to shared/web)
 npm install
 npm run db:local          # embedded Postgres on :5432, data kept outside the repo
 npm run release           # migrations + data dictionary (+ team role if TEAM_DB_PASSWORD is set)
@@ -107,20 +112,19 @@ npm run dev               # the dashboard
 ```
 
 `docker compose up -d` (see `docker-compose.yml`) works too if you prefer Docker; `.env.example` has the matching
-`DATABASE_URL`. Commands that call Graphed Tools or the warehouse run locally under `graphed dev run -- …`, which
-injects the credentials.
+`DATABASE_URL`. The tests take another server with `TEST_ADMIN_DATABASE_URL`. Paid lookups run locally only with
+`MONID_API_KEY` in the environment, and then they cost real money.
 
-Before `graphed deploy`, delete `packages/dashboard/.next-dev` if it exists (the deploy archive does not exclude it).
-
-## Scheduled jobs (`graphed.yaml`)
+## Scheduled jobs (`app.json`)
 
 | Job | When | What | Cost |
 | --- | --- | --- | --- |
-| `crm-daily` | 7:00 ET daily | HubSpot lifecycle, owner, last contacted; deal competitors and lost deals; integration gaps; call intel; sign-ups; champion check; HubSpot names; why-now score | Warehouse reads free; call intel model reads capped per run and per month |
+| `crm-daily` | 7:00 ET daily | HubSpot lifecycle, owner, last contacted; deal competitors and lost deals; integration gaps; call intel; sign-ups; champion check; HubSpot names; why-now score | HubSpot free; call intel and the champion check only while paid lookups are enabled, capped per run and per month |
 | `crm-hourly` | :15 past, 8–19 ET, weekdays | Lifecycle, owner and last contacted only, so a claimed account leaves the open lists within about two hours | Free |
 
-Optional jobs need a vendor key of your own. Add them to `graphed.yaml` with the secret set
-(`graphed secrets set <NAME>`); a declared-but-unset secret holds the deploy:
+Optional jobs need a vendor key of your own, set with `app.mjs secret <app dir> <NAME>`. Add the job to `jobs` in `app.json`,
+for example `{ "name": "prospects-daily", "command": "npm run job:prospects-daily", "cron": "0 6 * * *", "timezone":
+"America/New_York", "timeoutSeconds": 7200, "retries": 0 }`, and deploy again:
 
 | Job | Command | Secrets | What |
 | --- | --- | --- | --- |
@@ -128,42 +132,49 @@ Optional jobs need a vendor key of your own. Add them to `graphed.yaml` with the
 | `prospects-daily` | `npm run job:prospects-daily` | `STORELEADS_TOKEN` | Discovery sources (funding feed, HubSpot, Store Leads, sales-call companies) through the ICP gate; store growth, contact refresh, hires |
 | `audiences-daily` | `npm run job:audiences-daily` | `PRIMER_API_KEY` | Pushes ad-audience plays to Primer |
 
-## Admin runbook (cloud)
+## Admin runbook
 
-Everything runs on the deployed image with `graphed exec --project tam-database -- …` (database, storage and
-Tools credentials injected).
+The commands run in the deployed app through `/api/admin/run`, which needs the login and `ADMIN_KEY`. The skill's
+`scripts/admin.mjs` starts one, sends the file it needs, and prints the output:
+
+```sh
+export ADMIN_KEY=… CF_ACCESS_CLIENT_ID=… CF_ACCESS_CLIENT_SECRET=…
+ADMIN="node <skill-dir>/scripts/admin.mjs https://<app>"
+```
+
+`$ADMIN <script> …` is the same as `npm run <script> -- …` in this folder with the app's `DATABASE_URL` and keys set.
 
 **Import the TAM (or any later export):**
 
 ```sh
-graphed storage upload ~/Downloads/tam.csv imports/tam.csv --project tam-database
-graphed exec --project tam-database -- npm run import -- --storage-key imports/tam.csv --as-of 2026-01-31
+$ADMIN import --file ~/Downloads/tam.csv --as-of 2026-01-31
 # re-running the same file is a no-op; --reprocess re-checks it; --resume continues a crashed run
+# the original stays in the app's R2 bucket: --storage-key imports/<sha>/tam.csv imports it from there
 # other exports: --profile storeleads_export | generic  --source <name>
 ```
 
 **Enrichment (paid — always the staged trial first):**
 
 ```sh
-graphed exec --project tam-database -- npm run enrich -- prices        # live catalog vs coded prices
-graphed exec --project tam-database -- npm run enrich -- plan --domains brand.com --groups brand_age,revenue,competitor_tech --stage trial_1 --by <you>
+$ADMIN enrich prices        # live prices vs the ones in the code, free
+$ADMIN enrich plan --domains brand.com --groups brand_age,revenue,competitor_tech --stage trial_1 --by <you>
 #   → dry run: covered / reused / to buy, estimated and worst-case cost; no calls made
-graphed exec --project tam-database -- npm run admin -- limits set --daily 1 --monthly 5 --by <you>
-graphed exec --project tam-database -- npm run admin -- paid enable --by <you>      # global kill switch (default off)
-graphed exec --project tam-database -- npm run enrich -- approve --job 1 --cap 0.05 --by "<approver>" --text "<the approval, in their words>"
-graphed exec --project tam-database -- npm run enrich -- run --job 1
-graphed exec --project tam-database -- npm run enrich -- settle
-graphed exec --project tam-database -- npm run enrich -- report --job 1
-graphed exec --project tam-database -- npm run admin -- paid disable --by <you>
+$ADMIN admin limits set --daily 1 --monthly 5 --by <you>
+$ADMIN admin paid enable --by <you>      # global kill switch (default off)
+$ADMIN enrich approve --job 1 --cap 0.05 --by "<approver>" --text "<the approval, in their words>"
+$ADMIN enrich run --job 1
+$ADMIN enrich settle
+$ADMIN enrich report --job 1
+$ADMIN admin paid disable --by <you>
 ```
 
 Stages: **1 account → review → 10 accounts → review → individually approved small batches.** A cap covers the worst
 case of calls already started; the runner stops dispatching before a cap could be exceeded, and pending billing keeps
 its reservation until it settles. Spend limits start at zero and paid enrichment starts disabled. Improved parsers
 can be re-applied to stored results for free with `enrich -- reparse --adapter <key>`. A larger staged trial over a
-stratum: `npm run trial -- --stratum shopify|ecom_other|saas|all --batch 10-25 --batches N` (`--status` for totals).
+stratum: `$ADMIN trial --stratum shopify|ecom_other|saas|all --batch 10-25 --batches N` (`--status` for totals).
 
-**Other admin commands** (`npm run admin -- …`, see `packages/jobs/src/admin.ts`):
+**Other admin commands** (`$ADMIN admin …`, see `packages/jobs/src/admin.ts`):
 
 ```sh
 keys create --name "<teammate or agent>" --by <you> [--scopes contacts,customers] [--expires-days 90]
@@ -179,20 +190,20 @@ integrations list | ship --slug x --date YYYY-MM-DD [--note "..."] | unship --sl
 stats                                                  # table counts + access mode
 ```
 
-**HubSpot and call intel** (`npm run crm -- …`):
+**HubSpot and call intel:**
 
 ```sh
-npm run crm                                            # the crm-daily job
-npm run crm -- --only lifecycle                        # the crm-hourly job
-npm run crm -- --ae-teams <team ids>                   # which HubSpot teams count as AEs (then syncs)
-npm run crm -- --ae-include <owner id> --ae-exclude <owner id>
-npm run crm -- --only calls --limit 25                 # call-intel sample
-npm run crm -- --only calls --all-notes --sources lost_deal --limit 25   # real-lost-reason sample
-npm run crm -- --only signups --dry-run
-npm run crm -- --only gaps | champions | names
+$ADMIN crm                                             # the crm-daily job
+$ADMIN crm --only lifecycle                        # the crm-hourly job
+$ADMIN crm --ae-teams <team ids>                   # which HubSpot teams count as AEs (then syncs)
+$ADMIN crm --ae-include <owner id> --ae-exclude <owner id>
+$ADMIN crm --only calls --limit 25                 # call-intel sample
+$ADMIN crm --only calls --all-notes --sources lost_deal --limit 25   # real-lost-reason sample
+$ADMIN crm --only signups --dry-run
+$ADMIN crm --only gaps | champions | names
 ```
 
-**Openers:** `npm run openers -- --top 50 --dry-run` → review `app_settings.opener_preview` → `--apply-preview`;
+**Openers:** `$ADMIN openers --top 50 --dry-run` → review `app_settings.opener_preview` → `--apply-preview`;
 `--ids a,b` rewrites specific accounts; `--cap`, `--concurrency`.
 
 ## How the pieces work
@@ -230,14 +241,14 @@ When a prospect asks for an integration you don't have (deal field "missing inte
 ### Website intent (Factors, optional)
 
 Factors resolves visitors' IP addresses to companies. A daily report file in project storage
-(`factors/report/<day>.json`, put there with `npm run factors -- upload --file r.json --day YYYY-MM-DD` or by your own
+(`factors/report/<day>.json`, put there with `$ADMIN factors upload --file r.json --day YYYY-MM-DD` or by your own
 routine) is used for discovery only; every rollup comes from the Factors journey API (secret `FACTORS_API_KEY`).
 Pages are classified with `site_paths` from `clients/company.json`; `app_hosts` and `app_paths` mark product use;
 `internal_hosts` never count. Bots (15+ sessions in 30 days, 70%+ under 3 seconds) are flagged and excluded.
 Changing page classes: bump `CLASSIFY_VERSION` so stored events are re-classified. New companies that pass the ICP
 gate (`factors-gate.ts`) are added automatically when auto-add is on; changing gate rules: bump `GATE_RULES_VERSION`
 so earlier automatic rejections are re-checked. Journey pacing and the daily cap live in `app_settings`
-(`npm run factors -- set --pacing-ms … --journey-cap …`).
+(`$ADMIN factors set --pacing-ms … --journey-cap …`).
 
 ### Plays, top accounts and why now
 
@@ -245,7 +256,7 @@ Plays (`plays.ts`) rest on derived signals, not plain filters: a play is a list 
 `/top` (`topFilters()` in `priority.ts`) = accounts with at least 3 why-now intent points, not owned by an AE, not
 contacted in 30 days, within the size limits, ranked by the stored why-now score. `refreshWhyNow()` stores the score
 at the end of the daily jobs. `bestContacts()` picks one person per row; a verified email beats catch-all beats
-unchecked (email verification through Graphed Tools, cached 90 days, capped per month).
+unchecked (email verification is a paid lookup, cached 90 days, capped per month).
 
 ### Briefs, openers and proof
 
@@ -274,13 +285,13 @@ Bad fit (hidden from every list, play, export and ad audience until cleared), Wr
 Ad plays can be pushed daily to Primer as a company dataset (`ad-audience-sync.ts`, `primer.ts`). The full list goes
 every day; leavers go to an exits dataset (Primer's ingest can't delete), so the audience must be *within the main
 dataset and exclude the exits dataset*. A run that would drop more than half of a live list is refused as a likely
-outage (`--force` overrides). `npm run audiences -- --dry-run` shows today's list and diff.
+outage (`--force` overrides). `$ADMIN audiences --dry-run` shows today's list and diff.
 
 ## Access model
 
-- Web app: private behind the Graphed gateway. `/admin` additionally needs `ADMIN_KEY`: a login sets a signed cookie
+- Web app: private behind Cloudflare Access. `/admin` additionally needs `ADMIN_KEY`: a login sets a signed cookie
   (HMAC of its issue time, keyed from `ADMIN_KEY`) that the server accepts for 12 hours; logins are throttled to 10
-  tries per 10 minutes. The gateway passes no signed-in user that the app can trust, so team actions are logged as
+  tries per 10 minutes. The app does not check who is signed in, so team actions are logged as
   "<company> team", never under a name read from a request header.
 - `/api/v1/*`: the only public paths; every route requires a reader key (sha256-hashed in `api_keys`), not revoked and
   not past `expires_at`. Per key: 60 requests a minute, exports 10 an hour (in-memory token buckets per web process),
@@ -288,11 +299,13 @@ outage (`--force` overrides). `npm run audiences -- --dry-run` shows today's lis
   (contact names / emails / LinkedIn, named hires, champions and sign-ups, website events, the `sequence` export);
   without `customers` any filter or segment that would return current customers gets `403`. `last_used_at` is
   written at most once a minute. CSV cells that a spreadsheet would run as a formula are prefixed with `'`.
-- Graphed's managed Postgres refuses `CREATE ROLE`, so the deployed app runs team reads on the **owner credentials**
-  in READ ONLY sessions with a 15 s statement timeout; the only team writes are the `teamWrite()` inserts (segments,
-  exports, refresh requests). READ ONLY here is a guard against bugs, not a security boundary: the connection holds
-  owner rights, and any code path that runs `set transaction read write` (as `teamWrite()` does) can write anything.
-  The real boundaries are the Graphed gateway, the allowlisted filters (no free-form SQL) and the API key checks. Set `TEAM_DB_PASSWORD` where a reader role is available: team reads then use the
-  `tam_team` role (SELECT on data, INSERT only on segments / exports / refresh requests, no access to `api_keys`).
-- Not enforceable by this app: anyone with a session on the Graphed account can use Graphed Tools or `graphed exec`
-  directly. Keep Graphed access to people who should have it.
+- `/api/admin/*`: behind the login, and every request needs `ADMIN_KEY` in the header `x-admin-key`. Only the scripts listed
+  in `admin-run.ts` run, one at a time, and a file argument may only point to a file that was just uploaded.
+- Team reads run on the **owner credentials** in READ ONLY sessions with a 15 s statement timeout; the only team writes
+  are the `teamWrite()` inserts (segments, exports, refresh requests). READ ONLY here is a guard against bugs, not a
+  security boundary: the connection holds owner rights, and any code path that runs `set transaction read write` (as
+  `teamWrite()` does) can write anything. The real boundaries are the login, the allowlisted filters (no free-form SQL) and
+  the API key checks. Where the database user may create roles, set the secret `TEAM_DB_PASSWORD` (16 characters or more):
+  the app then makes the role `tam_team` when it starts and uses it for team reads (SELECT on data, INSERT only on segments /
+  exports / refresh requests, no access to `api_keys` or to HubSpot's own records). It needs a server that takes a
+  plain user name in the login; PlanetScale's names carry more than that, so leave it unset there.

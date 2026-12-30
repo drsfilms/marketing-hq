@@ -46,8 +46,8 @@ describe("signups", () => {
     assert.equal(aggregateAccount([]), null);
   });
 
-  it("folds warehouse rows into one person with company domains", () => {
-    const base = { cid: "9", email: "Bo@acme.com", first: "Bo", last: "Z", title: "Marketing", li: "https://linkedin.com/in/Bo-Z/", at: "2026-07-09 04:48:14.352000", score: "3", flag: "true", integ: "SHOPIFY", extra: null };
+  it("folds rows into one person with company domains", () => {
+    const base = { cid: "9", email: "Bo@acme.com", first: "Bo", last: "Z", title: "Marketing", li: "https://linkedin.com/in/Bo-Z/", at: "2026-07-09T04:48:14.352Z", score: "3", flag: "true", integ: "SHOPIFY", extra: null };
     const [p] = foldRows([{ ...base, dom: "acme.com", web: null }, { ...base, dom: null, web: "https://www.acme.co" }]);
     assert.deepEqual(p.domains.sort(), ["acme.co", "acme.com"]);
     assert.equal(p.score, 3);

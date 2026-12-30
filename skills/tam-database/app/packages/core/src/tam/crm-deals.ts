@@ -1,13 +1,12 @@
 import { sql, type Kysely } from "kysely";
-import type { Graphed } from "@graphed-inc/sdk";
 import type { Database } from "../db/types";
 import { companyDomains, hubspotTime } from "./crm-lifecycle";
 import { competitors, matchTool, toolSlugs } from "./company";
 import { refreshCurrent } from "./current";
-import { hcf, hubspotSchema, loadHubspotFields, hf } from "./hubspot";
+import { hcf, hf } from "./hubspot";
 
 // HubSpot deal property competitor_used → the account's competitor tech and a win-back state.
-// Free (warehouse), run by crm-daily after the lifecycle sync. Competitors come from clients/company.json.
+// Free (reads the synced deals), run by crm-daily after the lifecycle sync. Competitors come from clients/company.json.
 //
 //   lost or open deal naming a tool   → tech_<tool> = confirmed (a rep heard it on a call)
 //   won deal naming a tool            → they switched from it to us, so no tech_<tool>
@@ -16,7 +15,6 @@ import { hcf, hubspotSchema, loadHubspotFields, hf } from "./hubspot";
 //
 // Per (account, tool) the newest deal decides, so a later win cancels an earlier loss.
 
-const HUBSPOT_SCHEMA = hubspotSchema();
 const SOURCE = "hubspot_deals";
 // A rep-logged tool must beat a storefront scan's no-match (provider, 50), so this sits at the
 // curated-import level rather than provider level.
@@ -43,28 +41,22 @@ export interface DealSyncReport {
 
 type Deal = { slug: LostTo; outcome: "lost" | "won" | "open"; at: number; renewal: number | null };
 
-const truthy = (v: unknown) => v === true || v === 1 || v === "1" || v === "true";
+const truthy = (v: string | null) => v === "true" || v === "1";
 const ymd = (t: number) => new Date(t).toISOString().slice(0, 10);
 
-export async function syncDealCompetitors(db: Kysely<Database>, graphed: Graphed, opts: { log?: (m: string) => void } = {}): Promise<DealSyncReport> {
+export async function syncDealCompetitors(db: Kysely<Database>, opts: { log?: (m: string) => void } = {}): Promise<DealSyncReport> {
   const log = opts.log ?? (() => {});
   type Row = {
-    deal: string; comp: string | null; lost: unknown; won: unknown; lost_at: string | null; won_at: string | null; close: string | null;
+    deal: string; comp: string | null; lost: string | null; won: string | null; lost_at: string | null; won_at: string | null; close: string | null;
     renewal: string | null; company: string; dom: string | null; web: string | null; extra: string | null;
   };
-  await loadHubspotFields(graphed);
-  const { results } = await graphed.warehouse.query<Row>(
-    `select toString(d.deal_id) as deal, ${hcf("deal", "competitor_used", "d.")} as comp,
-       d.property_hs_is_closed_lost as lost, d.property_hs_is_closed_won as won,
-       toString(d.property_hs_v_2_date_entered_closedlost) as lost_at, toString(d.property_hs_v_2_date_entered_closedwon) as won_at,
-       toString(d.property_closedate) as close, toString(${hcf("deal", "competitor_renewal_date", "d.")}) as renewal,
-       toString(c.id) as company, c.property_domain as dom, c.property_website as web, ${hf("company", "property_hs_additional_domains", "c.")} as extra
-     from ${HUBSPOT_SCHEMA}.deal d
-     join (select distinct deal_id, company_id from ${HUBSPOT_SCHEMA}.deal_company) dc on dc.deal_id = d.deal_id
-     join ${HUBSPOT_SCHEMA}.company c on c.id = dc.company_id
-     where coalesce(d._fivetran_deleted, false) = false and coalesce(c._fivetran_deleted, false) = false
-       and ${hcf("deal", "competitor_used", "d.")} is not null and ${hcf("deal", "competitor_used", "d.")} <> ''`,
-  );
+  const comp = sql.raw(hcf("competitor_used", "d"));
+  const { rows: results } = await sql<Row>`select d.id as deal, ${comp} as comp, ${sql.raw(hf("hs_is_closed_lost", "d"))} as lost, ${sql.raw(hf("hs_is_closed_won", "d"))} as won,
+      ${sql.raw(hf("hs_v2_date_entered_closedlost", "d"))} as lost_at, ${sql.raw(hf("hs_v2_date_entered_closedwon", "d"))} as won_at,
+      ${sql.raw(hf("closedate", "d"))} as close, ${sql.raw(hcf("competitor_renewal_date", "d"))} as renewal,
+      c.id as company, ${sql.raw(hf("domain", "c"))} as dom, ${sql.raw(hf("website", "c"))} as web, ${sql.raw(hf("hs_additional_domains", "c"))} as extra
+    from hs_deal d join hs_link l on l.from_type = 'deal' and l.from_id = d.id join hs_company c on c.id = l.company_id
+    where ${comp} <> ''`.execute(db);
   const now = Date.now();
   const byId = new Map<string, Deal[]>();
   const byDomain = new Map<string, Deal[]>();
@@ -132,7 +124,11 @@ export async function syncDealCompetitors(db: Kysely<Database>, graphed: Graphed
       renewals.push(next.renewal);
     }
   }
-  if (deals.size === 0) throw new Error("no HubSpot deals with a competitor came back from the warehouse — refusing to clear win-back state");
+  // No deal at all while accounts carry deal state: the deals were not read. Deals without a competitor are fine.
+  if (deals.size === 0 && !(await db.selectFrom("hs_deal").select("id").limit(1).executeTakeFirst())) {
+    const written = await db.selectFrom("observations").select("id").where("source_name", "=", SOURCE).where("status", "=", "active").limit(1).executeTakeFirst();
+    if (ids.length || written) throw new Error("no HubSpot deals are stored — refusing to clear win-back state");
+  }
 
   for (let i = 0; i < ids.length; i += 5000) {
     await sql`update accounts a set crm_lost_to = v.lost_to, crm_lost_at = v.lost_at, crm_competitor_renewal = v.renewal

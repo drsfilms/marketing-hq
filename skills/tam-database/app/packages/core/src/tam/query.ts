@@ -86,7 +86,7 @@ export const FilterSchema = z
     call_within_days: num, //                            a sales call / cc: summary about them in the last N days
     added_within_days: num, //                           added to the TAM in the last N days
     breakout: bool, //                                   new store with a growth reason (store-signals.ts)
-    money_hire_within_days: num, //                      a buyer-title leader (money-titles.ts) started in the last N days (GetLeads)
+    money_hire_within_days: num, //                      a buyer-title leader (money-titles.ts) started in the last N days
     champion: bool, //                                   a contact from one of our customers works here now
     followers_min: num, //                               biggest social following (Instagram or Store Leads networks) at least N
     audience_ratio_min: num, //                          followers per $1M of estimated annual sales at least N (celebrity / creator stores)

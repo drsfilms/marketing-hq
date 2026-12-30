@@ -21,7 +21,7 @@ import { exportRows } from "./query";
 // rejects id-only rows, the exits dataset still does the job.
 //
 // Guard: a run that would drop more than half the live list (and over 50 accounts) is refused as a likely data
-// outage, like crm-daily refusing on a thin warehouse. `--force` overrides it.
+// outage, like crm-daily refusing on a thin HubSpot copy. `--force` overrides it.
 
 export const AUDIENCE_SYNC_APPROVAL =
   "Standing approval: keep this ad play's live account list in its Primer audience, updated once a day, for Meta and paid social ads.";
@@ -30,7 +30,7 @@ export const AUDIENCE_SYNC_APPROVAL =
 export const AUDIENCE_SYNCS = [
   {
     slug: "ads-new-stores-2m",
-    primer_audience_name: "New Ecom Stores, TAM warehouse",
+    primer_audience_name: "New Ecom Stores, TAM database",
     primer_dataset: "tam_new_ecom_stores",
     primer_exit_dataset: "tam_new_ecom_stores_exits",
     approved_by: "admin",
@@ -38,7 +38,7 @@ export const AUDIENCE_SYNCS = [
   },
   {
     slug: "ads-best-fit-ecom-unreached",
-    primer_audience_name: "Ecom brands never reached, TAM warehouse",
+    primer_audience_name: "Ecom brands never reached, TAM database",
     primer_dataset: "tam_ecom_never_reached",
     primer_exit_dataset: "tam_ecom_never_reached_exits",
     approved_by: "admin",
@@ -148,7 +148,7 @@ export async function syncAudience(db: Kysely<Database>, slug: string, opts: { d
     const key = primerIngestKey();
     if (!key) {
       res.status = "no_key";
-      return await finish(res, "PRIMER_API_KEY is not set; nothing sent. Set it with graphed secrets set PRIMER_API_KEY --value …");
+      return await finish(res, "PRIMER_API_KEY is not set; nothing sent. Set the secret PRIMER_API_KEY.");
     }
 
     // 3. Send. The full list goes every day: Primer clears any field missing on a resent id, so partial sends

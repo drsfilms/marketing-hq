@@ -1,6 +1,6 @@
 import type { Kysely } from "kysely";
-import type { Graphed } from "@graphed-inc/sdk";
 import { z } from "zod";
+import { BEST, Budget, llm, parseJson } from "@app/client";
 
 import type { Database } from "../db/types";
 import { company, companyFacts, competitors, pageTopicFor, painPoints, sitePath } from "./company";
@@ -19,7 +19,7 @@ import { nextRenewal, whyNow, type WhyNowRow, type WhyNowTag } from "./why-now";
 // Either way: very short, and built on what the TAM knows that a generic vendor doesn't (that's the point of it).
 // Every company fact (what we sell, approved claims, offers, extra rules) comes from clients/company.json.
 
-const MODEL = "anthropic/claude-opus-5.5";
+const MODELS = ["anthropic/claude-opus-5.6", ...BEST.filter((m) => !m.includes("opus"))]; // the lines people read: the best model first
 export const OPENER_MAX_CHARS = 280; // with "Hi Firstname, " it still fits LinkedIn's 300-character connection note for most names
 const RUN_CAP_USD = 3;
 
@@ -179,43 +179,32 @@ function userPrompt(name: string, f: OpenerFacts): string {
   ].join("\n");
 }
 
-async function ask(graphed: Graphed, messages: { role: string; content: string }[]): Promise<{ text: string; usd: number }> {
-  const res = await fetch(graphed.openRouter.chatCompletionsUrl(), {
-    method: "POST",
-    headers: { "content-type": "application/json", authorization: `Bearer ${graphed.token}` },
-    body: JSON.stringify({ model: MODEL, temperature: 0.4, max_tokens: 2000, response_format: { type: "json_object" }, messages }),
-    signal: AbortSignal.timeout(90_000),
-  });
-  if (!res.ok) throw new Error(`HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`);
-  const body = (await res.json()) as { choices?: { message?: { content?: string } }[]; usage?: { cost?: number } };
-  return { text: body.choices?.[0]?.message?.content ?? "", usd: Number(body.usage?.cost ?? 0) };
-}
+export interface OpenerResult { accountId: string; name: string; tier: OpenerTier; fact: string; opener: string | null; problems: string[]; usd: number; model?: string; error?: string }
 
-export interface OpenerResult { accountId: string; name: string; tier: OpenerTier; fact: string; opener: string | null; problems: string[]; usd: number; error?: string }
-
-export async function writeOpener(graphed: Graphed, detail: Detail): Promise<OpenerResult> {
+export async function writeOpener(detail: Detail, maxUsd = 0.2): Promise<OpenerResult> {
   const name = detail.account.name ?? detail.account.domain;
   const facts = openerFacts(detail);
   const messages = [{ role: "system", content: openerSystemPrompt() }, { role: "user", content: userPrompt(name, facts) }];
-  let usd = 0;
+  const budget = new Budget(maxUsd);
+  let model: string | undefined;
   let last: { fact: string; opener: string; problems: string[] } | null = null;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const r = await ask(graphed, messages);
-      usd += r.usd;
-      const json = r.text.slice(r.text.indexOf("{"), r.text.lastIndexOf("}") + 1);
-      const parsed = OutSchema.safeParse(JSON.parse(json || "{}"));
-      if (!parsed.success) throw new Error(`bad JSON: ${r.text.slice(0, 160)}`);
+      const r = await llm({ model: MODELS, max_tokens: 4000, messages }, { budget });
+      model = r.model;
+      const text: string = r.choices?.[0]?.message?.content ?? "";
+      const parsed = OutSchema.safeParse(parseJson(text));
+      if (!parsed.success) throw new Error(`bad JSON: ${text.slice(0, 160)}`);
       const opener = parsed.data.opener.trim().replace(/\s+/g, " ");
       const problems = openerProblems(opener);
       last = { fact: parsed.data.fact_used, opener, problems };
       if (!problems.length) break;
-      messages.push({ role: "assistant", content: r.text }, { role: "user", content: `Rewrite it. Problems: ${problems.join("; ")}. Same JSON shape.` });
+      messages.push({ role: "assistant", content: text }, { role: "user", content: `Rewrite it. Problems: ${problems.join("; ")}. Same JSON shape.` });
     } catch (e) {
-      if (attempt === 1) return { accountId: String(detail.account.id), name, tier: facts.tier, fact: "", opener: null, problems: [], usd, error: (e as Error).message };
+      if (attempt === 1) return { accountId: String(detail.account.id), name, tier: facts.tier, fact: "", opener: null, problems: [], usd: budget.usd, error: (e as Error).message };
     }
   }
-  return { accountId: String(detail.account.id), name, tier: facts.tier, fact: last?.fact ?? "", opener: last && !last.problems.length ? last.opener : null, problems: last?.problems ?? [], usd };
+  return { accountId: String(detail.account.id), name, tier: facts.tier, fact: last?.fact ?? "", opener: last && !last.problems.length ? last.opener : null, problems: last?.problems ?? [], usd: budget.usd, model };
 }
 
 /** Saves the reviewed drafts from the last dry run (app_settings.opener_preview) exactly as reviewed, without another model call. */
@@ -225,7 +214,7 @@ export async function applyOpenerPreview(db: Kysely<Database>, log: (m: string) 
   let n = 0;
   for (const r of v?.results ?? []) {
     if (!r.opener || openerProblems(r.opener).length) continue;
-    await db.updateTable("accounts").set({ opener_text: r.opener, opener_tier: r.tier, opener_fact: r.fact, opener_model: MODEL, opener_at: new Date() }).where("id", "=", r.accountId).execute();
+    await db.updateTable("accounts").set({ opener_text: r.opener, opener_tier: r.tier, opener_fact: r.fact, opener_model: r.model ?? null, opener_at: new Date() }).where("id", "=", r.accountId).execute();
     n++;
   }
   log(`${n} reviewed openers saved from the preview`);
@@ -237,7 +226,7 @@ export async function applyOpenerPreview(db: Kysely<Database>, log: (m: string) 
  * app_settings.opener_preview only. Otherwise each passing line is saved on the account (opener_text …) and shown on the account
  * page in place of the rule-based line. Lines that still break a rule after one rewrite are not saved.
  */
-export async function runOpeners(db: Kysely<Database>, graphed: Graphed, opts: { top?: number; ids?: string[]; dryRun?: boolean; missingOnly?: boolean; capUsd?: number; concurrency?: number; log?: (m: string) => void }): Promise<OpenerResult[]> {
+export async function runOpeners(db: Kysely<Database>, opts: { top?: number; ids?: string[]; dryRun?: boolean; missingOnly?: boolean; capUsd?: number; concurrency?: number; log?: (m: string) => void }): Promise<OpenerResult[]> {
   const log = opts.log ?? console.log;
   const cap = opts.capUsd ?? RUN_CAP_USD;
   let ids = opts.ids ?? [];
@@ -267,12 +256,12 @@ export async function runOpeners(db: Kysely<Database>, graphed: Graphed, opts: {
       const id = ids[next++];
       const detail = await getAccountDetail(db, id);
       if (!detail) continue;
-      const r = await writeOpener(graphed, detail);
+      const r = await writeOpener(detail, Math.min(0.2, cap - spent));
       spent += r.usd;
       results.push(r);
       log(`${r.accountId} ${r.name} [${r.tier}] ${r.opener ?? `NOT SAVED: ${r.error ?? r.problems.join("; ")}`}`);
       if (!opts.dryRun && r.opener) {
-        await db.updateTable("accounts").set({ opener_text: r.opener, opener_tier: r.tier, opener_fact: r.fact, opener_model: MODEL, opener_at: new Date() }).where("id", "=", id).execute();
+        await db.updateTable("accounts").set({ opener_text: r.opener, opener_tier: r.tier, opener_fact: r.fact, opener_model: r.model ?? null, opener_at: new Date() }).where("id", "=", id).execute();
       }
     }
   };

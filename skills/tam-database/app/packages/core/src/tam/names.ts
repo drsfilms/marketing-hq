@@ -1,15 +1,14 @@
 import { sql, type Kysely } from "kysely";
-import type { Graphed } from "@graphed-inc/sdk";
 import type { Database } from "../db/types";
 import { refreshCurrent } from "./current";
-import { HUBSPOT_SCHEMA } from "./crm-lifecycle";
+import { hf, minCompanies } from "./hubspot";
 
 type DB = Kysely<Database>;
 
 // Account names AEs can read (2026-11-16, before the rollout). The TAM sheet's names are often the store's page title or
 // a run-together domain: "Start a Business, Protect Your Family", "Grills, Outdoor Kitchens, & Outdoor Living",
 // "Leatherworks" (leatherworks.example), "Pipewell (acq. by BigCo)". When the account is linked to a HubSpot
-// company whose name looks right, that name wins. Free (warehouse), daily in crm-daily. A manual correction (precedence 100)
+// company whose name looks right, that name wins. Free (reads the synced companies), daily in crm-daily. A manual correction (precedence 100)
 // still beats it; nothing is written when the sheet name already looks fine.
 const SOURCE = "hubspot_company_name";
 const PRECEDENCE = 65; // above the curated sheet (60), below manual (100)
@@ -35,19 +34,11 @@ export function goodHubspotName(name: string | null | undefined): boolean {
   return n.length >= 2 && n.length <= 60 && !/[@/]|https?:|\.(com|net|io|co)\b/i.test(n) && !/[,|]|\s[-–—:]\s/.test(n) && n.split(/\s+/).length <= 5;
 }
 
-export async function syncHubspotNames(db: DB, graphed: Graphed, opts: { log?: (m: string) => void } = {}) {
+export async function syncHubspotNames(db: DB, opts: { log?: (m: string) => void } = {}) {
   const log = opts.log ?? (() => {});
-  const PAGE = 20000;
-  const hs = new Map<string, string>();
-  for (let offset = 0; ; offset += PAGE) {
-    const { results } = await graphed.warehouse.query<{ id: string; name: string | null }>(
-      `select toString(id) as id, property_name as name from ${HUBSPOT_SCHEMA}.company
-       where coalesce(_fivetran_deleted, false) = false and property_name is not null order by id limit ${PAGE} offset ${offset}`,
-    );
-    for (const r of results) if (r.name) hs.set(r.id, r.name.trim());
-    if (results.length < PAGE) break;
-  }
-  if (hs.size < 1000) throw new Error(`only ${hs.size} HubSpot company names came back — refusing to touch names`);
+  const { rows } = await sql<{ id: string; name: string }>`select id, ${sql.raw(hf("name"))} as name from hs_company where ${sql.raw(hf("name"))} <> ''`.execute(db);
+  const hs = new Map(rows.map((r) => [r.id, r.name.trim()]));
+  if (hs.size < minCompanies()) throw new Error(`only ${hs.size} HubSpot company names are stored — refusing to touch names`);
 
   const accounts = await db.selectFrom("accounts").select(["id", "domain", "name", "crm_company_id"]).where("crm_company_id", "is not", null).execute();
   const existing = await db.selectFrom("observations").select(["id", "account_id", sql<string>`value #>> '{}'`.as("v")]).where("source_name", "=", SOURCE).where("status", "=", "active").execute();

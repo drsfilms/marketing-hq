@@ -1,14 +1,16 @@
 import { sql, type Kysely } from "kysely";
-import type { Graphed } from "@graphed-inc/sdk";
+import type { Services } from "../services";
 import type { Database } from "../db/types";
-import { approveJob, markParsed, runAdhoc, writeObservations } from "./enrichment";
+import { markParsed, runAdhoc, writeObservations } from "./enrichment";
 import { HIGH_INTENT, factorsSetting, linkAccounts } from "./factors";
 import { ADAPTER_BY_KEY, apolloGrowthObservations, type ParsedObservation } from "./adapters";
 import { normalizeDomain } from "./normalize";
+import { standingJob } from "./people";
+import { maxUsdOf, TOOLS } from "../tools";
 import { fetchHomepage } from "./social";
 import { lookupStore, type StoreInfo } from "./storeleads";
 import { blockedDomains } from "./factors-lists";
-import { hcf, hubspotSchema, loadHubspotFields, hf } from "./hubspot";
+import { hcf, hf, hnum, hubspotReady, hubspotSynced } from "./hubspot";
 
 // ICP gate: which Factors visitors (and other prospect sources) not already in the TAM may be added to it,
 // so irrelevant and non-ICP companies stay out.
@@ -23,7 +25,7 @@ import { hcf, hubspotSchema, loadHubspotFields, hf } from "./hubspot";
 //   2 store      free     Store Leads: a store → e-commerce rules ($1M–$1B)
 //   3 journey    free     the domain must have a Factors journey (else its Factors page is empty); scraper/internal → rejected
 //   4 saas scan  free     not a store: the homepage must look like software (pricing/sign-up/demo + login/product words)
-//   5 apollo     ~$0.009  SaaS only, when HubSpot can't answer: country, industry, size → SaaS rules
+//   5 apollo     ~$0.026  SaaS only, when HubSpot can't answer: country, industry, size → SaaS rules
 //
 // Passing accounts are added to the TAM directly when app_settings.factors_auto_add is true (connected
 // sources keep finding new accounts to prospect); otherwise they wait as tam_status = 'candidate'. Every decision is
@@ -35,9 +37,8 @@ type DB = Kysely<Database>;
 export const APOLLO_APPROVAL =
   "Standing approval: Apollo company lookups for Factors candidates, up to $20 per month (change APOLLO_MONTHLY_CAP_USD to move the cap).";
 export const APOLLO_MONTHLY_CAP_USD = 20;
-const APOLLO_USD = 0.0092; // apollo:organizations.enrich list price; no-match is free
+const APOLLO_USD = TOOLS.company_full.usd;
 const APOLLO_ADAPTER = "factors_apollo_org";
-const HUBSPOT_SCHEMA = hubspotSchema();
 
 const REVENUE_MIN = 1_000_000;
 const REVENUE_MAX = 1_000_000_000;
@@ -234,10 +235,10 @@ export function domainNoise(domain: string): string | null {
 
 export interface QualifyContext {
   db: DB;
-  graphed: Graphed;
+  services: Services;
   target: GateTarget;
   report: GateReport;
-  /** HubSpot firmographics for the batch (free, one warehouse query) */
+  /** HubSpot firmographics for the batch (free) */
   crm: Map<string, HubspotFirmo>;
   /** lazily created enrichment job holding this run's Apollo cap */
   apolloJob?: string | null;
@@ -323,7 +324,7 @@ export async function qualify(ctx: QualifyContext, domain: string, extra: { evid
     if (ctx.apolloJob === undefined) ctx.apolloJob = await apolloJobForRun(db, target.apollo);
     if (!ctx.apolloJob) { report.waiting++; report.notes.push(`Apollo allowance for ${target.tamSource} used up this month`); return "stop"; }
     const accountId = await upsertCandidate(db, target, domain, [], "rejected"); // provider runs need an account row; hidden until it passes
-    const r = await runAdhoc(db, ctx.graphed.tools, ctx.apolloJob, { accountId, adapter: target.apollo.adapter, toolId: "apollo:organizations.enrich", estUsd: APOLLO_USD, maxUsd: APOLLO_USD, freshnessDays: 180, input: { domain } });
+    const r = await runAdhoc(db, ctx.services.tools, ctx.apolloJob, { accountId, adapter: target.apollo.adapter, toolId: "company_full", estUsd: APOLLO_USD, maxUsd: maxUsdOf("company_full"), freshnessDays: 180, input: { domain } });
     if (r.status === "blocked") { report.waiting++; report.notes.push(`Apollo blocked: ${r.reason}`); return "stop"; }
     if (r.status === "failed") { report.waiting++; report.notes.push(`${domain}: Apollo ${r.reason}`); return "waiting"; }
     if (r.status === "fresh") { report.apolloCalls++; report.apolloUsd += r.billedUsd ?? APOLLO_USD; }
@@ -354,7 +355,7 @@ export async function qualify(ctx: QualifyContext, domain: string, extra: { evid
  * The Factors gate: pending visiting domains that pass noise, the engagement floor, and the
  * Factors journey checks go through qualify().
  */
-export async function runGate(db: DB, graphed: Graphed, opts: { log?: (m: string) => void; maxStoreLookups?: number } = {}): Promise<GateReport> {
+export async function runGate(db: DB, services: Services, opts: { log?: (m: string) => void; maxStoreLookups?: number } = {}): Promise<GateReport> {
   const log = opts.log ?? (() => {});
   const report = newGateReport();
   const target = FACTORS_TARGET;
@@ -389,7 +390,7 @@ export async function runGate(db: DB, graphed: Graphed, opts: { log?: (m: string
   if (!engaged.length) return report;
 
   // 1 — HubSpot (free): exclusions + firmographics
-  const ctx: QualifyContext = { db, graphed, target, report, crm: await hubspotFirmographics(graphed, engaged) };
+  const ctx: QualifyContext = { db, services, target, report, crm: await hubspotFirmographics(db, engaged) };
   const state = await db.selectFrom("factors_domains").select(["domain", "journey_status", "journey_checked_at", "quality", "web_sessions_90d", "app_sessions_30d", "forms_90d", "last_high_intent_at", "web_seconds_30d"]).where("domain", "in", engaged).execute();
   const byDomain = new Map(state.map((s) => [s.domain, s]));
   let storeLookups = 0;
@@ -453,21 +454,18 @@ export async function storeScale(ctx: QualifyContext, domain: string, store: Sto
   const handle = instagramHandle(store);
   if (handle && rules.instagram) {
     const adapter = ADAPTER_BY_KEY.get("instagram_profile")!;
-    if (ctx.igJob === undefined) ctx.igJob = await apolloJobForRun(ctx.db, rules.instagram);
+    if (ctx.igJob === undefined) ctx.igJob = await apolloJobForRun(ctx.db, rules.instagram, adapter.maxUsd);
     if (!ctx.igJob) {
       if (!ctx.report.notes.includes("Instagram allowance for stores used up this month")) ctx.report.notes.push("Instagram allowance for stores used up this month");
       return "waiting";
     }
-    const r = await runAdhoc(ctx.db, ctx.graphed.tools, ctx.igJob, { accountId: null, adapter: rules.instagram.adapter, toolId: adapter.toolId, estUsd: adapter.unitUsd, maxUsd: adapter.maxUsd, freshnessDays: 90, input: { handle, trim: true } });
+    const r = await runAdhoc(ctx.db, ctx.services.tools, ctx.igJob, { accountId: null, adapter: rules.instagram.adapter, toolId: adapter.toolId, estUsd: adapter.unitUsd, maxUsd: adapter.maxUsd, freshnessDays: 90, input: { handle } });
     if (r.status === "blocked") { ctx.igJob = null; ctx.report.notes.push(`Instagram lookups blocked: ${r.reason}`); return "waiting"; }
     if (r.status === "fresh" || r.status === "cached") {
-      // A full profile is ~220 KB; keep the compact summary, as the backfill does.
-      const slim = (r.result as { user?: unknown })?.user !== undefined ? r.result : adapter.compact!(r.result);
-      const parsed = adapter.parse(slim, { instagram_url: `https://www.instagram.com/${handle}` } as never);
+      const parsed = adapter.parse(r.result, { instagram_url: `https://www.instagram.com/${handle}` } as never);
       if (r.status === "fresh") {
         ctx.report.igCalls = (ctx.report.igCalls ?? 0) + 1;
         ctx.report.igUsd = (ctx.report.igUsd ?? 0) + (r.billedUsd ?? adapter.unitUsd);
-        await ctx.db.updateTable("provider_runs").set({ result: JSON.stringify(slim) }).where("id", "=", r.runId).execute();
         await markParsed(ctx.db, r.runId, { answered: parsed.answered, observations: 0, notes: parsed.notes });
       }
       const ig = parsed.observations.find((o) => o.field === "instagram_followers");
@@ -516,7 +514,7 @@ function ecomObservations(s: StoreInfo, hs: HubspotFirmo | undefined): ParsedObs
   if (s.categories[0]) obs.push({ field: "industry", value: s.categories[0].replace(/^\//, "").replace(/\//g, " / "), confidence: "likely", method: m });
   const emp = employeeBand(s.employees);
   if (emp) obs.push({ field: "employee_range", value: emp, confidence: "estimate", method: m });
-  if (hs?.id) obs.push({ field: "crm_company_id", value: hs.id, confidence: "confirmed", method: "HubSpot company via warehouse" });
+  if (hs?.id) obs.push({ field: "crm_company_id", value: hs.id, confidence: "confirmed", method: "HubSpot company" });
   return obs;
 }
 
@@ -563,7 +561,7 @@ function saasDecision(f: Firmo, waive = false): Decision {
 }
 
 function saasObservations(f: Firmo): ParsedObservation[] {
-  const m = f.source === "apollo" ? "Apollo organization enrich (via Factors ICP gate)" : "HubSpot company via warehouse (via Factors ICP gate)";
+  const m = f.source === "apollo" ? "Apollo organization enrich (via Factors ICP gate)" : "HubSpot company (via Factors ICP gate)";
   const kind = f.source === "apollo" ? "estimate" : "reported";
   const obs: ParsedObservation[] = [{ field: "tam_segment", value: "saas", confidence: "likely", method: `${m}; software company` }];
   if (f.name) obs.push({ field: "name", value: f.name, confidence: "likely", method: m });
@@ -609,46 +607,31 @@ function orgFirmo(org: Record<string, unknown>): Firmo {
   };
 }
 
-/** One enrichment job per run, capped at what's left of this source's monthly Apollo allowance. */
-export async function apolloJobForRun(db: DB, apollo: NonNullable<GateTarget["apollo"]>): Promise<string | null> {
-  const spent = await db
-    .selectFrom("provider_runs")
-    .select(sql<string>`coalesce(sum(case when billing_settled then coalesce(billed_usd, 0) else max_usd end), 0)`.as("c"))
-    .where("adapter", "in", apollo.adapters)
-    .where("created_at", ">=", sql<Date>`date_trunc('month', now())`)
-    .executeTakeFirstOrThrow();
-  const left = Math.round((apollo.monthlyCapUsd - Number(spent.c)) * 10000) / 10000;
-  if (left < APOLLO_USD) return null;
-  const job = await db
-    .insertInto("enrichment_jobs")
-    .values({ stage: "factors_gate", account_ids: [], groups: [], plan: JSON.stringify({ perAccount: [], byAdapter: {}, excluded: [] }), est_usd: 0, max_usd: left, created_by: "factors-gate" })
-    .returning("id")
-    .executeTakeFirstOrThrow();
-  await approveJob(db, job.id, { capUsd: left, by: "factors-gate", approvalText: `${apollo.approval} Remaining this month: $${left}.` });
-  return job.id;
-}
+/** One enrichment job per run, capped at what's left of this source's monthly allowance. */
+export const apolloJobForRun = (db: DB, apollo: NonNullable<GateTarget["apollo"]>, leastUsd = maxUsdOf("company_full")): Promise<string | null> =>
+  standingJob(db, { ...apollo, stage: "factors_gate", by: "factors-gate" }, leastUsd);
 
-// ---- HubSpot (warehouse) --------------------------------------------------------------------------
+// ---- HubSpot --------------------------------------------------------------------------------------
 
 export type HubspotFirmo = { id: string; segment: string | null; name: string | null; country: string | null; state: string | null; industry: string | null; employees: number | null; revenue: number | null; excluded: string | null };
 
 const EXCLUDED_TYPES: Record<string, string> = { PARTNER: "HubSpot partner", RESELLER: "HubSpot reseller", VENDOR: "HubSpot vendor", COMPETITOR: "competitor" };
 
-export async function hubspotFirmographics(graphed: Graphed, domains: string[]): Promise<Map<string, HubspotFirmo>> {
+export async function hubspotFirmographics(db: DB, domains: string[]): Promise<Map<string, HubspotFirmo>> {
   const out = new Map<string, HubspotFirmo>();
-  if (!graphed.isConfigured()) return out;
+  if (!(await hubspotReady(db))) return out;
+  // Without this, customers would look unknown and could be let into the TAM as prospects.
+  if (!(await hubspotSynced(db))) throw new Error("HubSpot is connected but has not been read yet: run the admin command crm first");
   for (let i = 0; i < domains.length; i += 300) {
     const chunk = domains.slice(i, i + 300).filter((d) => /^[a-z0-9.-]+$/.test(d));
     if (!chunk.length) continue;
     type Row = { id: string; dom: string; segment: string | null; name: string | null; country: string | null; state: string | null; industry: string | null; emp: number | null; rev: number | null; stage: string | null; type: string | null; modified: string | null };
-    await loadHubspotFields(graphed);
-    const { results } = await graphed.warehouse.query<Row>(
-      `select toString(id) as id, lower(property_domain) as dom, ${hcf("company", "business_segment")} as segment, property_name as name, coalesce(property_hs_country_code, property_country) as country,
-         property_state as state, coalesce(property_industry, ${hcf("company", "parent_industry")}) as industry, property_numberofemployees as emp,
-         property_annualrevenue as rev, property_lifecyclestage as stage, upper(coalesce(${hf("company", "property_type")}, '')) as type, toString(property_hs_lastmodifieddate) as modified
-       from ${HUBSPOT_SCHEMA}.company
-       where coalesce(_fivetran_deleted, false) = false and lower(property_domain) in (${chunk.map((d) => `'${d}'`).join(",")})`,
-    );
+    const c = (name: string) => sql.raw(hf(name));
+    const { rows: results } = await sql<Row>`select id, lower(${c("domain")}) as dom, ${sql.raw(hcf("business_segment"))} as segment, ${c("name")} as name,
+        coalesce(${c("hs_country_code")}, ${c("country")}) as country, ${c("state")} as state, coalesce(${c("industry")}, ${sql.raw(hcf("parent_industry"))}) as industry,
+        ${sql.raw(hnum("numberofemployees"))} as emp, ${sql.raw(hnum("annualrevenue"))} as rev, ${c("lifecyclestage")} as stage, upper(coalesce(${c("type")}, '')) as type,
+        ${c("hs_lastmodifieddate")} as modified
+      from hs_company where lower(${c("domain")}) = any(${chunk}::text[])`.execute(db);
     for (const r of results.sort((a, b) => (a.modified ?? "").localeCompare(b.modified ?? ""))) {
       const prev = out.get(r.dom);
       const excluded = r.stage === "customer" || r.stage === "evangelist" ? "already a customer (HubSpot)" : EXCLUDED_TYPES[r.type ?? ""] ?? null;

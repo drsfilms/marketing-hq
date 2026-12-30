@@ -1,8 +1,7 @@
 import { sql, type Kysely } from "kysely";
-import type { Graphed } from "@graphed-inc/sdk";
 import type { Database } from "../db/types";
 import { normalizeDomain } from "./normalize";
-import { hubspotSchema, loadHubspotFields, hf, hasHubspotTable, minCompanies, lifecycleStageOverrides, configVersion } from "./hubspot";
+import { hf, minCompanies, lifecycleStageOverrides, configVersion } from "./hubspot";
 
 // HubSpot company lifecycle stage → accounts.crm_lifecycle, last contacted → crm_last_contacted and
 // company owner → crm_owner_id (owners and their AE flag in crm_owners). Lifecycle stage is the CRM's own
@@ -12,8 +11,6 @@ import { hubspotSchema, loadHubspotFields, hf, hasHubspotTable, minCompanies, li
 //
 // Hidden by default everywhere the TAM is read (UI, API, exports, saved segments):
 // competitor, disqualified, customer, churned, prospect, pipeline. Each can be unchecked.
-
-export const HUBSPOT_SCHEMA = hubspotSchema();
 
 // App stages and the HubSpot lifecyclestage values that map to them. HubSpot's standard stages are
 // mapped here; portals with custom stages (numeric option ids) add theirs in clients/hubspot.json
@@ -77,7 +74,7 @@ export function companyDomains(r: { dom: string | null; web: string | null; extr
 // AEs = active owners on these HubSpot teams. AEs hold a named book of accounts; the rest of the TAM should
 // have no owner or a non-AE owner (an SDR, a bulk-import owner), and those accounts stay open to prospect.
 // No team is an AE team until you say so: set the team ids in Admin, or `npm run crm -- --ae-teams <id,id>`
-// (list them with `graphed warehouse query -- "select team_id, count() from <hubspot schema>.owner_team group by 1"`).
+// (`npm run crm` prints the teams HubSpot has while none is chosen).
 export const DEFAULT_AE_TEAMS: string[] = []; // HubSpot team ids whose owners count as AEs (set in Admin)
 
 export interface AeConfig { teams: string[]; include: string[]; exclude: string[] } // include/exclude = owner ids
@@ -90,28 +87,13 @@ export async function aeConfig(db: Kysely<Database>): Promise<AeConfig> {
 
 type Owner = { active: boolean; ae: boolean };
 
-/** HubSpot owners + teams → crm_owners, with each owner's AE flag. */
-async function syncOwners(db: Kysely<Database>, graphed: Graphed, ae: AeConfig): Promise<Map<string, Owner>> {
-  type Row = { id: string; first: string | null; last: string | null; email: string | null; active: boolean | number | null; teams: string };
-  await loadHubspotFields(graphed);
-  const { results } = await graphed.warehouse.query<Row>(
-    hasHubspotTable("owner_team")
-      ? `select toString(o.owner_id) as id, any(o.first_name) as first, any(o.last_name) as last, any(o.email) as email, any(o.is_active) as active,
-       arrayStringConcat(groupArrayIf(toString(t.team_id), t.team_id is not null and coalesce(t._fivetran_deleted, false) = false), ',') as teams
-     from ${HUBSPOT_SCHEMA}.owner o left join ${HUBSPOT_SCHEMA}.owner_team t on t.owner_id = o.owner_id
-     group by o.owner_id`
-      : `select toString(o.owner_id) as id, any(o.first_name) as first, any(o.last_name) as last, any(o.email) as email, any(o.is_active) as active, '' as teams
-     from ${HUBSPOT_SCHEMA}.owner o group by o.owner_id`,
-  );
+/** Works out which owners (stored by hubspot-sync.ts) are AEs, and writes it to crm_owners. */
+async function flagAes(db: Kysely<Database>, ae: AeConfig): Promise<Map<string, Owner>> {
   const out = new Map<string, Owner>();
-  for (const r of results) {
-    const teams = r.teams ? r.teams.split(",").filter(Boolean) : [];
-    const active = r.active === true || r.active === 1;
-    const isAe = active && !ae.exclude.includes(r.id) && (ae.include.includes(r.id) || teams.some((t) => ae.teams.includes(t)));
-    out.set(r.id, { active, ae: isAe });
-    const name = [r.first, r.last].filter(Boolean).join(" ").trim() || null;
-    const row = { owner_id: r.id, name, email: r.email, active, team_ids: teams, is_ae: isAe, updated_at: new Date() };
-    await db.insertInto("crm_owners").values(row).onConflict((oc) => oc.column("owner_id").doUpdateSet(row)).execute();
+  for (const r of await db.selectFrom("crm_owners").select(["owner_id", "active", "team_ids", "is_ae"]).execute()) {
+    const isAe = r.active && !ae.exclude.includes(r.owner_id) && (ae.include.includes(r.owner_id) || r.team_ids.some((t) => ae.teams.includes(t)));
+    out.set(r.owner_id, { active: r.active, ae: isAe });
+    if (isAe !== r.is_ae) await db.updateTable("crm_owners").set({ is_ae: isAe, updated_at: new Date() }).where("owner_id", "=", r.owner_id).execute();
   }
   return out;
 }
@@ -130,25 +112,25 @@ export interface CrmSyncReport {
 
 const PAGE = 20000;
 
-/** Warehouse DateTime string → epoch ms; HubSpot's empty dates arrive as 1970. */
+/** A HubSpot time (2026-10-01T10:00:00Z, or 2026-10-01 for a whole day) → epoch ms; an empty one, also written as 1970, → null. */
 export function hubspotTime(raw: string | null | undefined): number | null {
   if (!raw || raw.startsWith("1970")) return null;
-  const t = Date.parse(raw.replace(" ", "T") + (/Z|[+-]\d\d:?\d\d$/.test(raw) ? "" : "Z"));
+  const t = Date.parse(raw.replace(" ", "T") + (!raw.includes(":") || /(Z|[+-]\d\d:?\d\d)$/.test(raw) ? "" : "Z"));
   return Number.isNaN(t) ? null : t;
 }
 
 const later = (a: number | null | undefined, b: number | null | undefined) => (a ?? 0) >= (b ?? 0) ? a ?? null : b ?? null;
 
 /**
- * Re-derives every account's HubSpot lifecycle stage and last-contacted time from the warehouse
- * (free) and writes only changes. Several matching companies: the most off-limits stage and the
+ * Re-derives every account's HubSpot lifecycle stage, owner and last-contacted time from the synced companies
+ * (hubspot-sync.ts) and writes only changes. Several matching companies: the most off-limits stage and the
  * most recent contact win.
  */
-export async function syncCrmLifecycle(db: Kysely<Database>, graphed: Graphed, opts: { log?: (m: string) => void } = {}): Promise<CrmSyncReport> {
+export async function syncCrmLifecycle(db: Kysely<Database>, opts: { log?: (m: string) => void } = {}): Promise<CrmSyncReport> {
   const log = opts.log ?? (() => {});
   type Row = { id: string; dom: string | null; web: string | null; extra: string | null; stage: string | null; last: string | null; owner: string | null };
   type Hit = { stage: CrmStage | null; last: number | null; owners: string[] };
-  const owners = await syncOwners(db, graphed, await aeConfig(db));
+  const owners = await flagAes(db, await aeConfig(db));
   // Several matching companies with different owners: an active AE wins, then any active owner.
   const ownerRank = (id: string) => (owners.get(id)?.ae ? 0 : owners.get(id)?.active ? 1 : 2);
   const byId = new Map<string, Hit>();
@@ -159,15 +141,10 @@ export async function syncCrmLifecycle(db: Kysely<Database>, graphed: Graphed, o
   };
   const unmapped = new Set<string>();
   let companies = 0;
-  for (let offset = 0; ; offset += PAGE) {
-    await loadHubspotFields(graphed);
-    const { results } = await graphed.warehouse.query<Row>(
-      `select toString(id) as id, property_domain as dom, property_website as web, ${hf("company", "property_hs_additional_domains")} as extra,
-         property_lifecyclestage as stage, toString(property_notes_last_contacted) as last, toString(${hf("company", "property_hubspot_owner_id")}) as owner
-       from ${HUBSPOT_SCHEMA}.company
-       where coalesce(_fivetran_deleted, false) = false
-       order by id limit ${PAGE} offset ${offset}`,
-    );
+  for (let after = ""; ; ) {
+    const { rows: results } = await sql<Row>`select id, ${sql.raw(hf("domain"))} as dom, ${sql.raw(hf("website"))} as web, ${sql.raw(hf("hs_additional_domains"))} as extra,
+        ${sql.raw(hf("lifecyclestage"))} as stage, ${sql.raw(hf("notes_last_contacted"))} as last, ${sql.raw(hf("hubspot_owner_id"))} as owner
+      from hs_company where id > ${after} order by id limit ${PAGE}`.execute(db);
     for (const r of results) {
       const owner = r.owner && /^\d+$/.test(r.owner) ? r.owner : null;
       const h: Hit = { stage: stageFromHubspot(r.stage), last: hubspotTime(r.last), owners: owner ? [owner] : [] };
@@ -179,9 +156,10 @@ export async function syncCrmLifecycle(db: Kysely<Database>, graphed: Graphed, o
     companies += results.length;
     log(`hubspot: ${companies} companies read`);
     if (results.length < PAGE) break;
+    after = results[results.length - 1].id;
   }
   if (companies < minCompanies()) // clients/hubspot.json: a near-empty read is an outage, not a mass delete
-    throw new Error(`only ${companies} HubSpot companies came back from the warehouse — refusing to clear stages`);
+    throw new Error(`only ${companies} HubSpot companies are stored — refusing to clear stages`);
 
   const accounts = await db.selectFrom("accounts").select(["id", "domain", "hosted_store", "crm_company_id", "crm_lifecycle", "crm_last_contacted", "crm_owner_id"]).execute();
   const ids: string[] = [];

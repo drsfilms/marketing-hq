@@ -1,12 +1,13 @@
 import { parseArgs } from "node:util";
 import { sql } from "kysely";
-import { Graphed } from "@graphed-inc/sdk";
+import { Services } from "@app/core/services";
 import { destroyDb, getDb } from "@app/core";
 import { approveJob, planEnrichment, runJob, settleBilling, writeObservations } from "@app/core/tam/enrichment";
+import { TOOLS } from "@app/core/tools";
 import { extractSocialLinks, fetchHomepage } from "@app/core/tam/social";
 import type { ParsedObservation } from "@app/core/tam/adapters";
 
-// Instagram follower backfill (optional, ScrapeCreators via Graphed Tools). Cohorts:
+// Instagram follower backfill (optional). Cohorts:
 //   top    ecom ≥ the 75th-percentile revenue (the original backfill, $75 cap)
 //   young  ecom stores under 3 years old (for the "huge following, small sales estimate" play; $25 cap)
 //   new    stores the Store Leads feed added in the last 30 days (daily in prospects-daily; $5 a MONTH)
@@ -17,7 +18,7 @@ import type { ParsedObservation } from "@app/core/tam/adapters";
 //
 //   scan       free: each account's own homepage, footer-first Instagram (+ LinkedIn) link.
 //              Resumable: the cursor lives in app_settings.instagram_backfill.
-//   followers  paid (ScrapeCreators profile, ~$0.0022): accounts with a link and no follower
+//   followers  paid (profile lookup, ~$0.0006): accounts with a link and no follower
 //              count, in planned + approved chunks of 500 under one overall cap. Stops on the
 //              first budget refusal (kill switch, cap, daily/monthly limit).
 const { values } = parseArgs({
@@ -107,7 +108,7 @@ async function committedUsd(): Promise<number> {
   return Number(r.rows[0].c);
 }
 
-async function followers(s: State, capUsd: number, graphed: Graphed, followerConcurrency: number): Promise<void> {
+async function followers(s: State, capUsd: number, services: Services, followerConcurrency: number): Promise<void> {
   for (;;) {
     const spent = await committedUsd();
     const rows = await db
@@ -124,13 +125,13 @@ async function followers(s: State, capUsd: number, graphed: Graphed, followerCon
       .execute();
     if (!rows.length) { log("followers: no accounts left to look up"); return; }
     const remaining = Math.round((capUsd - spent) * 10000) / 10000;
-    if (remaining < 0.0022) { log(`followers: ${C.monthly ? "monthly" : "overall"} cap $${capUsd} reached (committed $${spent.toFixed(4)})`); return; }
+    if (remaining < TOOLS.instagram_profile.maxUsd) { log(`followers: ${C.monthly ? "monthly" : "overall"} cap $${capUsd} reached (committed $${spent.toFixed(4)})`); return; }
     const plan = await planEnrichment(db, { accountIds: rows.map((r) => r.id), groups: ["social"], createdBy: BY, stage: "batch" });
     if (plan.fetchCalls === 0) { log("followers: nothing to buy in this chunk"); return; }
     await approveJob(db, plan.jobId, { capUsd: Math.min(plan.maxUsd, remaining), by: "admin", approvalText: `${C.approval} ${C.monthly ? "Monthly" : "Overall"} cap $${capUsd}; chunk of ${rows.length}.` });
     s.followerJobs.push(plan.jobId);
     await saveState(s);
-    const report = await runJob(db, graphed.tools, plan.jobId, { concurrency: followerConcurrency, waitSeconds: 120 });
+    const report = await runJob(db, services.tools, plan.jobId, { concurrency: followerConcurrency, waitSeconds: 120 });
     log(`followers: job ${plan.jobId} — ${report.items.freshCalls} lookups, ${report.accounts.enriched} with a count, $${(report.usd.actualSettled + report.usd.pendingBillingWorstCase).toFixed(4)}; backfill total $${(await committedUsd()).toFixed(4)}`);
     if (report.stopReason) { log(`followers: STOP — ${report.stopReason}`); return; }
     // Belt and braces against a re-plan loop: a chunk that made no call and found nothing will not do better next time.
@@ -150,9 +151,9 @@ async function main(): Promise<void> {
   log(`cohort: ${C.label}${values.cohort === "top" || !values.cohort ? ` (≥ $${Math.round(s.cutoffUsd).toLocaleString()})` : ""}`);
   if (values.phase === "scan" || values.phase === "all") await scan(s, Number(values.concurrency));
   if (values.phase === "followers" || values.phase === "all") {
-    const graphed = new Graphed();
-    await followers(s, Math.min(Number(values.cap ?? C.cap), C.cap), graphed, Number(values["follower-concurrency"]));
-    await settleBilling(db, graphed.tools);
+    const services = new Services();
+    await followers(s, Math.min(Number(values.cap ?? C.cap), C.cap), services, Number(values["follower-concurrency"]));
+    await settleBilling(db, services.tools);
   }
   await status(s);
 }

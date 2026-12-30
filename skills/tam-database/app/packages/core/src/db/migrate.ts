@@ -1,43 +1,12 @@
-import { promises as fs } from "node:fs";
-import * as path from "node:path";
-import { dirname } from "node:path";
-import { fileURLToPath } from "node:url";
-import { FileMigrationProvider, Migrator } from "kysely";
-import { destroyDb, getDb } from "./index";
+import { Migrator, type Kysely } from "kysely";
+import { MIGRATIONS } from "../migrations/index";
+import type { Database } from "./types";
 
-// Applies every pending migration in src/migrations/ (numbered TS modules
-// exporting up/down, same convention as the rest of the fleet). Kysely tracks
-// applied migrations in its own kysely_migration table.
-const migrationFolder = path.resolve(
-  dirname(fileURLToPath(import.meta.url)),
-  "../migrations",
-);
-
-async function main(): Promise<void> {
-  const migrator = new Migrator({
-    db: getDb(),
-    provider: new FileMigrationProvider({ fs, path, migrationFolder }),
-  });
-
-  const { error, results } = await migrator.migrateToLatest();
-
-  for (const result of results ?? []) {
-    if (result.status === "Success") {
-      console.log(`Applied ${result.migrationName}`);
-    }
-  }
-
-  if (error) {
-    console.error("Migration failed:", error);
-    process.exitCode = 1;
-  } else if (!results || results.length === 0) {
-    console.log("Migrations already up to date.");
-  }
-
-  await destroyDb();
+/** Applies every pending migration (src/migrations/index.ts). Kysely keeps what was applied in kysely_migration and takes a lock. */
+export async function migrate(db: Kysely<Database>, log: (m: string) => void = console.log): Promise<number> {
+  const { error, results } = await new Migrator({ db, provider: { getMigrations: async () => MIGRATIONS } }).migrateToLatest();
+  const applied = (results ?? []).filter((r) => r.status === "Success");
+  for (const r of applied) log(`Applied ${r.migrationName}`);
+  if (error) throw error;
+  return applied.length;
 }
-
-main().catch((error) => {
-  console.error(error);
-  process.exit(1);
-});

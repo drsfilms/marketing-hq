@@ -2,7 +2,7 @@ import { parseArgs } from "node:util";
 import { sql } from "kysely";
 import { destroyDb, getDb } from "@app/core";
 import { teamAccessMode } from "@app/core/db/index";
-import { Graphed } from "@graphed-inc/sdk";
+import { Services } from "@app/core/services";
 import { createAccountRequest, processAccountRequest } from "@app/core/tam/account-requests";
 import { createApiKey, parseScopes } from "@app/core/tam/apikeys";
 import { integrationDemand, readShipped, writeShipped } from "@app/core/tam/integration-gaps";
@@ -63,7 +63,7 @@ async function main(): Promise<void> {
   } else if (area === "request" && action === "run") {
     if (!values.account || !values.text || !values.by) throw new Error("--account, --text and --by are required");
     const id = await createAccountRequest(db, values.account, values.text, values.by);
-    await processAccountRequest(db, new Graphed(), id);
+    await processAccountRequest(db, new Services(), id);
     out(await db.selectFrom("refresh_requests").selectAll().where("id", "=", id).executeTakeFirstOrThrow());
   } else if (area === "requests") {
     out(await db.selectFrom("refresh_requests").selectAll().where("status", "=", "open").orderBy("id").execute());
