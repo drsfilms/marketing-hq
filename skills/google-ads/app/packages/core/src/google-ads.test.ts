@@ -9,7 +9,7 @@ import { resetCoreEnvCache } from "./config";
 import { sampleClient } from "./google-ads/test/fixtures";
 import { localDay, shift } from "./google-ads/dates";
 import { reviewAccount } from "./google-ads/agent";
-import { listSearchTerms, waste } from "./google-ads/scoreboard";
+import { listSearchTerms, testingTotals, waste } from "./google-ads/scoreboard";
 import { propose, review } from "./google-ads/changes";
 import { loadClient } from "./google-ads/settings";
 import { json, recoverRuns, settled, withRun, type Run } from "./google-ads/runs";
@@ -55,12 +55,14 @@ function report(q: string) {
     });
     const previous = shift(day, -1);
     const rows = from === "search_term_view"
-      ? [stats(day, 50, 2, "sample category"), stats(day, 12, 0, injection), stats(previous, 14, 0, injection), stats(day, 10, 1, "generic category"), stats(day, 25, 0, "wasted clicks")]
+      ? [stats(day, 50, 2, "sample category"), stats(day, 12, 0, injection), stats(previous, 14, 0, injection), stats(day, 10, 1, "generic category"), stats(day, 25, 0, "wasted clicks"),
+        stats(day, 10, 1, "U\u0308ber-Schuhe 婚礼"), stats(day, 25, 0, "हिंदी पाठ")]
       : [stats(day, 60, 3), ...(extra ? [stats(previous, 40, 0)] : [])];
     if (from === "ad_group") rows.push({ ...stats(day, 400, 0), campaign: campaign(2), adGroup: group("20") });
     return rows.filter((r) => start <= r.segments.date && r.segments.date <= end);
   }
   switch (from) {
+    case "language_constant": return [{ languageConstant: { id: "99" } }];
     case "customer": return [{ customer: { id: source, timeZone: zone, currencyCode: "USD", status: "ENABLED" } }];
     case "campaign": return [1, 2, 3].map((n) => ({ campaign: campaign(n), campaignBudget: budget(n) }));
     case "campaign_budget": return [1, 2, 3].map((n) => ({ campaignBudget: budget(n) }));
@@ -234,6 +236,15 @@ test("Google Ads, offline", async (t) => {
     assert.equal((await history()).length, 1);
     assert.equal((await api("state")).periods[0].now.spend, 60);
 
+    await t.test("search term matches preserve accents, combining marks and non-Latin words", async () => {
+      const term = "Über Schuhe 婚礼";
+      assert.equal((await testingTotals(s, term))?.conversions, 1);
+      assert.equal((await listSearchTerms(s, { term, lookbackDays: 30, sort: "spend" })).length, 1);
+      assert.equal(await testingTotals(s, "ber schuhe"), undefined);
+      assert.equal(await waste(s, { campaign: "testing", term: "हिंदी", matchType: "PHRASE" }), true);
+      assert.equal(await waste(s, { campaign: "testing", term: "हद पठ", matchType: "EXACT" }), false);
+    });
+
     await t.test("spikes use the floor and earlier spending days", async () => {
       const report = "searchTermDays";
       const cases: [string, number, number, boolean][] = [
@@ -242,7 +253,7 @@ test("Google Ads, offline", async (t) => {
       for (const [term, previous, last] of cases) {
         for (const [i, cost] of [last, previous].entries()) {
           if (cost) await getDb().insertInto("google_ads_daily").values({ source, report, key: term, day: shift(day, -i),
-            data: json({ campaignId: "1", searchTerm: term, cost, conversions: 0 }) }).execute();
+            data: json({ campaignId: "1", searchTerm: term, words: term, cost, conversions: 0 }) }).execute();
         }
       }
       assert.deepEqual(await Promise.all(cases.map(([term]) => waste(s, { term, matchType: "EXACT", campaign: "testing" }))), cases.map((c) => c[3]));
@@ -251,13 +262,13 @@ test("Google Ads, offline", async (t) => {
     await t.test("promotion counts all Testing groups including spend without conversions", async () => {
       const save = (searchTerm: string, id: number, cost: number, conversions: number) =>
         getDb().insertInto("google_ads_daily").values({ source, report: "searchTermDays", key: searchTerm + id, day,
-          data: json({ campaignId: "1", searchTerm, adGroupId: String(id), cost, conversions }) }).execute();
+          data: json({ campaignId: "1", searchTerm, words: searchTerm, adGroupId: String(id), cost, conversions }) }).execute();
       await save("costly category", 1, 10, 1);
       await save("costly category", 2, 400, 0);
       const expensive = await change("promote_search_term", { term: "costly category", reason: "test" });
       assert.match(expensive.result.error, /CPA 410/);
       await sql`insert into google_ads_daily select ${source}, 'searchTermDays', ${day}, 'group' || n,
-        jsonb_build_object('campaignId','1','searchTerm','split category','adGroupId',n,'cost',1,'conversions',0.01)
+        jsonb_build_object('campaignId','1','searchTerm','split category','words','split category','adGroupId',n,'cost',1,'conversions',0.01)
         from generate_series(1,110) n`.execute(getDb());
       assert.equal((await change("promote_search_term", { term: "split category", reason: "test" })).status, "validated");
       assert.equal(mutations.length, 1);
@@ -265,7 +276,19 @@ test("Google Ads, offline", async (t) => {
       mutations.length = 0;
     });
 
-    await t.test("a quiet account stays fresh, but a gap after recent spend blocks writes", async () => {
+    await t.test("only chosen campaigns and other enabled campaigns with recent spend get warnings", async () => {
+      const db = getDb();
+      for (const [key, status, age] of [["4", "ENABLED", 89], ["5", "PAUSED", 5], ["6", "ENABLED", 90], ["7", "ENABLED", null]] as const) {
+        await db.insertInto("google_ads_state").values({ source, report: "campaigns", key,
+          data: json({ id: key, name: "Other " + key, status }), watched: json({}) }).execute();
+        if (age) await db.insertInto("google_ads_daily").values({ source, report: "campaignDays", key, day: shift(day, -age),
+          data: json({ campaignId: key, cost: 1, impressions: 10, clicks: 1, conversions: 0 }) }).execute();
+      }
+      const { warnings } = (await api("state")).sync;
+      assert.deepEqual(warnings.map((w: string) => w.split(" · ")[0]).sort(), ["Brand", "Other 4", "Winners"]);
+    });
+
+    await t.test("a three-day gap after spend warns without blocking reviews or seeding", async () => {
       const db = getDb();
       const check = async () => (await api("state")).sync;
       await sql`update google_ads_daily set day = ${shift(day, -15)} where report = 'campaignDays'`.execute(db);
@@ -275,14 +298,20 @@ test("Google Ads, offline", async (t) => {
       assert.ok(quiet.age < 1);
       assert.ok(quiet.warnings.some((w: string) => w.includes("No impressions since " + shift(day, -14))));
       await sql`update google_ads_daily set day = ${shift(day, -3)} where report = 'campaignDays'`.execute(db);
-      assert.equal((await check()).stale, true);
-      assert.equal((await api("seed", { reviewed: true, terms: ["new term"] })).status, "refused");
+      const gap = await api("state");
+      assert.equal(gap.sync.stale, false);
+      assert.deepEqual(gap.missing, []);
+      assert.ok(gap.sync.warnings.some((w: string) => w.includes("Three days")));
+      assert.equal((await api("seed", { reviewed: true, terms: ["new term"] })).status, "validated");
+      assert.equal(mutations.pop().validateOnly, true);
       await sql`update google_ads_state set data = data || '{"status":"PAUSED"}' where report = 'campaigns' and key = '1'`.execute(db);
       assert.equal((await check()).stale, false);
       await sql`delete from google_ads_daily where report = 'campaignDays'`.execute(db);
       await sql`update google_ads_state set data = data || '{"status":"ENABLED"}' where report = 'campaigns' and key = '1'`.execute(db);
       assert.equal((await check()).stale, false);
-      await sql`update sync_state set through_day = ${shift(day,-1)} where report = 'adDays'`.execute(db);
+      await sql`update sync_state set through_day = ${shift(day, -1)} where report = 'adDays'`.execute(db);
+      assert.equal((await check()).stale, false);
+      await sql`update sync_state set through_day = ${shift(day, -2)} where report = 'adDays'`.execute(db);
       assert.equal((await check()).stale, true);
       await sql`delete from sync_state where report = 'adDays'`.execute(db);
       assert.equal((await check()).stale, true);
@@ -307,6 +336,19 @@ test("Google Ads, offline", async (t) => {
       assert.equal(more.target, "example.test");
       assert.equal(more.keywords[0].term, "paid suggestion");
       assert.ok(more.usd > 0.04);
+    });
+    await t.test("regional language codes reach both research providers", async () => {
+      await api("settings", { seed: { language_code: "zh_CN' OR 1=1" } }, 400);
+      await api("settings", { seed: { language_code: "zh_CN" } });
+      try {
+        await api("research", site);
+        assert.ok(calls.at(-1)?.includes("language_constant.code = 'zh_CN'"));
+        assert.equal(planner.at(-1).language, "languageConstants/99");
+        await api("research", { ...site, source: "paid", limitUsd: 0.25 });
+        assert.equal(paidBodies.at(-1).language_code, "zh_CN");
+      } finally {
+        await api("settings", { seed: { language_code: "en" } });
+      }
     });
     await t.test("account suggestions only include Testing", async () => {
       assert.deepEqual((await api("research", { source: "account" })).keywords.map((r: any) => r.term), ["first keyword"]);
@@ -341,11 +383,24 @@ test("Google Ads, offline", async (t) => {
       }
     }
     await setMode("ask");
+    await t.test("seeding records the person who reviewed the list separately from approval", async () => {
+      const response = await POST(new Request("https://app.test/api/seed", {
+        method: "POST", headers: { "x-forwarded-email": "Seeder@example.test" },
+        body: JSON.stringify({ reviewed: true, terms: ["reviewed phrase"] }),
+      }));
+      const row: any = await response.json();
+      assert.equal(row.status, "waiting");
+      assert.equal((await decide(row.id, "approve")).status, "applied");
+      const saved = await stored(row.id);
+      assert.equal(saved.seeded_by, "seeder@example.test");
+      assert.equal(saved.approved_by, "reviewer@example.test");
+    });
     const pending = await change("add_negative", add);
     assert.equal(pending.status, "waiting");
     negatives.push(negative(add.term));
     assert.equal((await decide(pending.id, "approve")).status, "refused");
     negatives.length = 0;
+    const poorHealth = { recent_days: 7, baseline_days: 1, min_baseline_impressions: 0, impressions_drop_pct: 0 };
     const candidate = await change("add_negative", add);
     await t.test("temporary approval failures leave the proposal waiting", async () => {
       const row = candidate;
@@ -368,10 +423,12 @@ test("Google Ads, offline", async (t) => {
         await retry(/write_cap/);
         await api("settings", { agent: { max_writes_per_run: 20, max_api_operations_per_run: 1 } });
         await retry(/api_budget/);
+        await api("settings", { agent: s.agent, safeguard: poorHealth });
+        await retry(/safeguard/);
       } finally {
         fail = "";
         await sql`update sync_state set last_error = null`.execute(getDb());
-        await api("settings", { agent: s.agent });
+        await api("settings", { agent: s.agent, safeguard: s.safeguard });
       }
     });
     await t.test("approval after a lost run lock stays waiting", async () => {
@@ -389,10 +446,20 @@ test("Google Ads, offline", async (t) => {
     const applied = await decide(candidate.id, "approve");
     assert.equal(applied.status, "applied");
     assert.equal(mutations.at(-1).validateOnly, false);
-    const undo = await decide(applied.id, "undo", "undo@example.test");
-    assert.equal(undo.status, "waiting");
-    assert.equal((await decide(undo.id, "approve")).status, "applied");
-    assert.equal((await api("changes")).find((r: any) => r.id === applied.id).status, "undone");
+    await t.test("undo of a negative works during a serving drop", async () => {
+      await api("settings", { safeguard: poorHealth });
+      try {
+        assert.equal((await api("state")).health.testing.healthy, false);
+        const undo = await decide(applied.id, "undo", "undo@example.test");
+        assert.equal(undo.status, "waiting");
+        assert.equal((await decide(undo.id, "approve")).status, "applied");
+        assert.equal(negatives.length, 0);
+        assert.equal((await stored(undo.id)).approved_by, "reviewer@example.test");
+      } finally {
+        await api("settings", { safeguard: s.safeguard });
+      }
+    });
+    assert.equal((await stored(applied.id)).status, "undone");
     await t.test("an undone action stays declined even with another reason", async () => {
       const repeat = await change("add_negative", { ...add, reason: "try again", term: "Wasted-clicks" });
       assert.match(repeat.result.error, /A person declined this on/);
@@ -403,6 +470,9 @@ test("Google Ads, offline", async (t) => {
     assert.equal((await decide(declined.id, "refuse")).status, "refused");
     await t.test("an explicit refusal lasts 30 days", async () => {
       assert.match((await change("add_negative", add)).result.error, /A person declined this on/);
+    });
+    await t.test("a match type change cannot bypass a declined negative", async () => {
+      assert.match((await change("add_negative", { ...add, matchType: "PHRASE" })).result.error, /A person declined this on/);
     });
     await t.test("a person can propose a declined change again for review", async () => {
       await setMode("auto");
@@ -417,7 +487,6 @@ test("Google Ads, offline", async (t) => {
     await t.test("the audit trail records each person separately", async () => {
       assert.equal((await stored(applied.id)).approved_by, "reviewer@example.test");
       assert.equal((await stored(applied.id)).undo_by, "undo@example.test");
-      assert.equal((await stored(undo.id)).approved_by, "reviewer@example.test");
       assert.equal((await stored(declined.id)).refused_by, "reviewer@example.test");
     });
     await sql`update google_ads_actions set updated_at = now() - interval '31 days' where id = ${declined.id}`.execute(getDb());
@@ -469,6 +538,9 @@ test("Google Ads, offline", async (t) => {
       assert.equal(mutations.length, before + 1);
       assert.equal(result.status, "waiting");
       assert.match(result.error, /429/);
+      const waiting = await stored(row.id);
+      assert.equal(waiting.approved_by, null);
+      assert.equal(waiting.sending_run, null);
       assert.equal((await decide(row.id, "approve")).status, "applied");
       negatives.length = 0;
     });
@@ -525,7 +597,6 @@ test("Google Ads, offline", async (t) => {
     lastGroup = false;
     const paused = await change("pause_ad_group", pause);
     assert.equal(groupStatus, "PAUSED");
-    const poorHealth = { recent_days: 7, baseline_days: 1, min_baseline_impressions: 0, impressions_drop_pct: 0 };
     await api("settings", { safeguard: poorHealth });
     await t.test("undo resumes a group despite bad serving health", async () => {
       assert.equal((await decide(paused.id, "undo")).status, "applied");
@@ -556,14 +627,15 @@ test("Google Ads, offline", async (t) => {
     assert.deepEqual(amounts, [100, 300, 50]);
 
     await t.test("daily budget step, exact undo and cap during a serving drop", async () => {
-      const full = await move(90, 300);
+      assert.match((await move(90, 300)).result.error, /A person declined this on/);
+      const full = await move(90, 295);
       assert.equal(full.status, "applied");
-      assert.match((await move(85, 300)).result.error, /budget_step/);
+      assert.match((await move(85, 294)).result.error, /budget_step/);
       // Yesterday's moves no longer set the baseline. Undo still uses the original amounts.
       await sql`update google_ads_actions set applied_at = (${day}::date + time '23:59') at time zone ${zone}
         where tool = 'rebalance_budgets' and applied_at is not null`.execute(getDb());
       await setMode("off");
-      assert.equal((await move(85, 300)).status, "validated");
+      assert.equal((await move(85, 294)).status, "validated");
       await setMode("auto");
       await api("settings", { safeguard: poorHealth, budget: { max_total_daily_budget: 445 } });
       assert.match((await decide(full.id, "undo")).error, /budget_cap/);
@@ -573,6 +645,38 @@ test("Google Ads, offline", async (t) => {
       assert.equal((await decide(restore.id, "approve")).status, "applied");
       assert.deepEqual(amounts, [100, 300, 50]);
       await api("settings", { safeguard: s.safeguard });
+    });
+    await t.test("budget refusals follow direction, not exact amounts", async () => {
+      await sql`update google_ads_actions set applied_at = now() - interval '2 days' where applied_at is not null`.execute(getDb());
+      const declined = await move(98, 302);
+      assert.equal(declined.status, "waiting");
+      await decide(declined.id, "refuse");
+      await setMode("off");
+      try {
+        assert.match((await move(97, 303)).result.error, /A person declined this on/);
+        assert.equal((await move(101, 299)).status, "validated");
+      } finally {
+        await setMode("auto");
+      }
+    });
+    await t.test("a checked budget counts on the sending day only when both live amounts match", async () => {
+      lose = true;
+      const uncertain = await move(100, 270);
+      lose = false;
+      assert.equal(uncertain.status, "unknown");
+      await decide(uncertain.id, "checked");
+      await setMode("off");
+      try {
+        amounts = [101, 270, 50];
+        assert.equal((await move(101, 260)).status, "validated");
+        amounts = [100, 270, 50];
+        assert.match((await move(100, 260)).result.error, /budget_step/);
+        await sql`update google_ads_actions set sent_at = now() - interval '2 days' where id = ${uncertain.id}`.execute(getDb());
+        assert.equal((await move(100, 260)).status, "validated");
+      } finally {
+        amounts = [100, 300, 50];
+        await setMode("auto");
+      }
     });
     const checks = mutations.length;
     await api("settings", { safeguard: { recent_days: 7, baseline_days: 1, min_baseline_impressions: 1 } });

@@ -13,7 +13,7 @@ const labels: Record<string, string> = {
   "google_ads.customer_id": "Customer ID", "google_ads.login_customer_id": "Manager ID (optional)",
   "campaigns.testing_campaign_id": "Testing", "campaigns.winners_campaign_id": "Winners", "campaigns.brand_protection_campaign_id": "Brand (read-only)",
   "writes.mode": "Write mode", "relevance.product_context": "Which searches are relevant?",
-  "seed.testing_ad_group_id": "Testing group", "seed.target": "Website for research",
+  "seed.language_code": "Language code (en or zh_CN)", "seed.testing_ad_group_id": "Testing group", "seed.target": "Website for research",
   "promotion.brand_headline": "Brand headline", "promotion.headline_pool": "Other headlines, one per line",
   "promotion.descriptions": "Descriptions, one per line", "promotion.brand_terms": "Other brand names, one per line",
   "promotion.competitor_names": "Competitors, one per line", "agent.loop_owns_promotions": "Another process handles promotions",
@@ -53,7 +53,7 @@ export function Settings({ state, reload }: Props) {
     {groups.map((group) => <Section key={group} title={title(group)} about={
       group === "account" ? "Use one account per app. Save the ID and sync before choosing campaigns." :
       group === "writes" ? `Off validates only. Ask waits for review. Budget increases and removal of negatives added outside the app need approval even in Auto. WRITES_LIVE is ${state.writesLive ? "on" : "off, so all changes only validate"}.` :
-      group === "budget" ? "Use the account currency. Shares add up to 1. A shift of 0.1 means 10% of the opening amount each account day." :
+      group === "budget" ? "Use the account currency. Shares add up to 1. A shift of 0.1 keeps each budget within 10% of both the day's opening amount and the live amount." :
       group === "promotion" ? "Use at least three distinct headlines and two descriptions. Safe copy allows competitor bids without using the term in headlines." : undefined}>
       <fieldset disabled={!!busy} className="grid min-w-0 gap-4 sm:grid-cols-2">
         {fields.filter((f) => f.name === group).map(({ path, key, value }) => {

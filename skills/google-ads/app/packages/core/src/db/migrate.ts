@@ -4,8 +4,9 @@ import { pathToFileURL } from "node:url";
 // "does not provide an export named 'Migrator'".
 import { Migrator, type Migration, type MigrationProvider } from "kysely/migration";
 import { destroyDb, initDb } from "./index";
-import * as decisions from "../migrations/0002_decisions";
 import * as google_ads from "../migrations/0001_google_ads";
+import * as decisions from "../migrations/0002_decisions";
+import * as terms from "../migrations/0003_terms_and_actions";
 
 // Migrations are imported here, not read off disk. The Next standalone server
 // cannot import a loose .ts file, and the release command (`tsx`) uses this
@@ -13,6 +14,7 @@ import * as google_ads from "../migrations/0001_google_ads";
 const migrations: Record<string, Migration> = {
   "0001_google_ads": google_ads,
   "0002_decisions": decisions,
+  "0003_terms_and_actions": terms,
 };
 
 class InCodeMigrationProvider implements MigrationProvider {

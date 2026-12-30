@@ -4,7 +4,7 @@ import { getDb } from "../db/index";
 import { computeDataLagHours, isDataStale, localDay, shift } from "./dates";
 import { json, messageOf, type Run } from "./runs";
 import { connectionProblems } from "./settings";
-import type { ClientConfig } from "./types";
+import { words, type ClientConfig } from "./types";
 
 const current = {
   account: async (id: string) => [await ads.accountInfo(id)],
@@ -73,6 +73,7 @@ const dimensions: Record<Daily, string[]> = {
 async function savePeriod(source: string, report: Daily, range: ads.Dates) {
   const rows: Row[] = (await daily[report](source, range)).map((row) => ({ ...row }));
   const items = rows.map((data) => {
+    if (report === "searchTermDays") data.words = words(String(data.searchTerm));
     const day = String(data.date);
     if (day < range.start || day > range.end || Object.values(data).some((n) => typeof n === "number" && !Number.isFinite(n))) {
       throw new Error("Invalid daily numbers.");
@@ -152,35 +153,18 @@ export async function sync(s: ClientConfig, run: Run) {
   return { report: "Sync complete." };
 }
 
-// A quiet campaign is common. A sudden gap after a week with spend needs a check.
-async function activity(source: string, through: string, enabled: boolean) {
-  const { rows } = await sql<{ name: string; status: string; last: string | null; gap: boolean }>`
-    select c.data->>'name' as name, c.data->>'status' as status,
-      max(d.day) filter (where (d.data->>'impressions')::float8 > 0) as last,
-      count(d.day) filter (where d.day > ${shift(through, -3)}) = 0 and
-      count(d.day) filter (where d.day > ${shift(through, -10)} and (d.data->>'cost')::float8 > 0) > 0 as gap
-    from google_ads_state c left join google_ads_daily d on d.source = c.source and d.report = 'campaignDays'
-      and d.data->>'campaignId' = c.key and d.day between ${shift(through, -89)} and ${through}
-    where c.source = ${source} and c.report = 'campaigns'
-    group by c.key, c.data->>'name', c.data->>'status'`.execute(getDb());
-  const gaps = rows.filter((r) => enabled && r.status === "ENABLED" && r.gap);
-  const warnings = rows.filter((r) => r.last !== through).map((r) =>
-    `${r.name} · No impressions since ${r.last ? shift(r.last, 1) : shift(through, -89)}${gaps.includes(r) ? ". Three days of rows are missing." : ""}`);
-  return { warnings, gap: gaps.length > 0 };
-}
-
 export async function freshness(source: string) {
   const [account] = await stateRows(source, "account");
   const states = await getDb().selectFrom("sync_state").selectAll().where("source", "=", source).execute();
-  const expected = account && shift(localDay(account.timeZone), -1);
+  const today = account && localDay(account.timeZone);
+  const complete = today ? [shift(today, -1), shift(today, -2)] : [];
   const through = states.find((r) => r.report === "campaignDays")?.through_day ?? null;
-  const { warnings, gap } = through ? await activity(source, through, account?.status === "ENABLED") : { warnings: [], gap: false };
   const reports = [...Object.keys(current), ...Object.keys(daily)].map((report) => {
     const r = states.find((item) => item.report === report);
-    const age = computeDataLagHours({ lastSynced: r?.last_success, asOfDate: r?.through_day ?? null, zone: account?.timeZone });
-    const stale = !r?.last_success || !!r.last_error || !expected || r.through_day !== expected || isDataStale(age);
-    return { ...r, report, age, stale: stale || (report === "campaignDays" && gap) };
+    const covered = r?.through_day && complete.includes(r.through_day);
+    const age = computeDataLagHours({ lastSynced: r?.last_success, asOfDate: covered ? null : r?.through_day ?? null, zone: account?.timeZone });
+    return { ...r, report, age, stale: !r?.last_success || !!r.last_error || !covered || isDataStale(age) };
   });
-  return { account, reports, warnings, stale: reports.some((r) => r.stale), through,
+  return { account, reports, stale: reports.some((r) => r.stale), through,
     age: reports.every((r) => r.age != null) ? Math.max(...reports.map((r) => r.age!)) : null };
 }

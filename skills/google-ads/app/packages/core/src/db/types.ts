@@ -20,7 +20,7 @@ export interface Database {
   };
   google_ads_actions: Times & {
     approved_by: string | null; refused_by: string | null; undo_by: string | null; checked_by: string | null;
-    applied_at: Date | null;
+    seeded_by: string | null; sent_at: Date | null; applied_at: Date | null;
     id: Generated<number>; run_id: number; sending_run: number | null; source: string; tool: string; input: Json<Record<string, unknown>>;
     status: string; plan: Json<Plan | null>; result: Json<Record<string, unknown> | null>; undo_of: number | null;
   };

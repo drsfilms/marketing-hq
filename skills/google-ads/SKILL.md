@@ -80,6 +80,7 @@ Send only changed settings. Sync and review return a run ID. A manual review use
 ## First keywords
 
 **From account** lists enabled Testing keywords. You can also paste a list or enter a website. Keyword Planner accepts the website alone or with up to 20 phrases.
+Set the research language in Settings. Codes can include a region, as in `zh_CN`.
 If the result is thin, ask before pressing **DataForSEO**. It checks the domain's ranking keywords, tries related ideas
 when there are fewer than ten rows, including none, and checks intent in batches of 25. Nothing calls the paid backup automatically.
 
@@ -108,13 +109,14 @@ Google Ads access. Set `WRITES_LIVE` to `"true"` in `app.json` and deploy again 
 | `auto` | Budget increases and removing a negative the app did not add still need approval. Other changes within the limits apply immediately. |
 
 On **Changes**, read the reason and exact request. Approval checks the guards and live resources again. It uses the
-saved brand verdict for the same term and checks the current name lists. A changed plan or failed guard ends the proposal.
-A temporary read failure, an old sync or an exhausted run limit leaves it waiting. Check the error before approving again.
+saved brand verdict for the same term and checks the current name lists. A changed plan or live state ends the proposal.
+A read failure, old sync, drop in serving or exhausted run limit leaves it waiting. Check the error before approving again.
 
 Undo can remove an added negative, resume a paused group or restore the exact previous budgets. In ask mode approve
-the undo separately. A drop in serving does not prevent a resume or budget restore. The agent skips a change a person
-declined or undid for 30 days. **Propose again** lets a person request a fresh check. It waits for approval even in auto.
-The page shows who approved, refused, requested undo or checked a change. Calls without an email show `service`.
+the undo separately. Serving health never blocks undo. The agent skips changes a person declined or undid for 30 days.
+This includes the same negative in the same campaign and group with a different match type, or budget changes in the
+same direction for both campaigns. **Propose again** lets a person request a fresh check. It waits for approval even in auto.
+The page shows who submitted keywords, approved, refused, requested undo or checked a change. Calls without an email show `service`.
 
 | What | Call |
 | --- | --- |
@@ -143,6 +145,7 @@ US dollars for app calls. Google bills ad spend separately in the account curren
 
 A daily review alone has a limit of $30 over 30 days. Use models with known prices. The client counts reported usage
 and the maximum cost of requests that went unanswered. The app estimates the cost of answers without usage.
+Before each model the run needs room for three attempts.
 Set a spending limit at AI Gateway too. Check **Runs** for usage, including failed runs.
 
 ## Rules
@@ -157,9 +160,12 @@ Set a spending limit at AI Gateway too. Check **Runs** for usage, including fail
   A spike needs zero conversions, at least half the waste threshold yesterday and more than twice the average of
   earlier days with spend. A new term only needs the floor and zero conversions.
 - The agent cannot raise the combined daily budget. The cap includes Brand. A cut with no increase is allowed above
-  the cap. The default step is 10% of each opening budget per account day. Undo measures the original change.
-- Writes need all reports synced in the last 12 hours through yesterday in the account time zone. No impressions
-  is a warning. Three complete days without rows block writes if an enabled campaign spent in the seven days before them.
+  the cap. By default each budget must stay within 10% of both its opening amount for the account day and its live
+  amount. An exact restore skips the step check. A checked change counts toward the opening amounts if both live
+  amounts match the request.
+- Writes need all reports synced successfully in the last 12 hours. Reports through yesterday or the day before
+  count in the account time zone. Gaps in campaign activity only warn. Overview checks the three chosen campaigns
+  and other enabled campaigns with spend in the last 90 days.
 
 ## Limits
 

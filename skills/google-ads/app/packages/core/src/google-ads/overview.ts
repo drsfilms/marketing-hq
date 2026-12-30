@@ -1,4 +1,7 @@
+import { sql } from "kysely";
 import { coreEnv } from "../config";
+import { getDb } from "../db/index";
+import { shift } from "./dates";
 import { getScoreboard, dailySpend } from "./scoreboard";
 import { getServingHealth } from "./health";
 import { freshness, stateRows } from "./sync";
@@ -64,6 +67,28 @@ export function campaignBreakdown(rows: ScoreboardRow[]): CampaignBreakdown[] {
     .sort((a, b) => b.d30.spend - a.d30.spend);
 }
 
+async function campaignWarnings(s: ClientConfig, campaigns: { id: string; name: string; status: string }[], through: string | null) {
+  if (!through) return [];
+  const start = shift(through, -89);
+  const { rows } = await sql<{ id: string; last: string | null; spent: boolean; gap: boolean }>`
+    select data->>'campaignId' as id,
+      max(day) filter (where (data->>'impressions')::float8 > 0) as last,
+      bool_or((data->>'cost')::float8 > 0) as spent,
+      max(day) <= ${shift(through, -3)} and
+        bool_or(day > ${shift(through, -10)} and (data->>'cost')::float8 > 0) as gap
+    from google_ads_daily where source = ${s.google_ads.customer_id} and report = 'campaignDays'
+      and day between ${start} and ${through} group by 1`.execute(getDb());
+  const stats = new Map(rows.map((r) => [r.id, r]));
+  const chosen = roles.map((role) => s.campaigns[`${role}_campaign_id`]);
+  const warnings: string[] = [];
+  for (const c of campaigns) {
+    const r = stats.get(c.id);
+    if (r?.last === through || (!chosen.includes(c.id) && !(c.status === "ENABLED" && r?.spent))) continue;
+    warnings.push(`${c.name} · No impressions since ${r?.last ? shift(r.last, 1) : start}${r?.gap ? ". Three days of rows are missing." : ""}`);
+  }
+  return warnings;
+}
+
 export async function overview(s: ClientConfig) {
   const source = s.google_ads.customer_id;
   const sync = await freshness(source);
@@ -87,6 +112,7 @@ export async function overview(s: ClientConfig) {
   const periods = await Promise.all([7, 30].map(async (days) => ({
     days, now: totalsForWindow(rows, days), before: totalsForWindow((await getScoreboard(s, [days], "campaign", days, sync)).rows, days),
   })));
-  return { missing, sync, campaigns, groups, periods, breakdown: campaignBreakdown(rows), daily: await dailySpend(source, sync.through),
+  const warnings = await campaignWarnings(s, campaigns, sync.through);
+  return { missing, sync: { ...sync, warnings }, campaigns, groups, periods, breakdown: campaignBreakdown(rows), daily: await dailySpend(source, sync.through),
     health: await getServingHealth(s, sync) };
 }

@@ -41,7 +41,7 @@ async function route(method: string, path: string, body: unknown, query: URLSear
     case "POST research": return research(body);
     case "POST seed": {
       const input = z.strictObject({ terms: z.array(z.string()), reviewed: z.literal(true) }).parse(body);
-      return withRun({ kind: "seed" }, async (run) => propose(run, await loadClient(), "seed_testing_keywords", { terms: input.terms, reason: "Reviewed list" }));
+      return withRun({ kind: "seed" }, async (run) => propose(run, await loadClient(), "seed_testing_keywords", { terms: input.terms, reason: "Reviewed list" }, actor));
     }
     case "PUT blocked-terms": {
       const { value } = z.strictObject({ value: z.string().max(16000) }).parse(body);

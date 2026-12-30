@@ -448,14 +448,10 @@ export async function rebalanceBudgets(
   }
 
   const step = client.budget.max_daily_shift_pct;
-  // Undo measures the original move, including a full cut made yesterday.
-  const exceeded = restore
-    ? budgetStepExceeded(restore.testingDaily, current(testing), step) || budgetStepExceeded(restore.winnersDaily, current(winners), step)
-    : budgetStepExceeded(start?.testingDaily ?? current(testing), testingDaily, step) ||
-      budgetStepExceeded(start?.winnersDaily ?? current(winners), winnersDaily, step);
-  if (exceeded) {
-    return refuse("budget_step", input.dryRun);
-  }
+  const live = { testingDaily: current(testing), winnersDaily: current(winners) };
+  if (!restore && [live, start].some((base) => base && (
+    budgetStepExceeded(base.testingDaily, testingDaily, step) || budgetStepExceeded(base.winnersDaily, winnersDaily, step)
+  ))) return refuse("budget_step", input.dryRun);
 
   const resource = (id: string) =>
     rows.find((item) => item.campaignId === id)?.resourceName;

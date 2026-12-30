@@ -32,10 +32,9 @@ export async function research(body: unknown) {
   if (source === "planner") {
     const missing = connectionProblems(s);
     if (missing.length) throw new Error(missing.join(" "));
-    // Only a two or three letter language code can reach this query.
-    const code = z.string().regex(/^[a-z]{2,3}$/).parse(language);
-    const languageId = code === "en" ? "1000" : (await search(id,
-      `SELECT language_constant.id FROM language_constant WHERE language_constant.code = '${code}'`))[0]?.languageConstant?.id;
+    // Settings allow only a language code and optional region here.
+    const languageId = language === "en" ? "1000" : (await search(id,
+      `SELECT language_constant.id FROM language_constant WHERE language_constant.code = '${language}'`))[0]?.languageConstant?.id;
     if (!languageId) throw new Error("Check the language code.");
     const rows = await keywordIdeas(id, { url: page.href, keywords: terms, language: languageId, locations: [s.seed.location_code] });
     const picks = filterResearchKeywords(rows.map((r) => ({

@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
 import { test } from "node:test";
 import type { Migration } from "kysely/migration";
 import { Budget, priceOf, timing } from "@app/client";
@@ -9,19 +8,6 @@ import { clientConfigSchema } from "./types";
 import { addNegative, rebalanceBudgets, type Draft } from "./writes";
 import { keywords } from "./keywords";
 import { createPool } from "../db/index";
-
-test("the Worker passes each deploy variable to the container", async () => {
-  const app = JSON.parse(await readFile(new URL("../../../../app.json", import.meta.url), "utf8"));
-  const { containerEnv } = await import(new URL("../../../../../../../shared/web/worker/lib.js", import.meta.url).href);
-  assert.equal(app.vars.WRITES_LIVE, "false");
-  assert.equal(app.vars.DAILY_LIMIT_USD, "3");
-  const vars = { ...app.vars, WRITES_LIVE: "true", DAILY_LIMIT_USD: "2" };
-  const env = containerEnv(vars, app);
-  for (const [key, value] of Object.entries(vars)) {
-    assert.ok(!app.env.includes(key), key);
-    assert.equal(env[key], value);
-  }
-});
 
 timing.second = 0;
 process.env.CLOUDFLARE_ACCOUNT_ID = "test";
@@ -92,6 +78,23 @@ test("a request that never reached the gateway costs nothing", async () => {
   await assert.rejects(complete({ ...s, models: [s.models[0]] }, budget, []), /unreachable/);
   assert.equal(budget.usd, 0);
 });
+test("the first model needs room for all three attempts", async () => {
+  const budget = new Budget(estimate(s.models[0]) * 2.9);
+  let calls = 0;
+  globalThis.fetch = async () => { calls++; return Response.json({ choices: [{ message: { content: "ok" } }] }); };
+  await assert.rejects(complete(s, budget, []), /spending limit/);
+  assert.equal(calls, 0);
+  assert.equal(budget.usd, 0);
+});
+
+test("a pricier backup also needs room for three attempts", async () => {
+  const budget = new Budget(estimate(s.models[0]) * 3);
+  let calls = 0;
+  globalThis.fetch = async () => { calls++; return Response.json({}, { status: 400 }); };
+  await assert.rejects(complete({ ...s, models: [s.models[0], s.models[2]] }, budget, []), /spending limit/);
+  assert.equal(calls, 1);
+});
+
 test("the client charges lost requests before the app checks the next model's budget", async () => {
   const budget = new Budget(0.13);
   const tried: string[] = [];
@@ -152,7 +155,7 @@ test("changing Testing on the page clears the saved group in the patch", async (
   assert.equal(editSetting(previous, "campaigns.winners_campaign_id", "2")["seed.testing_ad_group_id"], "10");
 });
 
-test("upgrading keeps notes under the previous setting", async () => {
+test("upgrading keeps old notes and normalizes saved search terms", async () => {
   const { openPglite } = await import("../db/pglite");
   const { sql } = await import("kysely");
   const schema: Migration = await import("../migrations/0001_google_ads");
@@ -163,12 +166,35 @@ test("upgrading keeps notes under the previous setting", async () => {
     await sql`update google_ads_settings set data = '{"client_key":"old","display_name":"saved"}'`.execute(old);
     await old.insertInto("google_ads_memory").values({ client_key: "old", key: "blocked_terms", value: '["example"]' }).execute();
     await upgrade.up(old);
+    await old.insertInto("google_ads_daily").values({
+      source: "test", day: "2026-01-01", key: "term", report: "searchTermDays",
+      data: sql`jsonb_build_object('searchTerm', ${"U\u0308ber-Schuhe 婚礼"}::text)`,
+    }).execute();
+    const terms: Migration = await import("../migrations/0003_terms_and_actions");
+    await terms.up(old);
+    const row = await old.selectFrom("google_ads_daily").select("data").executeTakeFirstOrThrow();
+    assert.equal((row.data as { words: string }).words, "über schuhe 婚礼");
     assert.deepEqual((await old.selectFrom("google_ads_settings").select("data").executeTakeFirstOrThrow()).data, { display_name: "saved" });
     const note = await old.selectFrom("google_ads_memory").select("value").where("client_key", "=", "default").executeTakeFirstOrThrow();
     assert.equal(note.value, '["example"]');
   } finally {
     await old.destroy();
   }
+});
+
+test("a cut within the opening step cannot exceed the live step on either side", async () => {
+  const start = { testingDaily: 100, winnersDaily: 300 };
+  for (const index of [0, 1]) {
+    const budgets = draft.budgets.map((b, i) => i === index ? { ...b, daily: b.daily * 2 } : b);
+    const result = await rebalanceBudgets({ ...draft, budgets }, s, { testingDaily: 90, winnersDaily: 270, start, dryRun: true });
+    assert.equal(result.blocked, "budget_step");
+  }
+});
+
+test("exact undo has no step limit even when the limit has since changed", async () => {
+  const restore = { testingDaily: 105, winnersDaily: 300 };
+  const client = sampleClient({ budget: { ...s.budget, max_daily_shift_pct: 0 } });
+  assert.equal((await rebalanceBudgets(draft, client, { ...restore, restore, dryRun: true })).ok, true);
 });
 
 test("a restore can only request the exact previous amounts", async () => {

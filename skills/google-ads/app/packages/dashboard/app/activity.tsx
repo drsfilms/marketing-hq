@@ -59,6 +59,7 @@ export function Changes({ state, reload }: Props) {
         <strong>#{r.id} · {r.tool.replaceAll("_", " ")}</strong><span className="text-muted-foreground">{when(r.created_at)} · Run #{r.run_id}</span></div>
       <p className="break-words">{[r.input.campaign, r.input.term, r.input.matchType, r.input.adGroupId, r.input.resourceName,
         Array.isArray(r.input.terms) && r.input.terms.join(", "), r.input.reason].filter(Boolean).join(" · ")}</p>
+      {r.seeded_by && <p className="break-words">Keywords submitted by {r.seeded_by}</p>}
       {r.approved_by && <p className="break-words">Approved by {r.approved_by}</p>}
       {r.refused_by && <p className="break-words">Refused by {r.refused_by}</p>}
       {r.undo_by && <p className="break-words">Undo requested by {r.undo_by}</p>}

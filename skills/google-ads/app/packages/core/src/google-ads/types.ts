@@ -82,7 +82,7 @@ export const storedConfigSchema = z.object({
     min_search_volume: z.number().int().min(0),
     match_type: z.enum(["PHRASE", "BROAD"]),
     location_code: z.number().int().positive(),
-    language_code: z.string().regex(/^[a-z]{2,3}$/),
+    language_code: z.string().regex(/^[a-z]{2,3}(?:[_-][A-Z]{2})?$/).transform((v) => v.replace("-", "_")),
     testing_ad_group_id: id,
     target: text,
   }),
@@ -144,7 +144,7 @@ export function campaignRole(
 }
 
 export function words(value: string): string {
-  return value.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+  return value.toLowerCase().normalize("NFC").replace(/[^\p{L}\p{M}\p{N}]+/gu, " ").trim();
 }
 
 export function normKey(value: string): string {

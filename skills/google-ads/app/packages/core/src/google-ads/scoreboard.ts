@@ -63,7 +63,7 @@ export async function listSearchTerms(s: ClientConfig, input: {
       from google_ads_daily where source = ${source} and report = 'searchTermDays'
       and day > ${shift(through, -input.lookbackDays)} and day <= ${through}
       ${input.campaign ? sql`and data->>'campaignId' = ${campaignId(s, input.campaign)}` : sql``}
-      ${input.term ? sql`and ${termWords} = ${words(input.term)}` : sql``}
+      ${input.term ? sql`and (data->>'words') = ${words(input.term)}` : sql``}
       group by 1,2,3
     ) t where spend >= ${input.minSpend ?? 0}
     ${input.conversions === "zero" ? sql`and conversions = 0` : input.conversions === "converters" ? sql`and conversions > 0` : sql``}
@@ -71,16 +71,15 @@ export async function listSearchTerms(s: ClientConfig, input: {
   return rows.map((r) => ({ ...r, campaign: campaignRole(s, r.campaignId) }));
 }
 
-const termWords = sql`trim(regexp_replace(lower(data->>'searchTerm'), '[^[:alnum:]]+', ' ', 'g'))`;
-
 export async function testingTotals(s: ClientConfig, term: string) {
   const source = s.google_ads.customer_id;
   const through = await termsThrough(source);
-  if (!through || !words(term)) return;
+  const match = words(term);
+  if (!through || !match) return;
   const { rows } = await sql<Stats>`select ${totals} from google_ads_daily
     where source = ${source} and report = 'searchTermDays'
     and day > ${shift(through, -30)} and day <= ${through}
-    and data->>'campaignId' = ${campaignId(s, "testing")} and ${termWords} = ${words(term)}
+    and data->>'campaignId' = ${campaignId(s, "testing")} and data->>'words' = ${match}
     having count(*) > 0`.execute(getDb());
   return rows[0];
 }
@@ -105,7 +104,7 @@ export async function waste(s: ClientConfig, input: {
     and day > ${shift(through, -30)} and day <= ${through}
     and data->>'campaignId' = ${campaignId(s, input.campaign)}
     ${input.campaign === "winners" ? sql`and data->>'adGroupId' = ${input.adGroupId}` : sql``}
-    and ${input.matchType === "EXACT" ? sql`${termWords} = lower(${term})` : sql`strpos(' ' || ${termWords} || ' ', lower(${" " + term + " "})) > 0`}`.execute(getDb());
+    and ${input.matchType === "EXACT" ? sql`data->>'words' = ${term}` : sql`strpos(' ' || (data->>'words') || ' ', ${" " + term + " "}) > 0`}`.execute(getDb());
   const { spend, conversions, recent, days } = rows[0];
   const spike = recent >= s.thresholds.waste_min_spend / 2 && (!days || recent > 2 * (spend - recent) / days);
   return spend > 0 && conversions === 0 && (spend >= s.thresholds.waste_min_spend || spike);

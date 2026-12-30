@@ -22,7 +22,7 @@ Testing's zero-conversion share falling.
 Total conversions holding.
 
 - Limit: ${client.agent.max_writes_per_run} changes and ${client.agent.max_api_operations_per_run} Ads operations.
-- One budget change at most. Shift each side by at most ${client.budget.max_daily_shift_pct * 100}% from its opening budget for this account day.
+- One budget change at most. Shift each side by at most ${client.budget.max_daily_shift_pct * 100}% from both its live budget and its opening budget for this account day.
 
 ## The daily loop
 This account uses a Testing → Winners search loop. You are the loop:
