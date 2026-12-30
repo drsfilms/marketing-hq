@@ -19,19 +19,71 @@ export async function customers() {
 }
 
 export async function search(id, gaql, { limitPages = Infinity } = {}) {
-  const path = `customers/${customer(id)}/googleAds:search`;
+  return pages(`customers/${customer(id)}/googleAds:search`, { query: gaql }, { limitPages });
+}
+
+async function pages(path, body, { limitPages = Infinity, limit = Infinity }) {
   const rows = [];
   const seen = new Set();
   let pageToken;
-  for (let i = 0; i < limitPages; i++) {
-    const r = await api(path, { query: gaql, ...(pageToken && { pageToken }) });
-    for (const row of r.results || []) rows.push(row);
+  for (let i = 0; i < limitPages && rows.length < limit; i++) {
+    const r = await api(path, { ...body, ...(pageToken && { pageToken }) });
+    for (const row of r.results || []) {
+      rows.push(row);
+      if (rows.length === limit) return rows;
+    }
     pageToken = r.nextPageToken;
-    if (!pageToken) break;
+    if (!pageToken || i + 1 >= limitPages) break;
+    if (typeof pageToken !== "string") throw new CallError("Google Ads returned an invalid page token");
     if (seen.has(pageToken)) throw new CallError("Google Ads repeated a page token");
     seen.add(pageToken);
   }
   return rows;
+}
+
+// Pages, retries and concurrent requests share the same one-second gap per customer.
+const ideaStarts = new Map();
+function waitForIdeas(path) {
+  const previous = ideaStarts.get(path);
+  const start = (async () => {
+    if (previous) {
+      const wait = (await previous) + timing.second - Date.now();
+      if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
+    }
+    return Date.now();
+  })();
+  ideaStarts.set(path, start);
+  return start;
+}
+
+function target(kind, value) {
+  const name = String(value);
+  const id = name.startsWith(`${kind}/`) ? name.slice(kind.length + 1) : name;
+  if (!/^\d+$/.test(id)) throw new CallError(`Google Ads needs a numeric id for ${kind}`);
+  return `${kind}/${id}`;
+}
+
+/** Keyword Planner ideas for a page, up to 20 phrases, or both. Bids are in the account currency. */
+export async function keywordIdeas(id, { url, keywords = [], language = "1000", locations = ["2840"], limit = 1000 } = {}) {
+  const path = `customers/${customer(id)}:generateKeywordIdeas`;
+  if (url != null && typeof url !== "string") throw new CallError("Expected a URL for keyword ideas");
+  url = url?.trim();
+  if (!Array.isArray(keywords) || keywords.some((k) => typeof k !== "string")) throw new CallError("Expected a list of keywords");
+  keywords = keywords.map((k) => k.trim()).filter(Boolean);
+  if (!url && !keywords.length) throw new CallError("Keyword ideas need a URL or keywords");
+  if (keywords.length > 20) throw new CallError("Google Ads accepts at most 20 keywords");
+  if (!Array.isArray(locations) || locations.length > 10) throw new CallError("Google Ads accepts up to 10 locations");
+  if (!Number.isSafeInteger(limit) || limit < 0) throw new CallError("Keyword idea limit must be a nonnegative integer");
+
+  const seed = !url ? { keywordSeed: { keywords } } : !keywords.length ? { urlSeed: { url } } : { keywordAndUrlSeed: { url, keywords } };
+  const rows = await pages(path, {
+    ...seed, language: target("languageConstants", language), geoTargetConstants: locations.map((v) => target("geoTargetConstants", v)),
+    keywordPlanNetwork: "GOOGLE_SEARCH", includeAdultKeywords: false, pageSize: Math.min(limit, 10_000),
+  }, { limit });
+  return rows.map(({ text, keywordIdeaMetrics: m }) => ({
+    keyword: text, searches: number(m?.avgMonthlySearches), competition: m?.competition ?? null,
+    competitionIndex: number(m?.competitionIndex), lowBid: amount(m?.lowTopOfPageBidMicros), highBid: amount(m?.highTopOfPageBidMicros),
+  }));
 }
 
 export async function mutate(id, operations, options) {
@@ -299,6 +351,17 @@ export async function changes(id, range) {
   }));
 }
 
+// Error details can quote the rejected input. Keep the field paths but scrub credentials before logging is possible.
+function cleanError(error, key, developer) {
+  if (!error) return;
+  const secrets = [key, developer].filter(Boolean).flatMap((v) => [v, encodeURIComponent(v)]);
+  return JSON.parse(JSON.stringify(error, (_, value) => {
+    if (typeof value !== "string") return value;
+    for (const secret of secrets) value = value.replaceAll(secret, "[redacted]");
+    return value.replace(/(access_token=|Bearer )[^&\s]+/gi, "$1[redacted]");
+  }));
+}
+
 // http() keeps only the top-level message. Google puts the useful errors and field paths one level deeper.
 function failure(status, error) {
   const details = (error?.details || []).flatMap((d) => d.errors || []);
@@ -317,30 +380,34 @@ function failure(status, error) {
 
 async function api(path, body, { tries = 4 } = {}) {
   const version = process.env.GOOGLE_ADS_API_VERSION?.trim() || VERSION;
+  if (!/^v\d+$/.test(version)) throw new CallError("Invalid GOOGLE_ADS_API_VERSION");
   const developer = process.env.GOOGLE_ADS_DEVELOPER_TOKEN?.trim();
   const login = process.env.GOOGLE_ADS_LOGIN_CUSTOMER_ID?.trim();
   const headers = { "content-type": "application/json" };
   if (developer) headers["developer-token"] = developer;
   if (login) headers["login-customer-id"] = customer(login);
   const write = path.endsWith(":mutate");
+  let key;
   try {
-    const { key } = await signIn();
-    headers.authorization = `Bearer ${key}`;
+    ({ key } = await signIn());
   } catch (e) {
-    if (write) Object.assign(e, { sent: false, retry: false });
+    // Concurrent reads may share this sign-in error. Don't change it for them.
+    if (write) throw Object.assign(new CallError(e.message, { code: e.code, fatal: e.fatal }), { sent: false });
     throw e;
   }
+  headers.authorization = `Bearer ${key}`;
 
   const url = `https://googleads.googleapis.com/${version}/${path}`;
   const init = { method: body ? "POST" : "GET", headers, body: JSON.stringify(body), redirect: "error" };
   for (let n = 1; ; n++) {
+    if (path.endsWith(":generateKeywordIdeas")) await waitForIdeas(path);
     let res, data;
     try {
       res = await fetch(url, { ...init, signal: AbortSignal.timeout(330_000) });
       data = await res.json();
     } catch { /* a missing or unreadable answer is safe to retry only on reads */ }
     if (res?.ok && data && !data.error) return data;
-    const error = res ? failure(res.status, data?.error)
+    const error = res ? failure(res.status, cleanError(data?.error, key, developer))
       : new CallError("Google Ads unreachable", { retry: true, code: "UNREACHABLE" });
     if (write) throw Object.assign(error, { retry: false, sent: res && res.status >= 400 && res.status < 500 ? false : null });
     if (!error.retry || n >= tries) throw error;

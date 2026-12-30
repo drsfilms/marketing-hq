@@ -287,3 +287,118 @@ test("change events respect the date window and row cap", async (t) => {
   assert.deepEqual(await g.changes(id, { start: "2025-01-01", end: "2025-02-01" }), []);
   assert.equal(calls.length, 1);
 });
+
+const url = "https://example.com/shoes";
+test("keyword ideas send exactly one seed and target Google Search", async () => {
+  assert.deepEqual(await g.keywordIdeas(id, { url }), []);
+  assert.equal(calls[0].url, `https://googleads.googleapis.com/v26/customers/${id}:generateKeywordIdeas`);
+  assert.equal(calls[0].method, "POST");
+  const defaults = {
+    language: "languageConstants/1000", geoTargetConstants: ["geoTargetConstants/2840"],
+    keywordPlanNetwork: "GOOGLE_SEARCH", includeAdultKeywords: false, pageSize: 1000,
+  };
+  assert.deepEqual(calls[0].body, { ...defaults, urlSeed: { url } });
+  const keywords = Array.from({ length: 20 }, (_, i) => `shoes ${i}`);
+  await g.keywordIdeas(id, { keywords, language: "1002", locations: [2250, "geoTargetConstants/2124"], limit: 12000 });
+  assert.deepEqual(calls[1].body, {
+    ...defaults, keywordSeed: { keywords }, language: "languageConstants/1002",
+    geoTargetConstants: ["geoTargetConstants/2250", "geoTargetConstants/2124"], pageSize: 10000,
+  });
+  await g.keywordIdeas(id, { url, keywords: [" boots ", " "], locations: [] });
+  assert.deepEqual(calls[2].body, { ...defaults, geoTargetConstants: [], keywordAndUrlSeed: { url, keywords: ["boots"] } });
+});
+
+test("invalid keyword requests and a zero limit make no calls", async () => {
+  for (const options of [undefined, {}, { url: " ", keywords: [""] }, { keywords: "boots" }, { url, locations: Array(11).fill("2840") },
+    { url, limit: -1 }, { url, limit: 0.5 }, { url, language: "../1000" }]) {
+    await assert.rejects(g.keywordIdeas(id, options), CallError);
+  }
+  for (const page of [url, undefined]) {
+    await assert.rejects(g.keywordIdeas(id, { url: page, keywords: Array(21).fill("boots") }), /20 keywords/);
+  }
+  assert.deepEqual(await g.keywordIdeas(id, { url, limit: 0 }), []);
+  assert.equal(calls.length + signIns.length, 0);
+});
+
+test("keyword ideas follow short pages, retry reads, distinguish zero from missing and stop at the limit", async () => {
+  answer = (c, n) => {
+    if (n === 1) return Response.json({ error: { message: "Busy" } }, { status: 429 });
+    if (!c.body.pageToken) return Response.json({ results: [{ text: "boots", keywordIdeaMetrics: {
+      avgMonthlySearches: "1234", competition: "HIGH", competitionIndex: "88",
+      lowTopOfPageBidMicros: "250000", highTopOfPageBidMicros: "3456789",
+    } }], nextPageToken: "next" });
+    return Response.json({ results: [
+      { text: "shoes", keywordIdeaMetrics: { avgMonthlySearches: "0", competitionIndex: "0", lowTopOfPageBidMicros: "0" } },
+      { text: "slippers" }, { text: "extra" },
+    ], nextPageToken: "unused" });
+  };
+  assert.deepEqual(await g.keywordIdeas(id, { url, limit: 3 }), [
+    { keyword: "boots", searches: 1234, competition: "HIGH", competitionIndex: 88, lowBid: 0.25, highBid: 3.456789 },
+    { keyword: "shoes", searches: 0, competition: null, competitionIndex: 0, lowBid: 0, highBid: null },
+    { keyword: "slippers", searches: null, competition: null, competitionIndex: null, lowBid: null, highBid: null },
+  ]);
+  assert.equal(calls.length, 3);
+  assert.deepEqual(calls[0].body, calls[1].body);
+  assert.deepEqual(calls[2].body, { ...calls[0].body, pageToken: "next" });
+});
+
+test("keyword requests share a clock per customer, including pages and concurrent callers", async (t) => {
+  let now = 10000;
+  const waits = [];
+  timing.second = 1000;
+  t.after(() => { timing.second = 0; });
+  t.mock.method(Date, "now", () => now);
+  t.mock.method(globalThis, "setTimeout", (done, ms) => { waits.push(ms); now += ms; done(); });
+  const ask = (customer) => g.keywordIdeas(customer, { url });
+  await Promise.all([ask("1111111111"), ask("2222222222")]);
+  assert.deepEqual(waits, []);
+  now += 250;
+  await Promise.all([ask("111-111-1111"), ask("1111111111")]);
+  assert.deepEqual(waits, [750, 1000]);
+  answer = ({ body }) => Response.json(body.pageToken ? {} : { nextPageToken: "2" });
+  await ask("1111111111");
+  assert.deepEqual(waits, [750, 1000, 1000, 1000]);
+});
+
+test("Google cannot echo a token into an error message or its details", async () => {
+  process.env.GOOGLE_ADS_DEVELOPER_TOKEN = "example/+key";
+  answer = () => Response.json({ error: {
+    message: "Refused stand-in and example%2F%2Bkey",
+    details: [{ errors: [{ message: "Invalid example/+key", trigger: { stringValue: "stand-in" } }] }],
+  } }, { status: 403 });
+  await assert.rejects(g.customers(), (e) => {
+    assert.match(e.message, /Refused.*GOOGLE_ADS_DEVELOPER_TOKEN/);
+    assert.doesNotMatch(e.message + JSON.stringify(e.details), /stand-in|example/);
+    return true;
+  });
+  assert.doesNotMatch(calls[0].url, /stand-in|example/);
+});
+
+test("a rejected sign-in cannot expose the refresh token or cause a mutation", async () => {
+  let attempts = 0;
+  globalThis.fetch = async (url, init) => {
+    attempts++;
+    if (!(init.body instanceof URLSearchParams)) return Response.json({});
+    const message = `Bad credentials: ${init.body.get("refresh_token")} ${init.body.get("client_secret")}`;
+    return Response.json({ error_description: message }, { status: 400 });
+  };
+  await assert.rejects(g.mutate(id, [], { validateOnly: false }), (e) => {
+    assert.equal(e.sent, false);
+    assert.equal(e.retry, false);
+    assert.doesNotMatch(e.message, /refresh-|example/);
+    return true;
+  });
+  assert.equal(attempts, 1);
+});
+
+test("empty Google results and absent metrics are safe, and removed campaigns still count", async () => {
+  for (const read of [g.customers, g.campaigns, g.adGroups, g.keywords, g.sharedNegatives, g.ads, g.campaignDays, g.conversionDays]) {
+    assert.deepEqual(await read(id, range), []);
+  }
+  results({ campaign: { ...campaign, status: "REMOVED" }, segments: { date: range.start }, metrics: { costMicros: "3210000" } });
+  const [row] = await g.campaignDays(id, range);
+  assert.deepEqual([row.campaignId, row.cost, row.impressions, row.conversions], ["42", 3.21, 0, 0]);
+  assert.match(calls.at(-1).body.query, /campaign.status IN .*'REMOVED'/);
+  answer = () => Response.json({ results: [], nextPageToken: "same" });
+  await assert.rejects(g.keywordIdeas(id, { keywords: ["boots"] }), /repeated a page token/);
+});

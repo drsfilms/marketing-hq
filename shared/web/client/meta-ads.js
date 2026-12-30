@@ -11,15 +11,25 @@ export function account(id) {
   return `act_${digits}`;
 }
 
-function graphUrl(path, params) {
+function graphUrl(path, params, token) {
   if (!/^(?:me|(?:act_)?\d+)(?:\/[a-zA-Z0-9_-]+)*$/.test(path)) throw new CallError("Refusing invalid Meta Graph path");
   const version = process.env.META_API_VERSION?.trim() || VERSION;
+  if (!/^v\d+\.\d+$/.test(version)) throw new CallError("Invalid META_API_VERSION");
   const url = new URL(`https://graph.facebook.com/${version}/${path}`);
   for (const [k, v] of Object.entries(params || {})) {
     if (k.toLowerCase() === "access_token") throw new CallError("Meta access tokens belong in the Authorization header");
-    if (v != null) url.searchParams.set(k, typeof v === "object" ? JSON.stringify(v) : String(v));
+    if (/^_?method$/i.test(k)) throw new CallError("Meta reads cannot override the HTTP method");
+    if (v == null) continue;
+    const value = typeof v === "object" ? JSON.stringify(v) : String(v);
+    if (value === token || /access_token=/i.test(value)) throw new CallError("Refusing a Meta query containing an access token");
+    url.searchParams.set(k, value);
   }
   return url.toString();
+}
+
+function cleanMessage(message, token) {
+  return String(message).replaceAll(token, "[redacted]").replaceAll(encodeURIComponent(token), "[redacted]")
+    .replace(/(access_token=|Bearer )[^&\s]+/gi, "$1[redacted]");
 }
 
 const limited = (code) => [4, 17, 32, 613].includes(code) || (code >= 80000 && code <= 80014);
@@ -38,9 +48,12 @@ function busy(headers) {
 
 // Graph reports throttling in both headers and JSON, sometimes with HTTP 400.
 async function request(method, path, params, body) {
-  const url = graphUrl(path, params);
   const token = process.env.META_ACCESS_TOKEN?.trim();
+  const url = graphUrl(path, params, token);
   if (!token) throw new CallError("Meta Ads is not connected: set META_ACCESS_TOKEN", { code: "NOT_CONNECTED", fatal: true });
+  if (token.length >= 8 && (url.includes(token) || decodeURIComponent(url.replaceAll("+", " ")).includes(token))) {
+    throw new CallError("Refusing a Meta URL containing the access token");
+  }
   const headers = { authorization: `Bearer ${token}`, "content-type": "application/json" };
   const read = method === "GET";
   const init = { method, headers, body: JSON.stringify(body), redirect: "error" };
@@ -52,6 +65,15 @@ async function request(method, path, params, body) {
     } catch { /* a lost answer to a write is not safe to retry */ }
     const pause = res && busy(res.headers) ? 60 : 0;
     if (res?.ok && data != null && !data.error) {
+      // Keep tokens out of paging links returned to callers of get() too.
+      for (const side of ["next", "previous"]) {
+        const link = data.paging?.[side];
+        if (typeof link !== "string" || !/[?&]access_token=/i.test(link)) continue;
+        let page;
+        try { page = new URL(link, url); } catch { throw new CallError("Invalid Meta paging link"); }
+        for (const key of [...page.searchParams.keys()]) if (key.toLowerCase() === "access_token") page.searchParams.delete(key);
+        data.paging[side] = page.href;
+      }
       if (pause) await sleep(pause);
       return data;
     }
@@ -60,7 +82,7 @@ async function request(method, path, params, body) {
     const retry = read && (!res || status >= 500 || status === 429 || limited(Number(e?.code)) || (res.ok && data == null));
     if (!retry || n >= 4) {
       const why = e?.error_user_msg || e?.error_user_title || e?.message || (res ? "invalid response" : "unreachable");
-      const error = new CallError(`Meta Ads ${status || ""}: ${why}`, {
+      const error = new CallError(`Meta Ads ${status || ""}: ${cleanMessage(why, token)}`, {
         retry, code: e?.code != null ? String(e.code) : !res ? "UNREACHABLE" : undefined,
         providerStatus: status, fatal: !retry && (status === 401 || status === 403 || e?.code === 190),
       });
@@ -77,7 +99,7 @@ export const remove = (path) => request("DELETE", path);
 
 export async function all(path, params = {}, { max = Infinity } = {}) {
   const rows = [];
-  const seen = new Set();
+  const seen = new Set([params?.after]);
   while (rows.length < max) {
     const { data, paging } = await get(path, params);
     for (const row of data || []) {
@@ -90,7 +112,7 @@ export async function all(path, params = {}, { max = Infinity } = {}) {
     if (!after) {
       try { after = new URL(paging.next).searchParams.get("after"); } catch { /* no usable cursor */ }
     }
-    if (!after || seen.has(after)) throw new CallError("Meta returned a missing or repeated paging cursor");
+    if (typeof after !== "string" || !after || seen.has(after)) throw new CallError("Meta returned a missing or repeated paging cursor");
     seen.add(after);
     params = { ...params, after };
   }

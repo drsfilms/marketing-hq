@@ -15,6 +15,13 @@ export function accountInfo(customer: Id): Promise<{
 }>;
 
 export function search<T = Row>(customer: Id, gaql: string, options?: { limitPages?: number }): Promise<T[]>;
+/** Supply a URL, up to 20 keywords, or both. Defaults to English and the US. */
+export function keywordIdeas(customer: Id, options: {
+  url?: string; keywords?: string[]; language?: Id; locations?: Id[]; limit?: number;
+}): Promise<Array<{
+  keyword: string; searches: number | null; competition: string | null; competitionIndex: number | null;
+  lowBid: number | null; highBid: number | null;
+}>>;
 /** A lost answer has sent: null. Check the account before trying again. */
 export function mutate(customer: Id, operations: unknown[], options: { validateOnly: boolean }): Promise<Row>;
 export function mutateResource(customer: Id, resource: string, operations: unknown[], options: {

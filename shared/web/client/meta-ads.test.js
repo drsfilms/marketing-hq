@@ -178,3 +178,37 @@ test("writes are sent once, with unknown outcome on a loss, and the human reason
   assert.deepEqual(calls[0].body, { status: "PAUSED" });
   assert.equal(calls.at(-1).method, "DELETE");
 });
+
+test("no token in Graph errors, paging links, or a cursor sent back as a parameter", async () => {
+  process.env.META_ACCESS_TOKEN = "sample/+token";
+  answer = () => Response.json({ error: {
+    error_user_msg: "Refused sample/+token and sample%2F%2Btoken at ?access_token=other-token&limit=2",
+  } }, { status: 400 });
+  await assert.rejects(meta.get("me"), (e) => {
+    assert.match(e.message, /Refused/);
+    assert.doesNotMatch(e.message, /sample|other-token/);
+    return true;
+  });
+  answer = () => Response.json({ data: [], paging: {
+    next: "https://graph.facebook.com/me?access_token=sample%2F%2Btoken&after=second",
+    previous: "https://graph.facebook.com/me?before=first&access_token=other-token",
+  } });
+  const { paging } = await meta.get("me");
+  assert.doesNotMatch(JSON.stringify(paging), /access_token|sample|other-token/);
+  assert.equal(new URL(paging.next).searchParams.get("after"), "second");
+  await assert.rejects(meta.get("me", { after: "sample/+token" }), CallError);
+  await assert.rejects(meta.get("me", { after: "abc&access_token=other-token" }), CallError);
+  assert.equal(calls.length, 2);
+});
+
+test("Graph reads cannot override the method, and pagination handles empty and repeated answers", async () => {
+  await assert.rejects(meta.get("123", { method: "DELETE" }), CallError);
+  await assert.rejects(meta.all("123", { _method: "POST" }), CallError);
+  assert.equal(calls.length, 0);
+  assert.deepEqual(await meta.insights("42", range), []);
+  answer = () => Response.json({});
+  assert.deepEqual(await meta.ads("42"), []);
+  answer = () => Response.json({ data: [], paging: { next: "more", cursors: { after: "again" } } });
+  await assert.rejects(meta.all("123/ads", { after: "again" }), /repeated/);
+  assert.equal(calls.length, 3);
+});

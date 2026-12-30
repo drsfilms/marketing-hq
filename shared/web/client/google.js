@@ -48,6 +48,12 @@ export function googleSignIn(name, scope, delegate = false) {
     const token = http(TOKEN, { who: "Google sign-in", tries: 3, body: new URLSearchParams(form) }).then((r) => {
       if (!r.access_token) throw new CallError("Google sign-in gave no access token", { fatal: true });
       return { key: r.access_token, quotaProject: !c.private_key && c.quota_project_id };
+    }, (e) => {
+      // The sign-in endpoint can echo a rejected form value.
+      for (const value of [form.assertion, form.refresh_token, form.client_secret]) {
+        if (value) e.message = e.message.replaceAll(value, "[redacted]").replaceAll(encodeURIComponent(value), "[redacted]");
+      }
+      throw e;
     });
     const mine = access = { raw, token, until: Date.now() + 45 * 60_000 };
     token.catch(() => { if (access === mine) access = undefined; });
