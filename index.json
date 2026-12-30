@@ -51,18 +51,8 @@
       }
     },
     {
-      "name": "feedback",
-      "version": "0.2.2",
-      "path": "skills/feedback",
-      "summary": "Ask the user to open a Graphed ticket with graphed tickets open",
-      "thumbnails": {
-        "light": "thumbnails/light.webp",
-        "dark": "thumbnails/dark.webp"
-      }
-    },
-    {
       "name": "post-to-video",
-      "version": "0.1.1",
+      "version": "0.2.0",
       "path": "skills/post-to-video",
       "summary": "Turn an X or LinkedIn post into a beat-timed Tesseract motion-graphic video",
       "thumbnails": {
@@ -72,7 +62,7 @@
     },
     {
       "name": "tesseract-motion",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "path": "skills/tesseract-motion",
       "summary": "Create editable Tesseract motion graphics, typography, diagrams, and footage overlays",
       "thumbnails": {
@@ -82,9 +72,9 @@
     },
     {
       "name": "enrich-linkedin-engagers",
-      "version": "0.1.1",
+      "version": "0.2.0",
       "path": "skills/enrich-linkedin-engagers",
-      "summary": "Scrape LinkedIn engagers, find their emails, verify with MillionVerifier, and save a run artifact",
+      "summary": "Scrape LinkedIn engagers, find their emails, verify with Hunter, and save a run artifact",
       "thumbnails": {
         "light": "thumbnails/light.webp",
         "dark": "thumbnails/dark.webp"
@@ -112,9 +102,9 @@
     },
     {
       "name": "static-ads",
-      "version": "0.1.3",
+      "version": "0.2.0",
       "path": "skills/static-ads",
-      "summary": "Pull a brand's Ad Library ads and site style, then generate five static Meta ads with GPT Image 2",
+      "summary": "Pull a brand's Ad Library ads and site style, then generate five static Meta ads: Seedream 5.5 drafts, Nano Banana 3 finals",
       "thumbnails": {
         "light": "thumbnails/light.webp",
         "dark": "thumbnails/dark.webp"
@@ -122,9 +112,9 @@
     },
     {
       "name": "ugc-video",
-      "version": "0.2.1",
+      "version": "0.3.0",
       "path": "skills/ugc-video",
-      "summary": "Turn a script into a vertical UGC ad with a cloned voice, a Seedance talking head, and local word fixes",
+      "summary": "Turn a script into a vertical UGC ad with a cloned voice, a Muse Video 2 talking head, and local word fixes",
       "thumbnails": {
         "light": "thumbnails/light.webp",
         "dark": "thumbnails/dark.webp"
@@ -202,9 +192,9 @@
     },
     {
       "name": "ai-story-shorts",
-      "version": "0.1.0",
+      "version": "0.2.0",
       "path": "skills/ai-story-shorts",
-      "summary": "Turn a true story or a crazy-facts topic into a 30-60 s vertical animated short in a hand-inked cartoon style: fact-checked script, original cast with model sheets, one GPT Image 2.5 still per shot, Seedance 2.5 clips, narrator voice, word-timed captions, whip cuts, music and a few sound effects, all through Graphed Tools",
+      "summary": "Turn a true story or a crazy-facts topic into a 30-60 s vertical animated short in a hand-inked cartoon style: fact-checked script, original cast with model sheets, one Nano Banana 3 still per shot, Muse Video 2 clips, narrator voice, word-timed captions, whip cuts, music and a few sound effects, on Venice credits first and then Monid",
       "thumbnails": {
         "light": "thumbnails/light.webp",
         "dark": "thumbnails/dark.webp"

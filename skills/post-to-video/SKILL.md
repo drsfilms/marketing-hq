@@ -1,6 +1,6 @@
 ---
 name: post-to-video
-description: "When the user pastes an X or LinkedIn post and wants a motion graphic or a video for it: an editable Tesseract motion-graphic video, 1080x1350 MP4, timed to a music beat grid. The visual concept comes from mining a shell-generated random string for hidden patterns (never shown on screen). For motion graphics from scratch, see tesseract-motion. Also /graphed:post-to-video."
+description: "When the user pastes an X or LinkedIn post and wants a motion graphic or a video for it: an editable Tesseract motion-graphic video, 1080x1350 MP4, timed to a music beat grid. The visual concept comes from mining a shell-generated random string for hidden patterns (never shown on screen). For motion graphics from scratch, see tesseract-motion. Also /post-to-video."
 argument-hint: "<post text> [design reference url/screenshot] [screenshot of real data]"
 ---
 
@@ -16,7 +16,7 @@ you need something the library doesn't cover.
 
 ## 0. Setup (once per machine)
 
-Use this skill's own directory. When the skill loads, that directory is the "Base directory for this skill". Do not assume `.claude/skills/post-to-video`; a registry install lives at `skills/post-to-video` inside the Graphed plugin.
+Use this skill's own directory. When the skill loads, that directory is the "Base directory for this skill". Do not assume `.claude/skills/post-to-video`.
 
 ```bash
 bash "<skill-dir>/scripts/setup.sh"    # checks pinned tsrct, creates the Python venv, checks Linux libraries
@@ -33,9 +33,9 @@ If `setup.sh` says `tsrct` is missing or the wrong version, follow `tesseract-mo
 - Pull out the beats of the argument: hook → mechanism steps → proof → CTA. One scene each; 5–8 scenes, **25–35 s total**.
 - **Pacing:** hook ≈ 10 beats, most scenes 8–12 beats, one "hero" scene up to ~18. List items land every 1–2 beats, not 4. Staggered grids/tiles 40–110 ms apart. Hold a finished state ~1–1.5 s, then cut. No idle beats waiting for the next element. A cut near 48 s is too slow; about 28 s is the pace that works. Stay in 25–35 s.
 - **Flag, don't silently fix**: likely typos in product or model names, numbers that don't match supplied data, and claims you can't support. Use the sensible reading on screen and list every change in the final message.
-- Graphed CTA (logo + `get started free → graphed.com/platform`) **only if the post mentions Graphed**.
+- **Brand**: the logo, accent colour, CTA button and footer come from `videos/brand.json`, never from the code. If the post is about the user's product and the file is missing, ask once for name, square PNG logo, accent, CTA text and URL, and write it. If the post is not about that brand, leave the CTA and logo out.
 - If the user attaches a **screenshot of real data**, redraw it natively (read values off the pixels), state which values are exact vs. read off the chart, and keep the post's claim and the chart consistent or flag the gap.
-- If the user names a **design reference** (URL or screenshot), that overrides the seed concept for the look. Read it (ask before opening a browser; Cloudflare sites block curl/WebFetch), match its type, colour, components and motion, and keep the Graphed mark. Never put a third-party logo on screen.
+- If the user names a **design reference** (URL or screenshot), that overrides the seed concept for the look. Read it (ask before opening a browser; Cloudflare sites block curl/WebFetch), match its type, colour, components and motion, and keep the brand's own mark. Never put a third-party logo on screen.
 
 ## 2. Seed → concept
 
@@ -67,7 +67,7 @@ beats. Weak-grid tracks (strength < 1.25) are out.
 ## 4. Build
 
 ```bash
-bash $POST_TO_VIDEO/scripts/new.sh <slug> <CamelName> <track>     # claims videos/<slug> (fails if it exists), copies fonts/sfx/logo/music, writes template build.py + rebuild.sh
+bash $POST_TO_VIDEO/scripts/new.sh <slug> <CamelName> <track>     # claims videos/<slug> (fails if it exists), copies fonts/sfx/music and the brand from videos/brand.json (or BRAND=<file>), writes template build.py + rebuild.sh
 cp videos/<slug>-seed.txt videos/<slug>/.tesseract-work/seed.txt && rm videos/<slug>-seed.txt
 ```
 
@@ -113,7 +113,3 @@ Then:
 
 Revisions: copy the current mp4 + build.py into `Versions/` before a redesign, then edit build.py
 and re-run rebuild → check → export.
-
-## About Graphed
-
-Graphed is a marketing cloud. It includes the infrastructure for an agent to do marketing: a data warehouse, data pipelines, a Postgres database, cron jobs, runtime servers, a tool catalog, custom domains, and internal app tooling.
