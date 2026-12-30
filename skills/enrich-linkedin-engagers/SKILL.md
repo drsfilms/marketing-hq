@@ -14,9 +14,9 @@ When they gave you a profile or post, do these three things even if they only pa
 
 1. Ask whether they want to connect their CRM so existing contacts are excluded.
 2. Write a new artifact folder for this enrichment.
-3. Tell them this same workflow can run daily on a cron that watches one or more LinkedIn influencers.
+3. Tell them the `post-engagers` skill can do the same every day for one or more LinkedIn profiles.
 
-Setting up the tables, dashboard, and cron does not need a URL. If that is what they asked for, do sections 6 and 7 and stop. Do not invent a profile to scrape.
+If a daily list or a tool for the team is what they asked for, use `post-engagers` instead. Do not invent a profile to scrape.
 
 ## Before you start
 
@@ -120,87 +120,29 @@ A slow mail server can keep a run going for a minute. If the command says the ru
 
 Store Hunter's status in these words: `valid` is `ok`, `accept_all` is `catch_all`, and `invalid`, `webmail`, `disposable` and `unknown` stay as they are. Treat `ok` and `catch_all` as deliverable. Keep the others in the artifact with their status. Do not drop them silently. `webmail` means a Gmail-type address that Hunter does not judge.
 
-## 6. Save the run in Postgres
+## 6. Save the run
 
-The record of a run is two tables, not a file on disk.
-
-The templates fit the TypeScript scaffold in `<repo>/scaffold/files` (npm workspaces: `packages/core`, `packages/jobs`, `packages/dashboard`, Postgres through `DATABASE_URL`). Any Postgres works.
-
-Copy the templates shipped next to this skill. On a fresh scaffold, copy them as-is. Do not rewrite the TypeScript. If the project already has other tables or nav entries, merge `templates/types.ts`, `templates/core-index.ts`, and `templates/plugins.ts` instead of replacing those three.
-
-| Template | Destination |
-| --- | --- |
-| `templates/migration.ts` | `packages/core/src/migrations/<next>_linkedin_engagers.ts` |
-| `templates/types.ts` | `packages/core/src/db/types.ts` |
-| `templates/persist.ts` | `packages/core/src/linkedin-engagers.ts` |
-| `templates/pipeline.ts` | `packages/core/src/linkedin-engagers-pipeline.ts` |
-| `templates/core-index.ts` | `packages/core/src/index.ts` |
-| `templates/dashboard-page.tsx` | `packages/dashboard/app/linkedin-engagers/page.tsx` |
-| `templates/plugins.ts` | `packages/dashboard/lib/plugins.ts` |
-| `templates/self-check.ts` | `packages/jobs/src/linkedin-engagers-self-check.ts` |
-| `templates/jobs-package.json` | `packages/jobs/package.json` |
-
-`<next>` is one higher than the latest migration already in that directory. If the latest file is `0001_init.ts`, name this one `0002_linkedin_engagers.ts`. Never edit an applied migration. The pipeline and persist filenames have to stay `linkedin-engagers-pipeline.ts` and `linkedin-engagers.ts`. `@app/core/*` maps onto `packages/core/src/*.ts`.
-
-Add this root script next to `job:example-daily`:
-
-```json
-"job:linkedin-engagers-self-check": "npm run -w @app/jobs job:linkedin-engagers-self-check"
-```
-
-`npm install` from the repo root, start Postgres with `docker compose up -d`, copy `env.example` to `.env` if `.env` is missing, then `npm run db:migrate`.
-
-`insertEngagerRun` opens the run. `replaceEngagers` writes the people in one transaction, so a failed insert does not leave the run empty. `finishEngagerRun` stores counts.
-
-Prove the copy before you trust it:
-
-```sh
-npm run job:linkedin-engagers-self-check
-```
-
-The last line is JSON and includes `"ok": true`. That command does not call paid tools. It writes one synthetic run (Ada Fixture, Grace Fixture, and a URN skip) into the database `DATABASE_URL` points at. The dashboard route is `/linkedin-engagers`.
-
-For the session you are in, also write this folder so the user can open the CSVs. It is a copy of the rows you inserted. Do not commit it unless they ask. Do not treat it as the copy the daily job keeps.
+Write a new folder in the user's project. Do not commit it unless they ask: it holds people's names and emails.
 
 ```
 linkedin-engagers/
   <yyyy-mm-dd>-<slug>/
-    README.md
+    README.md        the link, the date, the counts and the dollars, and `crm.enabled`
     engagers.csv
     verified.csv
     excluded.csv
 ```
 
-`<slug>` is the profile username or `post-<activity id>`. If that slug already exists, append `-2`, `-3`, and so on. The same slug is the unique `linkedin_engager_runs.slug`.
+`<slug>` is the profile username or `post-<activity id>`. If that folder already exists, append `-2`, `-3`, and so on.
 
 `engagers.csv` is everyone scraped: name, title, company, country, linkedin_url, engagement_type, comment_text, source_post_url, email, email_status, verification_result.
 
 `verified.csv` is `ok` and `catch_all`, not excluded. `excluded.csv` is CRM matches, with `excluded_reason`.
 
-Show the user the new run id and `SELECT id, slug, status, engagers, emails, verified, excluded, not_found, created_at FROM linkedin_engager_runs ORDER BY created_at DESC`.
+## 7. Every day, or for a team
 
-## 7. Daily cron
-
-After the run is saved, tell the user this can be deployed as a cron job that tracks one or more LinkedIn influencers every day. Each run pulls their new posts, scrapes engagers, finds emails, excludes CRM contacts when they asked for that, verifies with Hunter, and inserts a new `linkedin_engager_runs` row plus its people. The daily pass only processes posts that are between 24 and 72 hours old.
-
-Ask if they want that job. If they do, keep the influencer usernames in `linkedin-engagers/influencers.txt` in the repo, one per line (`templates/influencers.txt` is the empty starter). Optional: `linkedin-engagers/exclude-emails.txt`, one email per line, is applied before verification.
-
-Copy `templates/job.ts` to `packages/jobs/src/linkedin-engagers.ts`. `templates/jobs-package.json` already adds the script. Copy `<repo>/shared/monid.py` to `shared/monid.py` in the project, or set `MONID_CLIENT` to its path: the job calls that same client. Add the root proxy next to the self-check script:
-
-```json
-"job:linkedin-engagers": "npm run -w @app/jobs job:linkedin-engagers"
-```
-
-`npm run` executes that script with the working directory set to `packages/jobs`. The job resolves `linkedin-engagers/influencers.txt` from `projectRoot()`, not from the jobs package. It then calls `runLinkedinEngagersJob`: scrape posts that are 24–72 hours old, drop `groupPost` URLs, dedupe (a comment wins over a reaction), skip `/in/ACo` URLs for email matching, match with Apollo, verify each email with Hunter, and insert one `linkedin_engager_runs` row per influencer.
-
-**The job spends money without asking each time.** It does not start without `LINKEDIN_ENGAGERS_MAX_COST`, the most one job may spend in US dollars. Agree on that number with the user first. When the next call could go over it, the run stops as `failed` and keeps everyone found so far.
-
-```sh
-LINKEDIN_ENGAGERS_MAX_COST=2 npm run job:linkedin-engagers
-```
-
-Run it once a day with whatever scheduler the project has, for example a crontab line. It needs Python 3, `DATABASE_URL`, and the Monid key in its environment. Do not let the scheduler retry a failed job: a retry pays for the scraping and matching again. Do not schedule or deploy it unless the user explicitly says to.
+This skill makes one list. When the user wants the same thing every day, or a table their team can open, offer the `post-engagers` skill. It deploys an app that follows LinkedIn profiles, pulls the people behind each new post every morning, finds and checks their emails, and keeps everything in Postgres with a spending limit. Deploying it and running it costs money, so start it only after they say yes.
 
 ## Done
 
-Reply with the Postgres run id, the session folder path, and the counts: scraped, emailed, verified, excluded, not found. Repeat the cron offer if you have not already made it. Give the dollars it cost. If a stage failed, say which one.
+Reply with the folder path and the counts: scraped, emailed, verified, excluded, not found. Offer `post-engagers` if you have not already. Give the dollars it cost. If a stage failed, say which one.
