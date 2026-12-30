@@ -35,7 +35,8 @@ to `<site>/last-error.json`.
    to Google or through a browser.
 3. **Search Console.** **Settings**, **Users and permissions**, **Add user**: the service account's address, **Restricted**.
    Since April 2026 this dialog refuses newly made service accounts with "Failed to add user: email not found"
-   (seen here on 2026-12-30). Waiting does not help; it is a fault on Google's side.
+   (seen here on 2026-12-30). Waiting does not help; it is a fault on Google's side. If you get it, use
+   "When Add user fails" below, then come back to step 4.
 4. **Deploy**, from this folder:
 
    ```
@@ -45,6 +46,30 @@ to `<site>/last-error.json`.
    ```
 
    Then delete `key.pem`. To replace the key later, repeat steps 2 and 4 and remove the old key in Google.
+
+### When Add user fails
+
+This route worked on 2026-12-30. It needs an owner of the site to sign in to Google once and it changes who can see
+the site, so the owner has to agree to it first. The service account is an owner for a few minutes, between steps 1 and 3.
+
+1. **Add the account as an owner, through the Site Verification API.** The owner opens Google's
+   [OAuth 2.0 Playground](https://developers.google.com/oauthplayground/), authorizes the one scope
+   `https://www.googleapis.com/auth/siteverification`, and then:
+   - `GET https://www.googleapis.com/siteVerification/v1/webResource` lists the sites and their `owners`.
+   - `PUT https://www.googleapis.com/siteVerification/v1/webResource/<id>` with the same resource and the service
+     account's address added to `owners`. For a domain property the id is `dns://example.com`, written
+     `dns%3A%2F%2Fexample.com` in the address. Send every existing owner back, or they are removed.
+2. **Let the account add the site to its own list.** Signed in as the service account with the scope
+   `https://www.googleapis.com/auth/webmasters`: `PUT https://www.googleapis.com/webmasters/v3/sites/sc-domain%3Aexample.com`
+   (204). Until this call the account sees no site and every query answers 403.
+3. **Lower it to Restricted.** In Search Console, **Settings**, **Users and permissions**, the account's row,
+   **Change permissions**, **Restricted**. This also takes it off the owner list: read the list again with the `GET`
+   of step 1 to be sure.
+4. **Take the Playground's access away.** In the owner's Google Account, **Third-party apps and services**
+   (`myaccount.google.com/connections`), **Google OAuth 2.0 Playground**, **Delete all connections**.
+
+A Restricted user can read everything this Worker asks for: search analytics, sitemaps and URL Inspection.
+The Worker itself only ever asks for the scope `webmasters.readonly`.
 
 ## Read a snapshot
 
