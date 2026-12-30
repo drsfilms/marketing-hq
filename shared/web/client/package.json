@@ -28,6 +28,10 @@
       "types": "./meta-ads.d.ts",
       "default": "./meta-ads.js"
     },
+    "./hubspot": {
+      "types": "./hubspot.d.ts",
+      "default": "./hubspot.js"
+    },
     "./files": {
       "types": "./files.d.ts",
       "default": "./files.js"

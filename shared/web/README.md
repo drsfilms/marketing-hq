@@ -16,6 +16,7 @@ Every web app in this repository runs the same way on Cloudflare:
 | `client/google.js` | Search Console and Google Analytics 4 from Google's own APIs. Free, read-only |
 | `client/google-ads.js` | Google Ads accounts, settings, daily reports and changes |
 | `client/meta-ads.js` | Meta ad accounts, campaigns, ad sets, ads and insights |
+| `client/hubspot.js` | Contacts, companies, deals, notes, owners and form submissions from HubSpot's own API. Free, read-only |
 | `client/files.js` | files an app keeps: R2 on Cloudflare, a folder elsewhere; `share()` makes a link for outside tools |
 | `client/sandbox.js` | short-lived second containers for coding agents and video renders, and `relay()` for the agents' own model calls |
 | `client/images.js` | make, edit and cut out images: Venice credits first, then Monid, each model with a backup |
@@ -114,6 +115,9 @@ const { output: email } = await runFirst([
   asks the bare model over its API.
 - `@app/client/google`: `searchAnalytics(site, …)` and `analyticsReport(property, …)`. They need `GOOGLE_CREDENTIALS` in the
   app's `env`; `connected()` says whether it is there. See [Google](#google-search-console-and-analytics).
+- `@app/client/hubspot`: `contacts({ since })`, `deals({ won: true, closedSince })`, `records("companies", { properties, links })`,
+  `owners()`, `submissions(form)`. `pages()` gives the same page by page, for an account with many records. It needs
+  `HUBSPOT_TOKEN` in the app's `env`. See [HubSpot](#hubspot).
 - `llm()` takes one model or a list of them, and returns `usd`, worked out from the tokens. `ask()` is the short form for
   a prompt in, text or JSON out. `watch()` is `ask()` with videos, sound, images or YouTube links.
 - An error is a `CallError` with `retry`, `code`, `providerStatus` and what the failed call cost.
@@ -170,6 +174,14 @@ service fails with `sent: null`, check the account before trying again.
 - **Meta Ads** (`@app/client/meta-ads`). In Meta Business Settings under **Users → System users**, assign the ad
   account with **View performance** access. Choose **Generate new token** for the app with just `ads_read` and
   save it as `META_ACCESS_TOKEN`.
+
+## HubSpot
+
+`HUBSPOT_TOKEN` is optional, and one key serves every app. The client only reads. To make one, a super admin opens
+**Settings**, **Integrations**, **Service Keys** in HubSpot and creates a key with these scopes: `crm.objects.contacts.read`,
+`crm.objects.companies.read`, `crm.objects.deals.read`, `crm.objects.owners.read`, the `crm.schemas.….read` of the same
+objects, and `forms` when the app reads form submissions. The token of an older private app works too. Store it with
+`app.mjs secret <app dir> HUBSPOT_TOKEN`. No real account was read with it yet.
 
 ## First deploy of an app
 
