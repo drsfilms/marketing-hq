@@ -150,7 +150,7 @@ export async function fileRequest(bucket, request) {
   return new Response(file.body, { status: 206, headers: { ...headers, "content-length": String(end - offset + 1), "content-range": `bytes ${offset}-${end}/${file.size}` } });
 }
 
-/** What the container gets: the names listed in app.json, plus what every app needs. Never the keys above. */
+/** What the container gets: the names in app.json's `env` and `vars`, plus what every app needs. Never the keys above. */
 export function containerEnv(env, app) {
   const out = {
     PORT: String(app.port),
@@ -159,7 +159,7 @@ export function containerEnv(env, app) {
   };
   if (app.files) out.FILES_URL = `http://${FILES_HOST}`;
   if (app.sandbox) out.SANDBOX_URL = `http://${SANDBOX_HOST}`;
-  for (const name of ["CLOUDFLARE_ACCOUNT_ID", "AI_GATEWAY_ID", ...(app.env || [])]) {
+  for (const name of ["CLOUDFLARE_ACCOUNT_ID", "AI_GATEWAY_ID", ...(app.env || []), ...Object.keys(app.vars || {})]) {
     if (typeof env[name] === "string" && env[name] !== "") out[name] = env[name];
   }
   return out;
@@ -188,6 +188,7 @@ export function problems(app) {
   }
   for (const secret of ["MONID_API_KEY", "AI_GATEWAY_TOKEN", "VENICE_API_KEY", "CLOUDFLARE_API_TOKEN"]) {
     if (app.env?.includes(secret)) out.push(`env: ${secret} stays in the Worker, do not pass it to the container`);
+    if (app.vars && secret in app.vars) out.push(`vars: ${secret} is a secret, set it with \`secret\``);
   }
   for (const name of app.required || []) if (!app.env?.includes(name)) out.push(`required: ${name} is not listed in env`);
   const names = new Set();

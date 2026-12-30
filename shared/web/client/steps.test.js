@@ -73,6 +73,14 @@ const samples = {
     { organizations: [{ id: "o1", name: "A", primary_domain: "a.com", organization_city: "Austin", organization_headcount_twelve_month_growth: 0.22 }, { id: "o2", name: "No site" }], accounts: [], pagination: { total_entries: 150, total_pages: 2 } },
     { results: [{ name: "A", domain: "a.com", headquarters: { city: "Austin" } }], next_cursor: null },
   ], (r) => r.companies.length === 1 && r.companies[0].city === "Austin" && (r.total ? r.next.page === 2 && r.companies[0].growth12 === 22 && r.companies[0].apolloId === "o1" : r.next === null)],
+  fundedCompanies: [s.fundedCompanies({ since: "2026-12-01" }), [
+    { organizations: [{ id: "o1", name: "A", primary_domain: "a.com", latest_funding_stage: "Seed", latest_funding_round_date: "2026-12-03T00:00:00.000+00:00" }], accounts: [], pagination: { total_pages: 1 } },
+    { data: [{ title: "A raises", url: "https://n.com", published_date: "2026-12-03T00:00:00", company_mentions: [{ name: "A", website: "https://www.a.com", is_primary: true }, { website: "https://b.com", is_primary: false }] }] },
+  ], (r) => r.companies.length === 1 && r.companies[0].domain === "a.com" && r.companies[0].date === "2026-12-03" && !r.more],
+  siteVisits: [s.siteVisits("a.com"), [[{ domain: "a.com", monthly_visit_count: 100 }], [{ items: [{ metrics: { organic: { count: 10, etv: 100 } } }] }]], (r) => r.visits === 100],
+  instagramProfile: [s.instagramProfile("a"), [
+    { username: "a", full_name: "A", follower_count: 1200, is_verified: true }, { success: true, data: { user: { username: "a", full_name: "A", edge_followed_by: { count: 1200 }, is_verified: true } } },
+  ], (r) => r.followers === 1200 && r.username === "a" && r.verified === true],
   newlyFunded: [s.newlyFunded({ domains: ["a.com", "b.com"], since: "2026-12-01" }), [
     { organizations: [{ id: "o1", name: "A", primary_domain: "a.com" }] },
     { data: [{ title: "A raises", url: "https://n.com", published_date: "2026-12-03T00:00:00", company_mentions: [{ website: "https://www.a.com", is_primary: true }, { website: "https://b.com", is_primary: false }] }] },
@@ -111,6 +119,16 @@ for (const [name, [routes, outputs, right]] of Object.entries(samples)) {
     }
   });
 }
+
+test("a sweep for new hires asks only for them, and reads the month they started in any spelling", () => {
+  const routes = s.findPeople({ domains: ["a.com"], titles: ["CFO"], startedWithin: 12 });
+  assert.equal(routes[0].body.filters.job_start_date, 12);
+  assert.match(routes[1].body.query, /started this job in the last 12 months/);
+  assert.equal(routes.length, 2); // the third source cannot filter by it
+  const started = (extra) => routes[0].pick({ profiles: [{ full_name: "Ann Lee", ...extra }] })[0].started;
+  assert.deepEqual([{ job_start_date: "2026-03-01" }, { current_job: { start_date: "2026-03" } }, { experience: [{ startDate: { month: "Mar", year: 2026 } }] }, { experience: [{ startDate: { text: "Mar 2026" } }] }].map(started), Array(4).fill("2026-03"));
+  assert.equal(started({ job_start_date: "2026" }), undefined);
+});
 
 test("nothing found is not an error", () => {
   const at = (routes, i) => routes[i].pick;

@@ -28,8 +28,13 @@ export class CallError extends Error {
   }
 }
 
-/** One JSON request. Retries network errors, 429 and 5xx, but not past `until` (a Date.now() value). For google.js. */
-export async function http(url, { method = "POST", body, headers, key, tries = 5, who, hints = {}, until = Infinity }) {
+const NEVER_SENT = /ENOTFOUND|EAI_AGAIN|ECONNREFUSED|EHOSTUNREACH|ENETUNREACH|CONNECT_TIMEOUT/;
+
+/**
+ * One JSON request. Retries network errors, 429 and 5xx, but not past `until` (a Date.now() value). For google.js.
+ * `unanswered` is called for each try that was sent and got no answer: the other side may have done the work.
+ */
+export async function http(url, { method = "POST", body, headers, key, tries = 5, who, hints = {}, until = Infinity, unanswered }) {
   const h = { ...(!(body instanceof URLSearchParams) && { "content-type": "application/json" }), "user-agent": UA, ...headers };
   if (key) h.authorization = `Bearer ${key}`;
   for (let n = 0; ; n++) {
@@ -41,6 +46,7 @@ export async function http(url, { method = "POST", body, headers, key, tries = 5
       res = await fetch(url, { method, headers: h, body: body instanceof URLSearchParams ? body : body && JSON.stringify(body), signal: AbortSignal.timeout(patience) });
       raw = await res.text();
     } catch (e) {
+      if (!NEVER_SENT.test(e.cause?.code)) unanswered?.();
       if (last) throw new CallError(`${who} unreachable: ${e.cause?.code || e.message}`, { retry: true, code: "UNREACHABLE" });
       await sleep(wait);
       continue;
@@ -247,21 +253,23 @@ export const BEST = ["anthropic/claude-sonnet-5.6", "google/gemini-3.5-flash", "
  * `usd` (worked out from the tokens) and `model`.
  *
  * api      "chat/completions" (OpenAI shape), "messages" (Anthropic shape) or "responses".
- * budget   the job's Budget. Nothing is sent once it is used up; the cost of the answer is added to it.
+ * budget   the job's Budget. Nothing is sent once it is used up; the cost of the answer is added to it, and for a
+ *          request that never got an answer the most it can have cost.
  * Billed to the account's prepaid AI Gateway credits, so always set the token limit of the API you use. Current models
  * think before they answer and that counts too: give them 4,000 tokens or more. Do not send `temperature`.
  */
 export async function llm(body, { api = "chat/completions", gateway: name = process.env.AI_GATEWAY_ID || "default", budget } = {}) {
   const account = process.env.CLOUDFLARE_ACCOUNT_ID;
   if (!account) throw new CallError("CLOUDFLARE_ACCOUNT_ID is not set", { fatal: true });
-  return firstModel(body.model, budget, async (model) => {
+  return firstModel(body.model, budget, async (model, lose) => {
     const request = { ...body, model, ...(body.messages && { messages: body.messages.map(rightTypes) }) };
     // OpenAI's reasoning models know the limit under another name.
     if (api === "chat/completions" && /^openai\/(gpt-[5-9]|o\d)/.test(model) && request.max_tokens) {
       request.max_completion_tokens = request.max_tokens;
       delete request.max_tokens;
     }
-    const answer = await gateway(account, `v1/${api}`, request, name);
+    const most = body.max_tokens ?? body.max_completion_tokens ?? body.max_output_tokens;
+    const answer = await gateway(account, `v1/${api}`, request, name, () => lose(mostOf(model, request, most)));
     return Object.assign(answer, { usd: priceOf(model, answer.usage), model });
   });
 }
@@ -281,22 +289,39 @@ export function imageType(b) {
   if (b.toString("latin1", 0, 4) === "RIFF" && b.toString("latin1", 8, 12) === "WEBP") return "image/webp";
 }
 
-const gateway = (account, path, body, name) => http(`https://api.cloudflare.com/client/v4/accounts/${account}/ai/${path}`, {
-  body, who: "AI Gateway", tries: 3, key: process.env.CLOUDFLARE_API_TOKEN?.trim(), headers: { "cf-aig-gateway-id": name },
+const gateway = (account, path, body, name, unanswered) => http(`https://api.cloudflare.com/client/v4/accounts/${account}/ai/${path}`, {
+  body, unanswered, who: "AI Gateway", tries: 3, key: process.env.CLOUDFLARE_API_TOKEN?.trim(), headers: { "cf-aig-gateway-id": name },
   hints: { 401: ". Set the AI_GATEWAY_TOKEN secret: an API token with AI Gateway Run." },
 });
 
-// Asks the models in order until one answers, and books what the answer cost.
+/** The most a request can cost: a token for every 3 characters, 3,000 for a picture, 60,000 for a video, and an answer of the full length. */
+const mostOf = (model, request, maxTokens = 4000) => {
+  let media = 0;
+  const text = JSON.stringify(request, (k, v) => {
+    if (k === "fileData" || (k === "mimeType" && /^(video|audio)/.test(v))) media += 60_000;
+    else if (typeof v === "string" && /^data:/.test(v)) media += 3000;
+    else if (k !== "data") return v;
+  });
+  return priceOf(model, { prompt_tokens: text.length / 3 + media, completion_tokens: maxTokens });
+};
+
+// Asks the models in order until one answers, and books what that cost. A model that was asked and never answered may
+// still be billed, so it counts with the most it can have cost. `call` gets the model and a function that notes this.
 async function firstModel(models, budget, call) {
   models = [models].flat();
+  let lost = 0;
   for (const [i, model] of models.entries()) {
-    if (budget && !budget.fits(1e-6)) throw overBudget(budget);
+    if (budget && !budget.fits(1e-6)) throw Object.assign(overBudget(budget), { usd: lost });
     try {
-      const r = await call(model);
+      const r = await call(model, (usd) => {
+        lost += usd;
+        if (budget) budget.usd += usd;
+      });
       if (budget) budget.usd += r.usd;
+      r.usd += lost;
       return r;
     } catch (e) {
-      if (e.fatal || i === models.length - 1) throw e;
+      if (e.fatal || i === models.length - 1) throw Object.assign(e, { usd: (e.usd || 0) + lost });
       console.warn(`${model} failed, asking ${models[i + 1]}: ${String(e.message).slice(0, 200)}`);
     }
   }
@@ -363,8 +388,8 @@ export async function watch({ system, prompt, media, model = WATCH, maxTokens = 
     ] }],
     generationConfig: { maxOutputTokens: maxTokens, ...(json && { responseMimeType: "application/json" }) },
   };
-  return readAnswer({ json, maxTokens }, () => firstModel(model, budget, async (name) => {
-    const r = await gateway(account, "run", { model: name, input }, process.env.AI_GATEWAY_ID || "default");
+  return readAnswer({ json, maxTokens }, () => firstModel(model, budget, async (name, lose) => {
+    const r = await gateway(account, "run", { model: name, input }, process.env.AI_GATEWAY_ID || "default", () => lose(mostOf(name, input, maxTokens)));
     const answer = r.candidates ? r : r.result || r;
     const u = answer.usageMetadata || {};
     const c = answer.candidates?.[0];
