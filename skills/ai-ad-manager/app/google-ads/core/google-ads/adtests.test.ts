@@ -1,3 +1,4 @@
+import {createRequire} from "node:module";
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { adGroupWriteOffVerdict, adPauseVerdict, bestVariant, type AdGroupTest, type AdVariant } from "./adtests";
@@ -21,9 +22,12 @@ describe("adPauseVerdict", () => {
     const g = group([ad("A", { cost: 900, conversions: 2 }), ad("B", { cost: 800 }), ad("C", { cost: 300 })]);
     assert.equal(adPauseVerdict(c, g, "B").ok, true);
   });
-  it("waits for the spend floor", () => {
+  it("waits for the spend floor in the account currency", t => {
+    t.mock.method(createRequire(import.meta.url)("../../../src/config_store.js"), "currency", () => "JPY");
     const g = group([ad("A", { cost: 900, conversions: 1 }), ad("C", { cost: 300 })]);
-    assert.match(adPauseVerdict(c, g, "C").reason, /< \$750 floor/);
+    const verdict=adPauseVerdict(c,g,"C");
+    assert.equal(verdict.ok,false);
+    assert.match(verdict.reason, /JPY 300 < JPY 750 floor/);
   });
   it("makes no call when nothing in the group has converted", () => {
     const g = group([ad("A", { cost: 2000 }), ad("B", { cost: 2000 })]);

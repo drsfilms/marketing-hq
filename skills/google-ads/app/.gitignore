@@ -1,0 +1,12 @@
+node_modules/
+.next/
+.next-dev/
+dist/
+.env
+.env.local
+.data/
+*.tsbuildinfo
+
+# Made by shared/web/app.mjs
+.cloudflare/
+packages/client/

@@ -24,7 +24,7 @@
       "name": "google-ads",
       "version": "0.2.0",
       "path": "skills/google-ads",
-      "summary": "Google Ads agent: daily Testing → Winners loop, locked Mastra tools, KPI + sessions dashboard",
+      "summary": "Deploy an app that reviews one Google Ads account every day: a Testing → Winners loop with limits in code, approval and undo of each change, keyword research from Google's Keyword Planner, spend and serving health. Daily reviews and writes are off until the user turns them on",
       "thumbnails": {
         "light": "thumbnails/light.webp",
         "dark": "thumbnails/dark.webp"
@@ -224,7 +224,7 @@
       "name": "ai-ad-manager",
       "version": "0.1.0",
       "path": "skills/ai-ad-manager",
-      "summary": "Deploy a hosted ad manager for Meta and Google Ads: spend and results from the warehouse next to the HubSpot pipeline each channel brought in, a creative library with an AI editor, launch approvals before anything goes live, a daily pause engine for losing Meta ads, Google Ads alerts and negative-keyword proposals, and a Google Ads Testers → Winners agent. Writes to the ad accounts are off until the user arms them with their own keys",
+      "summary": "Deploy a hosted ad manager for Meta and Google Ads: spend and results from the ad platforms' own APIs next to the HubSpot pipeline each channel brought in, a creative library with an AI editor, launch approvals before anything goes live, a daily pause engine for losing Meta ads, Google Ads alerts and negative-keyword proposals, and a Google Ads Testers → Winners agent. Writes to the ad accounts are off until the user arms them with their own keys",
       "thumbnails": {
         "light": "thumbnails/light.webp",
         "dark": "thumbnails/dark.webp"

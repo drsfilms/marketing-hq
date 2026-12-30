@@ -28,164 +28,44 @@
 //   conversion (see conversions.js) changes the CAC figures but not which ads pause.
 // ===========================================================================
 
-const { query } = require("./warehouse");
-const meta = require("./meta");
 const db = require("./db");
-
+const meta = require("./meta");
+const sync = require("./sync");
 const sources = require("./sources");
-const META = sources.META;
-
-// First day of paid Meta delivery — Graph has nothing before this, so it is the
-// natural "since launch" anchor for concept-level rollups.
-const LAUNCH_DATE = sources.META_LAUNCH_DATE;
-
-// The ONLY conversion that counts: the Meta conversion set in clients/sources.json.
-// Click AND view-through. Shared with channels.js via
-// conversions.js so the two can no longer drift.
-const { THANKYOU_IN } = require("./conversions");
-
-function num(v, dflt) {
-  const n = Number(v);
-  return Number.isFinite(n) ? n : dflt;
-}
-
-// --- Config -----------------------------------------------------------------
-// Every threshold is env-overridable so calibration never needs a code change.
+const num = (value,fallback) => Number.isFinite(Number(value)) ? Number(value) : fallback;
 function config() {
-  return {
-    // Arms real pauses. BOTH this and ACTUATOR_LIVE must be true before a single
-    // ad is touched — two independent locks, because this writer runs unattended.
-    live: process.env.PAUSER_LIVE === "true",
-
-    // Evidence floor. A CTR comparison below this many impressions is measuring
-    // noise, not the ad.
-    minImpressions: num(process.env.PAUSER_MIN_IMPRESSIONS, 1000),
-
-    // peer_ctr: pause under this fraction of the ad set's CTR (peers only).
-    peerCtrRatio: num(process.env.PAUSER_PEER_CTR_RATIO, 0.5),
-    // A peer benchmark needs real volume behind it or the ratio is meaningless.
-    minPeerImpressions: num(process.env.PAUSER_MIN_PEER_IMPRESSIONS, 5000),
-    minPeerAds: num(process.env.PAUSER_MIN_PEER_ADS, 2),
-
-    // dead_clicks: spend accumulating at essentially zero CTR. Usually a no-op —
-    // a safety net for a genuinely broken ad or destination.
-    deadClickMax: num(process.env.PAUSER_DEAD_CLICK_MAX, 1),
-
-    // concept_no_conversions: spend a concept may burn with zero conversions.
-    // Default; tune per account (aim for 2-3x provenCac, see CALIBRATION above).
-    conceptSpendLimit: num(process.env.PAUSER_CONCEPT_SPEND_LIMIT, 1000),
-    provenCac: num(process.env.PAUSER_PROVEN_CAC, 500), // placeholder; tune per account
-
-    // active_cap: max active ads per ad set (a soft 15-20 band works well).
-    activeCap: num(process.env.PAUSER_ACTIVE_CAP, 18),
-
-    // Blast radius. Overflow simply rolls into the next run, so a low number
-    // costs time, never correctness. 25 in one morning is more account churn than
-    // anyone can actually review, and while calibrating, slower is the point.
-    maxPausesPerRun: num(process.env.PAUSER_MAX_PAUSES_PER_RUN, 10),
-
-    // The active_cap rule gets its OWN, much smaller quota inside that budget.
-    // The other rules take priority over the cap. The quality rules answer "is this ad bad?" from its own numbers; the cap
-    // only answers "is this ad set crowded?", which is a weaker reason to retire
-    // something — left unchecked it can take most of the slots and push
-    // genuinely-failing ads into the next day's queue. It can only
-    // ever spend what the quality rules leave behind, and never more than this.
-    maxCapPausesPerRun: num(process.env.PAUSER_MAX_CAP_PAUSES_PER_RUN, 3),
-
-    // New-ad grace window. The whole point of this engine is to make space for
-    // NEW ads to get a fair test, so it must not retire them on arrival — and a
-    // fresh ad is indistinguishable from a stale one on delivery metrics alone
-    // (both look like "low impressions"). Exempts peer_ctr and active_cap only:
-    // a broken ad is still broken on day one, and a concept's spend history is
-    // independent of how new this particular instance is.
-    newAdGraceDays: num(process.env.PAUSER_NEW_AD_GRACE_DAYS, 3),
-
-    // active_cap only applies to ad sets that are actually delivering. Pausing
-    // ads inside a switched-off ad set concentrates nothing — it just deletes
-    // work you'd want back when the ad set is switched on again.
-    minAdSetSpend14: num(process.env.PAUSER_MIN_ADSET_SPEND_14D, 50),
-  };
+  return { ...sources.raw.pauser, live:require("./actions").live("pause") };
 }
 
-// --- Data -------------------------------------------------------------------
-
-// The active roster comes from ad_history, NOT from the insights tables: an ad
-// that has never delivered has no basic_ad rows at all, and those never-delivered
-// zombies are precisely what the active-ad cap needs to see.
 async function fetchRoster() {
-  const [ads, adsets] = await Promise.all([
-    query(
-      `SELECT toString(id)                             AS ad_id,
-              argMax(name, updated_time)               AS ad_name,
-              toString(argMax(ad_set_id, updated_time))AS adset_id,
-              argMax(effective_status, updated_time)   AS effective_status,
-              argMax(status, updated_time)             AS status,
-              toString(min(created_time))              AS created_time
-         FROM ${META}.ad_history
-        GROUP BY id`
-    ),
-    query(
-      `SELECT toString(id) AS adset_id, argMax(name, updated_time) AS adset_name
-         FROM ${META}.ad_set_history GROUP BY id`
-    ),
-  ]);
-  const names = new Map(adsets.results.map((r) => [r.adset_id, r.adset_name]));
-  return ads.results.map((a) => ({
-    adId: a.ad_id,
-    adName: a.ad_name || null,
-    adSetId: a.adset_id,
-    adSetName: names.get(a.adset_id) || null,
-    effectiveStatus: a.effective_status || null,
-    status: a.status || null,
-    createdTime: a.created_time || null,
-  }));
+  const {rows} = await db.pool.query(`SELECT a.data AS ad,s.data->>'name' AS name, h.first_day::text, a.zone FROM synced a
+    LEFT JOIN sync_state h ON h.source=a.source AND h.account=a.account AND h.report='adDays'
+    LEFT JOIN synced s ON s.source='meta' AND s.report='adSets' AND s.data->>'id'=a.data->>'adset_id'
+    WHERE a.source='meta' AND a.report='ads'`);
+  return rows.map(({ad,name,first_day,zone}) => {
+    const created = Date.parse(ad.created_time);
+    const day = Number.isFinite(created) ? sync.today(zone,created) : null;
+    let missing = null;
+    if (!first_day) missing = "No complete ad history yet. Sync Meta first.";
+    else if (!day) missing = "Creation date missing. Cannot verify lifetime conversions.";
+    else if (day < first_day) missing = `Created ${day}. Synced history starts ${first_day}. Earlier conversions are unknown.`;
+    return { adId:ad.id, adName:ad.name, adSetId:ad.adset_id, adSetName:name,
+      effectiveStatus:ad.effective_status, status:ad.status, createdTime:ad.created_time, missing };
+  });
 }
 
-// Per-ad delivery across all three windows in one pass, plus all-time conversions.
 async function fetchPerformance() {
-  const [perf, conv] = await Promise.all([
-    query(
-      `SELECT toString(ad_id) AS ad_id,
-              sumIf(spend,              date >= today() - 7)  AS spend7,
-              sumIf(impressions,        date >= today() - 7)  AS impr7,
-              sumIf(inline_link_clicks, date >= today() - 7)  AS clicks7,
-              sumIf(spend,              date >= today() - 14) AS spend14,
-              sumIf(impressions,        date >= today() - 14) AS impr14,
-              sumIf(inline_link_clicks, date >= today() - 14) AS clicks14,
-              sum(spend)                                      AS spendAll,
-              sum(impressions)                                AS imprAll,
-              sum(inline_link_clicks)                         AS clicksAll
-         FROM ${META}.basic_ad
-        WHERE date >= %(since)s
-        GROUP BY ad_id`,
-      { since: LAUNCH_DATE }
-    ),
-    query(
-      `SELECT toString(ad_id) AS ad_id, sum(value) AS conversions
-         FROM ${META}.basic_ad_actions
-        WHERE date >= %(since)s AND action_type IN (${THANKYOU_IN})
-        GROUP BY ad_id`,
-      { since: LAUNCH_DATE }
-    ),
-  ]);
-  const byAd = new Map();
-  for (const r of perf.results) {
-    byAd.set(r.ad_id, {
-      spend7: num(r.spend7, 0), impr7: num(r.impr7, 0), clicks7: num(r.clicks7, 0),
-      spend14: num(r.spend14, 0), impr14: num(r.impr14, 0), clicks14: num(r.clicks14, 0),
-      spendAll: num(r.spendAll, 0), imprAll: num(r.imprAll, 0), clicksAll: num(r.clicksAll, 0),
-      conversions: 0,
-    });
-  }
-  for (const r of conv.results) {
-    const row = byAd.get(r.ad_id);
-    if (row) row.conversions = num(r.conversions, 0);
-    else byAd.set(r.ad_id, {
-      spend7: 0, impr7: 0, clicks7: 0, spend14: 0, impr14: 0, clicks14: 0,
-      spendAll: 0, imprAll: 0, clicksAll: 0, conversions: num(r.conversions, 0),
-    });
-  }
-  return byAd;
+  const {rows} = await db.pool.query(`SELECT ad_id,
+    sum(spend) FILTER(WHERE day>=today-7) spend7,sum(impressions) FILTER(WHERE day>=today-7) impr7,
+    sum(clicks) FILTER(WHERE day>=today-7) clicks7,sum(spend) FILTER(WHERE day>=today-14) spend14,
+    sum(impressions) FILTER(WHERE day>=today-14) impr14,sum(clicks) FILTER(WHERE day>=today-14) clicks14,
+    sum(spend) FILTER(WHERE day>=$2) "spendAll",sum(impressions) FILTER(WHERE day>=$2) "imprAll",
+    sum(clicks) FILTER(WHERE day>=$2) "clicksAll",sum((actions->>$1)::numeric) conversions,
+    (array_agg(ad_name ORDER BY day DESC) FILTER(WHERE ad_name IS NOT NULL))[1] AS name
+    FROM meta_stats WHERE report='adDays' GROUP BY ad_id`,
+    [require("./conversions").action(),sources.META_LAUNCH_DATE]);
+  return new Map(rows.map(({ad_id,name,...r}) => [ad_id,{ name,
+    ...Object.fromEntries(Object.entries(r).map(([k,v]) => [k,num(v,0)])) } ]));
 }
 
 const ZERO = {
@@ -212,28 +92,23 @@ async function evaluate() {
   const [roster, perfByAd, alreadyPaused] = await Promise.all([
     fetchRoster(),
     fetchPerformance(),
-    // Best-effort: without a DB (local `graphed dev run`) we simply lose the
-    // de-duplication, which degrades to the old behaviour rather than failing.
-    db.enabled() ? db.pausedAdIds().catch(() => []) : Promise.resolve([]),
+    db.pausedAdIds(),
   ]);
   const alreadyPausedSet = new Set(alreadyPaused);
 
   const graceMs = cfg.newAdGraceDays * 86400 * 1000;
   const now = Date.now();
   const active = roster
-    // `ad_history` lags Meta by days, so an ad this engine paused today still
+    // A pause made after the last sync still
     // reads ACTIVE here. Drop the ones we know we already retired.
     .filter((a) => a.effectiveStatus === "ACTIVE" && !alreadyPausedSet.has(a.adId))
     .map((a) => {
-      const created = a.createdTime ? Date.parse(a.createdTime.replace(" ", "T") + "Z") : NaN;
+      const created = a.createdTime ? Date.parse(a.createdTime) : NaN;
       const ageDays = Number.isFinite(created) ? (now - created) / 86400000 : null;
       return {
         ...a,
         perf: perfByAd.get(a.adId) || ZERO,
         ageDays,
-        // Unknown creation time is treated as OLD, not new: an ad we can't date
-        // has almost certainly been around a while, and defaulting to "protected"
-        // would quietly exempt the whole account from the two main rules.
         isNew: Number.isFinite(created) ? now - created < graceMs : false,
       };
     });
@@ -264,14 +139,15 @@ async function evaluate() {
   // Rollup spans EVERY instance since launch (paused and archived included), so
   // a concept's full history counts against it, not just what's live today.
   const concepts = new Map();
-  for (const ad of roster) {
-    if (!ad.adName) continue;
-    const p = perfByAd.get(ad.adId);
-    if (!p) continue;
-    let c = concepts.get(ad.adName);
+  const names = new Map(roster.map(a=>[a.adId,a.adName]));
+  const incomplete = new Set(roster.filter(a=>a.missing).map(a=>a.adName));
+  for (const [id,p] of perfByAd) {
+    const name = names.get(id) || p.name;
+    if (!name || incomplete.has(name)) continue;
+    let c = concepts.get(name);
     if (!c) {
-      c = { concept: ad.adName, spendAll: 0, conversions: 0, imprAll: 0, clicksAll: 0, instances: 0 };
-      concepts.set(ad.adName, c);
+      c = { concept: name, spendAll: 0, conversions: 0, imprAll: 0, clicksAll: 0, instances: 0 };
+      concepts.set(name, c);
     }
     c.spendAll += p.spendAll;
     c.conversions += p.conversions;
@@ -304,6 +180,12 @@ async function evaluate() {
         guardrail: "has_conversions", conversions: p.conversions,
         note: `${p.conversions} conversion(s) — never pause on delivery metrics`,
       });
+      continue;
+    }
+
+    if (ad.missing) {
+      spared.push({adId:ad.adId, adName:ad.adName, adSetName:ad.adSetName,
+        guardrail:"incomplete_history", note:ad.missing});
       continue;
     }
 
@@ -358,10 +240,10 @@ async function evaluate() {
     const c = ad.adName ? concepts.get(ad.adName) : null;
     if (c && c.spendAll >= cfg.conceptSpendLimit && c.conversions === 0) {
       push(ad, "concept_no_conversions", 3,
-        `concept "${c.concept}" has spent $${Math.round(c.spendAll).toLocaleString()} across ` +
+        `concept "${c.concept}" has spent ${require("./config_store").moneyPrefix("meta")}${Math.round(c.spendAll).toLocaleString()} across ` +
         `${c.instances} ad set instance(s) since launch with zero conversions — ` +
-        `past the $${cfg.conceptSpendLimit.toLocaleString()} limit, against the ` +
-        `$${cfg.provenCac.toLocaleString()} a proven concept needs per conversion`,
+        `past the ${require("./config_store").moneyPrefix("meta")}${cfg.conceptSpendLimit.toLocaleString()} limit, against the ` +
+        `${require("./config_store").moneyPrefix("meta")}${cfg.provenCac.toLocaleString()} a proven concept needs per conversion`,
         {
           concept: c.concept, conceptSpend: Math.round(c.spendAll),
           conceptConversions: 0, conceptInstances: c.instances,
@@ -386,7 +268,7 @@ async function evaluate() {
     if (s.spend14 < cfg.minAdSetSpend14) {
       spared.push({
         adSetId: s.adSetId, adSetName: s.adSetName, guardrail: "ad_set_not_delivering",
-        note: `${s.activeAds} active ads but only $${Math.round(s.spend14)} spent in 14d — ` +
+        note: `${s.activeAds} active ads but only ${require("./config_store").moneyPrefix("meta")}${Math.round(s.spend14)} spent in 14d — ` +
           `ad set isn't delivering, so the cap has nothing to concentrate`,
       });
       continue;
@@ -396,7 +278,7 @@ async function evaluate() {
     const eligible = active
       .filter((a) =>
         a.adSetId === s.adSetId &&
-        a.perf.conversions === 0 &&
+        !a.missing && a.perf.conversions === 0 &&
         !alreadyPausing.has(a.adId) &&
         !a.isNew) // new ads are what the cap is making space FOR
       .map((a) => ({
@@ -502,6 +384,7 @@ async function evaluate() {
       deferredByCap: capRule.length - capFunded.length,
       deferred: deferred.length,
       sparedByGuardrail: spared.length,
+      incompleteHistory: spared.filter(s=>s.guardrail==="incomplete_history").length,
       spendFreed14: Math.round(capped.reduce((t, d) => t + d.spend14, 0)),
     },
     decisions: capped,
@@ -522,6 +405,8 @@ async function evaluate() {
 /** Dry run: the full hit list with reasons, guaranteed to touch nothing. */
 async function preview() {
   const result = await evaluate();
+  const dataStale = await dataStaleness();
+  if (dataStale) result.totals.dataStale=dataStale;
   return { ...result, mode: "preview", wouldPause: result.decisions.length };
 }
 
@@ -529,71 +414,52 @@ async function preview() {
  * Execute the sweep.
  *
  * Re-reads each candidate's live status from the Graph API before pausing it.
- * The warehouse is a snapshot and ad_history can lag; without this check the
+ * The synced data is a snapshot and can lag; without this check the
  * engine can act on an ad someone already paused by hand. Bounded at
  * maxPausesPerRun calls, well inside the account's request budget (Meta code 17
  * "too many API calls" has bitten this project before — see README).
  */
-// The Graphed Meta source can stop syncing while still reporting "ready". Stale
-// insights understate every 7d/14d window and hide ads created since the last sync,
-// so pausing on them judges ads on missing days. A healthy daily sync is ~19h old
-// at the 13:00 UTC sweep.
-const MAX_DATA_AGE_HOURS = num(process.env.PAUSER_MAX_DATA_AGE_HOURS, 36);
-
 async function dataStaleness() {
-  const r = await query(
-    `SELECT dateDiff('hour', least(
-              (SELECT max(_fivetran_synced) FROM ${META}.basic_ad),
-              (SELECT max(_fivetran_synced) FROM ${META}.ad_history)), now()) AS age_h,
-            (SELECT toString(max(date)) FROM ${META}.basic_ad) AS last_day`
-  );
-  const { age_h, last_day } = r.results[0] || {};
-  const age = Number(age_h);
-  if (Number.isFinite(age) && age <= MAX_DATA_AGE_HOURS) return null;
-  return `Meta warehouse data is stale (last synced ${Number.isFinite(age) ? age + "h" : "?"} ago, ` +
-    `last day ${last_day || "none"}) — not pausing on it`;
+  if (!sources.META_CONVERSION) return "Choose the conversion action before pausing";
+  if (!await require("./config_store").conversionSeen()) return "The selected conversion has no rows in the imported history";
+  const f = await sync.freshness("meta",["adSets","ads","adDays"]);
+  return f.stale ? f.error || "Meta data is stale. Sync before pausing." : null;
 }
 
-async function run({ actor = "pauser" } = {}) {
+async function run({ actor = "pauser", runId } = {}) {
   const cfg = config();
   const result = await evaluate();
   const stale = await dataStaleness();
   if (stale) result.totals = { ...result.totals, dataStale: stale };
-  const armed = cfg.live && meta.live() && !stale;
+  const armed = cfg.live && !stale;
   const results = [];
 
+  const ownRun = !runId && result.decisions.length;
+  if (ownRun) runId=(await db.startPauseRun({trigger:actor,mode:armed?"live":"dry-run",config:cfg})).id;
+  if (runId) await db.recordPauseDecisions(runId,result.decisions.map(d=>({...d,dryRun:!armed,skipped:"Not completed"})));
   for (const d of result.decisions) {
     const outcome = { ...d, executed: false, dryRun: !armed, error: null };
-
-    // Not armed: record the decision and make NO Graph calls at all. The
-    // pre-flight status check below exists only to protect a real write, and a
-    // dry run that burns 25 requests a night for nothing is exactly how this
-    // account hits Meta error code 17 (see README).
-    if (!armed) {
-      outcome.skipped = stale || (cfg.live ? "ACTUATOR_LIVE is not true" : "PAUSER_LIVE is not true");
-      results.push(outcome);
-      continue;
-    }
-
     try {
-      const liveNow = await meta.adStatus(d.adId);
-      if (liveNow.error) throw new Error(liveNow.error);
-      if ((liveNow.status || "").toUpperCase() !== "ACTIVE") {
-        outcome.skipped = `already ${liveNow.status || "unknown"} on Meta`;
-        results.push(outcome);
-        continue;
+      if (!armed) outcome.skipped=stale || "Pause writes are off";
+      else {
+        const current=await meta.adStatus(d.adId);
+        if (current.error) throw Error(current.error);
+        if (current.status?.toUpperCase()!=="ACTIVE") outcome.skipped=`already ${current.status || "unknown"} on Meta`;
+        else {
+          const r=await meta.setAdStatus(d.adId,"PAUSED","pause");
+          outcome.executed=!r.dryRun;
+          outcome.dryRun=Boolean(r.dryRun);
+        }
       }
-      const r = await meta.setAdStatus(d.adId, "PAUSED");
-      outcome.executed = !r.dryRun;
-      outcome.dryRun = Boolean(r.dryRun);
-      results.push(outcome);
     } catch (e) {
-      outcome.error = e.message;
-      results.push(outcome);
+      outcome.error=e.message;
     }
+    await db.pool.query(`UPDATE pause_decisions SET executed=$3,dry_run=$4,skipped=$5,error=$6 WHERE run_id=$1 AND ad_id=$2`,
+      [runId,d.adId,outcome.executed,outcome.dryRun,outcome.skipped||null,outcome.error]);
+    results.push(outcome);
   }
 
-  return {
+  const summary={
     ...result,
     mode: armed ? "live" : "dry-run",
     armed,
@@ -602,6 +468,8 @@ async function run({ actor = "pauser" } = {}) {
     failed: results.filter((r) => r.error).length,
     skipped: results.filter((r) => r.skipped).length,
   };
+  if (ownRun) await db.finishPauseRun(runId,summary);
+  return summary;
 }
 
-module.exports = { evaluate, preview, run, config, LAUNCH_DATE };
+module.exports = { evaluate, preview, run, config, get LAUNCH_DATE() { return sources.META_LAUNCH_DATE; } };

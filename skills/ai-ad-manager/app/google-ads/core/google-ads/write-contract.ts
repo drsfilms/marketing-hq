@@ -1,11 +1,12 @@
 import { AdsApiError, type AdsClient } from "./client";
 import {
   cachedHealth,
-  cachedWarehouseLagHours,
+  cachedReportsLagHours,
   type AgentRunContext,
 } from "./context";
-import { isWarehouseStale } from "./dates";
+import { isReportsStale } from "./dates";
 import { refuse, type WriteResult } from "./guards";
+import { recentDecision } from "./policy";
 import { recordAction } from "./store";
 
 export async function runWriteTool(
@@ -24,13 +25,13 @@ export async function runWriteTool(
   const finish = async (result: WriteResult): Promise<WriteResult> => {
     await recordAction({
       clientKey: ctx.client.client_key,
+      customerId: ctx.client.google_ads.customer_id.replace(/-/g,""),
       runId: ctx.runId,
       tool: input.tool,
       payload: input.payload,
       result,
       dryRun,
       reason: input.reason,
-      // A budget increase is held for human approval (writes.ts).
       reviewStatus: result.pendingApproval ? "pending" : undefined,
     });
     return result;
@@ -44,13 +45,13 @@ export async function runWriteTool(
   }
 
   if (!input.skipSafeguard) {
-    const lagHours = await cachedWarehouseLagHours(ctx);
-    if (isWarehouseStale(lagHours)) {
+    const lagHours = await cachedReportsLagHours(ctx);
+    if (isReportsStale(lagHours)) {
       return finish(
         refuse(
-          "warehouse_stale",
+          "reports_stale",
           dryRun,
-          `warehouse is ${Math.round(lagHours ?? 0)} hours behind`,
+          `reports is ${Math.round(lagHours ?? 0)} hours behind`,
         ),
       );
     }
@@ -71,6 +72,11 @@ export async function runWriteTool(
   }
 
   try {
+    // Budget direction and the removed keyword need the account values first.
+    if (input.tool !== "rebalance_budgets" && input.tool !== "remove_negative" &&
+        await recentDecision(ctx.client,input.tool,input.payload)) {
+      return finish(refuse("recent_decision",dryRun,"Declined or undone in the last 30 days"));
+    }
     const result = await fn(ctx.ads);
     if (result.ok && !result.blocked && !result.error && !result.pendingApproval) {
       ctx.writesUsed += 1;

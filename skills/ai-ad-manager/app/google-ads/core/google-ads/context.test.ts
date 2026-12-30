@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
-import { cachedWarehouseLagHours, type AgentRunContext } from "./context";
+import { cachedReportsLagHours, type AgentRunContext } from "./context";
 import { resetCampaignStatsSyncedProbe } from "./scoreboard";
 import { sampleClient } from "./test/fixtures";
-import { withWarehouseQuery } from "./warehouse";
+import { withReportsQuery } from "./reports";
 
 function runContext(input?: {
-  warehouseLagHours?: number | null;
-  warehouseLagChecked?: boolean;
+  reportsLagHours?: number | null;
+  reportsLagChecked?: boolean;
 }): AgentRunContext {
   return {
     client: sampleClient(),
@@ -16,20 +16,20 @@ function runContext(input?: {
     ads: null,
     writesUsed: 0,
     health: null,
-    warehouseLagHours: input?.warehouseLagHours,
-    warehouseLagChecked: input?.warehouseLagChecked,
+    reportsLagHours: input?.reportsLagHours,
+    reportsLagChecked: input?.reportsLagChecked,
   };
 }
 
-describe("cachedWarehouseLagHours", () => {
+describe("cachedReportsLagHours", () => {
   afterEach(() => {
     resetCampaignStatsSyncedProbe();
   });
 
   it("does not treat an unchecked null as a known miss", async () => {
-    const ctx = runContext({ warehouseLagHours: null });
+    const ctx = runContext({ reportsLagHours: null });
     let calls = 0;
-    const lag = await withWarehouseQuery(
+    const lag = await withReportsQuery(
       async () => {
         calls += 1;
         return {
@@ -39,25 +39,25 @@ describe("cachedWarehouseLagHours", () => {
           ],
         };
       },
-      () => cachedWarehouseLagHours(ctx),
+      () => cachedReportsLagHours(ctx),
     );
 
     assert.equal(calls, 1);
     assert.equal(typeof lag, "number");
-    assert.equal(ctx.warehouseLagChecked, true);
+    assert.equal(ctx.reportsLagChecked, true);
   });
 
   it("records a failed lag read so later writes do not re-query", async () => {
     const ctx = runContext();
     let calls = 0;
-    const lag = await withWarehouseQuery(
+    const lag = await withReportsQuery(
       async () => {
         calls += 1;
-        throw new Error("warehouse unavailable");
+        throw new Error("reports unavailable");
       },
       async () => {
-        const first = await cachedWarehouseLagHours(ctx);
-        const second = await cachedWarehouseLagHours(ctx);
+        const first = await cachedReportsLagHours(ctx);
+        const second = await cachedReportsLagHours(ctx);
         return { first, second };
       },
     );
@@ -65,25 +65,25 @@ describe("cachedWarehouseLagHours", () => {
     assert.equal(lag.first, null);
     assert.equal(lag.second, null);
     assert.equal(calls, 1);
-    assert.equal(ctx.warehouseLagChecked, true);
+    assert.equal(ctx.reportsLagChecked, true);
   });
 
   it("reuses a finite cached lag without asking again", async () => {
     const ctx = runContext({
-      warehouseLagHours: 3.5,
-      warehouseLagChecked: true,
+      reportsLagHours: 3.5,
+      reportsLagChecked: true,
     });
     let calls = 0;
-    const lag = await withWarehouseQuery(
+    const lag = await withReportsQuery(
       async () => {
         calls += 1;
         return { columns: [], results: [] };
       },
-      () => cachedWarehouseLagHours(ctx),
+      () => cachedReportsLagHours(ctx),
     );
 
     assert.equal(lag, 3.5);
     assert.equal(calls, 0);
-    assert.equal(ctx.warehouseLagChecked, true);
+    assert.equal(ctx.reportsLagChecked, true);
   });
 });

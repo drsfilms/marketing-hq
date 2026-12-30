@@ -39,7 +39,6 @@ function badStorageKey(value) {
   return String(value);
 }
 
-// Upload content types the presigned PUT routes accept: images and videos only.
 function isMediaContentType(v) {
   return /^(image|video)\/[a-z0-9][a-z0-9.+-]{0,63}$/i.test(String(v || ""));
 }

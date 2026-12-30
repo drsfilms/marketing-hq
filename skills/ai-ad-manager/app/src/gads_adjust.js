@@ -1,12 +1,12 @@
 "use strict";
 
 // Targeted adjustments to a LIVE Testers campaign, from a change file
-// in clients/google-ads/adjustments/. The launch build (gads_bootstrap.js) only
+// in Settings under Adjustments. The launch build (gads_bootstrap.js) only
 // runs while both campaigns are paused; this is the tool for changes after launch.
 //
 // Guard rails:
-//  - touches ONLY the Testers campaign id in client.config.json (or, for
-//    keyword adds only, a campaign listed in client.config.json
+//  - touches ONLY the Testers campaign id in Settings (or, for
+//    keyword adds only, a campaign listed in Settings
 //    `adjust_other_campaigns`), and only ad groups inside it (looked up live,
 //    by exact name);
 //  - `apply` needs both write locks: ACTUATOR_LIVE=true and writes.enabled
@@ -19,17 +19,13 @@
 //    negatives are skipped, an ad group that already exists by name is skipped;
 //  - `validate` = the identical batch with validateOnly=true.
 
-const fs = require("fs");
-const path = require("path");
 const google = require("./google");
 const gadsLocks = require("./gads_locks");
 
-const ROOT = path.join(__dirname, "..");
-const DIR = path.join(ROOT, "clients/google-ads/adjustments");
 const norm = (s) => String(s || "").toLowerCase().replace(/\s+/g, " ").trim();
 
 // Non-Testers campaigns a change file may target with `"campaign": "<key>"`,
-// from client.config.json:
+// from Settings:
 //   "adjust_other_campaigns": { "<key>": { "id": "<campaign id>", "name": "<exact campaign name>" } }
 // Empty by default: a change file naming any other campaign is refused. Keyword
 // adds only — the name is checked live so a stale id can't hit the wrong campaign.
@@ -47,16 +43,15 @@ function otherCampaigns() {
 const OTHER_OPS = ["add_keywords"];
 
 function listFiles() {
-  return fs.readdirSync(DIR).filter((f) => f.endsWith(".json")).sort();
+  return Object.keys(require("./config_store").get("adjustments")).sort();
 }
 
 function loadChange(file) {
   if (!listFiles().includes(file)) throw new Error(`unknown adjustment file "${file}" (have: ${listFiles().join(", ")})`);
-  return JSON.parse(fs.readFileSync(path.join(DIR, file), "utf8"));
+  return require("./config_store").get("adjustments")[file];
 }
 
 async function adsPost(body) {
-  // google.post picks the transport (Graphed connection, or the service's own Google Ads keys).
   return google.post("googleAds:mutate", body);
 }
 
@@ -67,15 +62,15 @@ async function buildPlan(file) {
   if (change.campaign === "testing") {
     const cfg = gadsLocks.clientConfig();
     id = cfg.campaigns.testing_campaign_id;
-    if (!id) throw new Error("testing_campaign_id missing in client.config.json");
+    if (!id) throw new Error("testing_campaign_id missing in Settings");
     if (!/^\d+$/.test(String(id))) throw new Error("testing_campaign_id must be numeric");
-  } else if (others[change.campaign]) {
+  } else if (Object.hasOwn(others,change.campaign)) {
     const extra = Object.keys(change).filter((k) => !k.startsWith("_") && k !== "campaign" && !OTHER_OPS.includes(k));
     if (extra.length) throw new Error(`"${change.campaign}" adjustments support ${OTHER_OPS.join(", ")} only (got ${extra.join(", ")})`);
     ({ id, name: label } = others[change.campaign]);
   } else {
     const have = ["testing", ...Object.keys(others)].join(", ");
-    throw new Error(`unknown campaign "${change.campaign}" (have: ${have}; add others under adjust_other_campaigns in client.config.json)`);
+    throw new Error(`unknown campaign "${change.campaign}" (have: ${have}; add others under adjust_other_campaigns in Settings)`);
   }
   const cid = google.customerId();
 

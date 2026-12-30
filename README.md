@@ -10,8 +10,7 @@ This is a fork of [graphed-inc/marketing-skills](https://github.com/graphed-inc/
 | `enrich-linkedin-engagers` | Monid, with one shared client: [`shared/monid.py`](shared/monid.py) |
 | `post-to-video`, `tesseract-motion` | nothing, they run on your machine |
 | `social-post` | [Zernio](https://zernio.com), through [`shared/zernio.py`](shared/zernio.py) |
-| 15 web apps (`ad-spy`, `ai-ad-studio`, `ai-crm`, `ai-marketing-agent`, `ai-search`, `ai-seo-tool`, `ai-video-editor`, `analytics-dashboard`, `enrichment-tables`, `outbound`, `post-engagers`, `seo`, `tam-database`, `tam-map`, `ugc-studio`) | Cloudflare and Monid, through [`shared/web`](shared/web) |
-| `ai-ad-manager`, `google-ads` | still the `graphed` CLI and a Graphed account. Not moved yet |
+| 17 web apps (`ad-spy`, `ai-ad-manager`, `ai-ad-studio`, `ai-crm`, `ai-marketing-agent`, `ai-search`, `ai-seo-tool`, `ai-video-editor`, `analytics-dashboard`, `enrichment-tables`, `google-ads`, `outbound`, `post-engagers`, `seo`, `tam-database`, `tam-map`, `ugc-studio`) | Cloudflare and Monid, through [`shared/web`](shared/web) |
 
 No brand is written into the moved skills. `post-to-video` reads the logo, colour and call to action from a `brand.json` you give it.
 
@@ -191,7 +190,6 @@ If you copy a skill folder instead of linking it, set `MARKETING_SKILLS_SHARED` 
 - A coding agent (Claude Code, Codex, Cursor, or another agent that reads skills).
 - For the skills on Monid: a Monid API key with wallet balance, and Python 3. Give the key as a network secret for `api.monid.ai` or as the `MONID_API_KEY` environment variable. Never commit it.
 - Optional, for images and video on membership credits: a Venice API key, as a network secret for `api.venice.ai` or as `VENICE_API_KEY`. Without it everything runs on Monid.
-- For the 5 skills that are not moved yet: the `graphed` CLI and a Graphed account.
 
 ### What it costs
 

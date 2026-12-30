@@ -1,13 +1,13 @@
-import { readdirSync, readFileSync } from "node:fs";
-import { resolve } from "node:path";
-import { projectRoot } from "../config";
+import { moneyPrefix } from "./types";
+import {createRequire} from "node:module";
+const settings = createRequire(import.meta.url)("../../../src/config_store.js");
 import { adGroupWriteOffVerdict, adPauseVerdict, getAdTests, type AdGroupTest } from "./adtests";
 import { listChanges } from "./changes";
-import { createAdsClient, type AdsClient } from "./client";
-import { loadClientConfig } from "./config";
+import { snapshot, createAdsClient, type AdsClient } from "./client";
+import { dashboardConfig } from "./config";
 import { listRuns } from "./store";
 import { campaignId, fallbackActive, normKey, primaryActions, testingActions, writesEnabled, type ClientConfig } from "./types";
-import { quoteNumericId } from "./warehouse";
+import { quoteNumericId } from "./reports";
 
 // Answers "which keywords are in play and what changes are being made?" One read-only, LIVE (Ads API) picture of the
 // two agent campaigns for the #gagent Overview: every keyword per ad group
@@ -53,7 +53,7 @@ function addMetrics(s: Stats, m: Row["metrics"]) {
   s.cost += n(m?.costMicros) / 1e6;
   s.conversions += n(m?.conversions);
 }
-const isoDaysAgo = (days: number) => new Date(Date.now() - days * 86_400_000).toISOString().slice(0, 10);
+const isoDaysAgo = snapshot.isoDaysAgo;
 
 export type TermVerdict =
   | { kind: "promoted"; label: string }
@@ -74,32 +74,26 @@ export function termVerdict(
   if (t.conversions >= th.min_conversions) {
     const cpa = t.cost / t.conversions;
     return cpa <= th.target_cpa
-      ? { kind: "promote", label: `Meets the promotion bar (CPA $${cpa.toFixed(0)})` }
-      : { kind: "watch", label: `Converts, but CPA $${cpa.toFixed(0)} > $${th.target_cpa}`, progress: 1 };
+      ? { kind: "promote", label: `Meets the promotion bar (CPA ${moneyPrefix()}${cpa.toFixed(0)})` }
+      : { kind: "watch", label: `Converts, but CPA ${moneyPrefix()}${cpa.toFixed(0)} > ${moneyPrefix()}${th.target_cpa}`, progress: 1 };
   }
   if (t.plg > 0) {
     const need = client.signals.fallback_min_conversions;
     return { kind: "plg", label: `${t.plg} PLG signup${t.plg === 1 ? "" : "s"}${t.plg < need ? ` (fallback needs ${need})` : ""}` };
   }
-  if (t.cost >= th.waste_min_spend) return { kind: "waste", label: `$${t.cost.toFixed(0)}, 0 conv: over the $${th.waste_min_spend} negative floor` };
+  if (t.cost >= th.waste_min_spend) return { kind: "waste", label: `${moneyPrefix()}${t.cost.toFixed(0)}, 0 conv: over the ${moneyPrefix()}${th.waste_min_spend} negative floor` };
   return {
     kind: "watch",
-    label: `$${t.cost.toFixed(0)} of $${th.waste_min_spend} before a negative is considered`,
+    label: `${moneyPrefix()}${t.cost.toFixed(0)} of ${moneyPrefix()}${th.waste_min_spend} before a negative is considered`,
     progress: Math.min(1, t.cost / th.waste_min_spend),
   };
 }
 
 /** Hand-applied change files (src/gads_adjust.js) → timeline entries. */
 function manualChanges() {
-  const dir = resolve(projectRoot(), "clients/google-ads/adjustments");
-  let files: string[] = [];
-  try {
-    files = readdirSync(dir).filter((f) => /^\d{4}-\d{2}-\d{2}_.+\.json$/.test(f));
-  } catch {
-    return [];
-  }
-  return files.map((file) => {
-    const d = JSON.parse(readFileSync(resolve(dir, file), "utf8")) as Record<string, unknown>;
+  const changes = settings.get("adjustments");
+  return Object.keys(changes).sort().map(file => {
+    const d = changes[file] as Record<string, unknown>;
     const parts: string[] = [];
     const freed = (d.remove_campaign_negatives as unknown[] | undefined)?.length ?? 0;
     if (freed) parts.push(`freed ${freed} campaign negative${freed === 1 ? "" : "s"}`);
@@ -146,7 +140,7 @@ function reportWatching(report: string | null): string[] {
 }
 
 export async function programData(input: { days?: number; since?: string } = {}) {
-  const client = loadClientConfig();
+  const client = dashboardConfig();
   const ids = { testing: campaignId(client, "testing"), winners: campaignId(client, "winners") };
   const resumed = client.agent.resumed_on ?? null;
   // since=restart → the day Testers was last re-enabled (the digest's spend-checkpoint window).
@@ -194,41 +188,22 @@ export async function programData(input: { days?: number; since?: string } = {})
     }
   };
   const campIds = [ids.testing, ids.winners].filter(Boolean).map((id) => quoteNumericId(id as string, "campaign id"));
-  const inCamps = `campaign.id IN (${campIds.join(", ")})`;
-  const range = `segments.date BETWEEN '${start}' AND '${end}'`;
+  const read = (name:string) => snapshot.read<Row>(name,{ids:campIds,start,end});
   const roleOf = (id: string | undefined): Role => (String(id) === ids.winners ? "winners" : "testing");
   const fallbackName = client.signals.fallback_action.toLowerCase();
 
   const [camps, daily, dailyConv, kwStruct, kwMetrics, kwConv, terms, termConv, campNegs, sharedSets, testsWindow, testsWriteOff, winnerTests] =
     await Promise.all([
-      safe("campaigns", ads.search<Row>(`SELECT campaign.id, campaign.name, campaign.status, campaign.serving_status, campaign.bidding_strategy_type,
-          campaign.target_impression_share.location, campaign.target_impression_share.location_fraction_micros,
-          campaign.target_impression_share.cpc_bid_ceiling_micros, campaign_budget.amount_micros
-        FROM campaign WHERE ${inCamps}`)),
-      safe("daily", ads.search<Row>(`SELECT campaign.id, segments.date, metrics.impressions, metrics.clicks, metrics.cost_micros, metrics.conversions
-        FROM campaign WHERE ${inCamps} AND ${range}`)),
-      safe("daily conversions", ads.search<Row>(`SELECT campaign.id, segments.date, segments.conversion_action_name, metrics.all_conversions
-        FROM campaign WHERE ${inCamps} AND ${range} AND metrics.all_conversions > 0`)),
-      safe("keywords", ads.search<Row>(`SELECT campaign.id, ad_group.id, ad_group.name, ad_group.status, ad_group_criterion.criterion_id,
-          ad_group_criterion.keyword.text, ad_group_criterion.keyword.match_type, ad_group_criterion.status, ad_group_criterion.negative,
-          ad_group_criterion.system_serving_status, ad_group_criterion.approval_status, ad_group_criterion.quality_info.quality_score
-        FROM ad_group_criterion WHERE ${inCamps} AND ad_group_criterion.type = 'KEYWORD'
-          AND ad_group_criterion.status != 'REMOVED' AND ad_group.status != 'REMOVED'`)),
-      safe("keyword metrics", ads.search<Row>(`SELECT ad_group.id, ad_group_criterion.criterion_id, metrics.impressions, metrics.clicks, metrics.cost_micros, metrics.conversions
-        FROM keyword_view WHERE ${inCamps} AND ${range}`)),
-      safe("keyword conversions", ads.search<Row>(`SELECT ad_group.id, ad_group_criterion.criterion_id, segments.conversion_action_name, metrics.all_conversions
-        FROM keyword_view WHERE ${inCamps} AND ${range} AND metrics.all_conversions > 0`)),
-      safe("search terms", ads.search<Row>(`SELECT campaign.id, ad_group.id, search_term_view.search_term, search_term_view.status,
-          segments.keyword.info.text, segments.keyword.info.match_type,
-          metrics.impressions, metrics.clicks, metrics.cost_micros, metrics.conversions
-        FROM search_term_view WHERE ${inCamps} AND ${range}`)),
-      safe("search term conversions", ads.search<Row>(`SELECT campaign.id, ad_group.id, search_term_view.search_term, segments.conversion_action_name, metrics.all_conversions
-        FROM search_term_view WHERE ${inCamps} AND ${range} AND metrics.all_conversions > 0`)),
-      safe("campaign negatives", ads.search<Row>(`SELECT campaign.id, campaign_criterion.criterion_id, campaign_criterion.keyword.text, campaign_criterion.keyword.match_type
-        FROM campaign_criterion WHERE ${inCamps} AND campaign_criterion.negative = TRUE AND campaign_criterion.type = 'KEYWORD'
-          AND campaign_criterion.status != 'REMOVED'`)),
-      safe("shared negative lists", ads.search<Row>(`SELECT campaign.id, shared_set.name, shared_set.member_count, shared_set.type
-        FROM campaign_shared_set WHERE ${inCamps} AND campaign_shared_set.status = 'ENABLED'`)),
+      safe("campaigns", read("campaigns")),
+      safe("daily", read("campaignDays")),
+      safe("daily conversions", read("conversionDays")),
+      safe("keywords", read("keywords")),
+      safe("keyword metrics", read("keywordDays")),
+      safe("keyword conversions", read("keywordConversions")),
+      safe("search terms", read("searchTermDays")),
+      safe("search term conversions", read("termConversions")),
+      safe("campaign negatives", read("campaignNegatives")),
+      safe("shared negative lists", read("sharedNegatives")),
       safe("ad tests", getAdTests(ads, client, "testing", window.days)),
       safe("write-off window", getAdTests(ads, client, "testing", client.ad_tests.group_writeoff_days)),
       ids.winners ? safe("winners ads", getAdTests(ads, client, "winners", window.days)) : Promise.resolve([] as AdGroupTest[]),

@@ -8,7 +8,7 @@ whatever Meta switches on. Rule ids (C1, AS4, A16, …) are cited in `src/meta.j
 - **[GUARD]** = a rule that overrides or strips a setting Meta turns on by default.
 
 Account-specific values (pages, pixel, audiences, ad sets, brand site) come from
-`clients/sources.json` and the `META_*` secrets, never from this file. Change a
+Account settings and the `META_*` secrets, never from this file. Change a
 default here and in code together.
 
 "Launch / duplicate a campaign" usually means the **ad-set level**; confirm which is
@@ -26,7 +26,7 @@ meant before acting.
 | C4 | Bid strategy | **Cost per result** or **Maximize conversions** | [DEFAULT] | Matches the conversion objective; pick per instruction. |
 | C5 | Reference budget | A standing figure for suggestions when none is given (set per account) | [DEFAULT] | |
 | C6 | Standing campaigns | **Select an existing campaign** (prospecting, retargeting, …) | [DEFAULT] | The tool does not invent new campaigns without instruction. |
-| C7 | New-campaign starting budget | **Capped** (default $100/day; tune per account) | [GUARD] | Protects against overspend on an unproven campaign. |
+| C7 | New-campaign starting budget | **Capped** (agree on a limit in the account currency) | [GUARD] | Protects against overspend on an unproven campaign. |
 | C8 | Budget at launch | **Always confirm the budget** — never assume | [GUARD] | Budget is a launch-time decision, not a default. |
 | C9 | Budget changes | The tool **never sets or changes budgets** on its own; it **suggests** | [GUARD] | Budget control stays with a person. |
 | C10 | Advantage+ recommendations | **Off** | [GUARD] | Only on when a person asks for it. |
@@ -43,7 +43,7 @@ the name.
 |---|---------|-------|------|-----|
 | AS1 | Destination | **Website** | [GUARD] | Traffic goes to the site, not to on-Meta lead forms (unless asked). |
 | AS2 | Optimization goal | **Leads** (default); **Conversions** or **Daily unique reach** when asked | [DEFAULT] | Leads is the standard. |
-| AS3 | Conversion event | The account's conversion (`meta.conversion_action` in `clients/sources.json`) | [DEFAULT] | One event, counted once (see `src/conversions.js`). |
+| AS3 | Conversion event | The account's conversion (`meta.conversion_action` in Account settings) | [DEFAULT] | One event, counted once (see `src/conversions.js`). |
 | AS4 | Attribution window | **Confirm per account** (standard vs the longest click + view window) | [GUARD] | Decide on purpose; don't accept a default by accident. |
 | AS5 | Dynamic creative | **Off** | [GUARD] | Creative combinations are chosen by people. |
 | AS6 | End date | **None** unless a timeline is given | [GUARD] | Ad sets run open-ended by default. |
@@ -104,7 +104,7 @@ utm_source=meta-ads&utm_medium=paid-social&utm_campaign=<adset-slug>&utm_content
 ```
 
 - `utm_campaign` carries the **ad set**, not the campaign. The slug comes from
-  `clients/utm_registry.json`, **keyed on ad set id**: never derived from a name,
+  the UTM registry in Account settings, **keyed on ad set id**: never derived from a name,
   never inherited from sibling ads, never the campaign name. An unregistered ad set
   is a hard fail.
 - A **clone re-resolves** its tags for the destination ad set; carrying the source's
@@ -160,4 +160,4 @@ Full rules: `docs/utm_naming_convention.md`.
 - **A12** → `link`. **A13** → `caption`.
 - **A15** → pixel + offline event set in `tracking_specs`; UTMs in `url_tags`.
 - **A16** → no ad-delete capability in the actuator.
-- **Status** → an approved ad ships with `LAUNCH_AD_STATUS` (default `ACTIVE`, set `PAUSED` for a manual second step); a cloned ad set always lands paused.
+- **Status** → a new Meta ad starts active after live approval. A cloned ad set starts paused.

@@ -1,3 +1,4 @@
+import { moneyPrefix } from "./types";
 import { listEnabledAdGroups } from "./account-state";
 import {
   assessPromoteBrandGuard,
@@ -16,6 +17,8 @@ import {
   type WriteResult,
 } from "./guards";
 import { listKeywords } from "./keywords";
+import { appAdded, dayStart, recentDecision, type Amounts } from "./policy";
+import { reportsQuery } from "./reports";
 import { listSearchTerms } from "./search-terms";
 import {
   adGroupWriteOffVerdict,
@@ -29,7 +32,7 @@ import {
   landingPageAllowed,
   resolvePromotionLandingPage,
 } from "./signals";
-import { campaignId, normKey, testingActions, type ClientConfig } from "./types";
+import { campaignId, normKey, wordKey, testingActions, type ClientConfig } from "./types";
 
 export type SeedSkip = { term: string; reason: string };
 
@@ -40,11 +43,22 @@ export type SeedWriteResult = WriteResult & {
   createdAdGroup: boolean;
 };
 
+export function fitCopy(raw: string, limit: number): string {
+  const text = raw.trim().replace(/\s+/g, " ");
+  if (text.length <= limit) return text;
+  const end = text.lastIndexOf(" ", limit);
+  return end > 0 ? text.slice(0,end) : "";
+}
+
+function descriptions(texts:string[],count:number) {
+  return [...new Set(texts.map(text => fitCopy(text,90)).filter(Boolean))].slice(0,count).map(text=>({text}));
+}
+
 function uniqueHeadlines(texts: string[]): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
   for (const raw of texts) {
-    const text = raw.slice(0, 30).trim();
+    const text = fitCopy(raw,30);
     if (!text) continue;
     const key = text.toLowerCase();
     if (seen.has(key)) continue;
@@ -100,6 +114,17 @@ function cid(client: ClientConfig): string {
   return client.google_ads.customer_id.replace(/-/g, "");
 }
 
+export function covers(term:string,match:string,keyword:string) {
+  const negative=wordKey(term),target=wordKey(keyword);
+  return match==="EXACT" ? target===negative : (" "+target+" ").includes(" "+negative+" ");
+}
+
+export function wasteQualifies(row:Record<string,unknown>,minimum:number) {
+  const floor = Math.max(10,minimum/2);
+  return row.conversions!=null && Number(row.conversions)===0 && (Number(row.spend)>=Math.max(1,minimum) ||
+    (Number(row.baseline)>0 && Number(row.recent)>2*Number(row.baseline) && Number(row.recent)>=floor));
+}
+
 export async function addNegative(
   ads: AdsClient,
   client: ClientConfig,
@@ -118,23 +143,38 @@ export async function addNegative(
   const campaign = campaignId(client, input.campaign);
   if (!campaign) return refuse("campaigns_not_configured", input.dryRun);
 
-  if (input.campaign === "winners") {
-    if (!input.adGroupId) {
-      return refuse("invalid_scope", input.dryRun, "adGroupId required");
-    }
-    const keywords = await listKeywords(client, "winners", "positives", ads);
-    const targets = keywords.positives.filter(
-      (row) => row.adGroupId === input.adGroupId,
-    );
-    if (targets.some((row) => blocksTargetKeyword(input.term, row.term))) {
-      return refuse("blocks_target_keyword", input.dryRun);
-    }
+  if (input.campaign === "winners" && (!input.adGroupId || input.matchType !== "EXACT")) {
+    return refuse("invalid_scope",input.dryRun,"Winners needs a group and exact match");
+  }
+  if (!wordKey(input.term)) return refuse("invalid_scope",input.dryRun);
+  const {positives} = await listKeywords(client,input.campaign,"positives",ads);
+  const targets = positives.filter(k=>input.scope==="campaign" || k.adGroupId===input.adGroupId);
+  if (targets.some(k => input.scope==="ad_group" ? blocksTargetKeyword(input.term,k.term) :
+    k.status==="ENABLED" && covers(input.term,input.matchType,k.term))) {
+    return refuse("blocks_target_keyword",input.dryRun);
+  }
+  if (input.scope==="ad_group" && !targets.length) return refuse("invalid_scope",input.dryRun);
+  const waste = await reportsQuery(`WITH days AS (
+    SELECT date, (now() AT TIME ZONE a.zone)::date AS today, sum(cost_micros)/1e6 AS spend,
+      sum(conversions) AS conversions
+    FROM google.search_term_stats s JOIN ad_accounts a ON a.source='google'
+    WHERE campaign_id=$1 AND date > (now() AT TIME ZONE a.zone)::date - $2::int
+      AND CASE WHEN $4='PHRASE' THEN strpos(' '||search_words||' ',' '||$3||' ')>0
+               ELSE search_words=$3 END
+    GROUP BY date,a.zone)
+    SELECT sum(spend) spend,sum(conversions) conversions,
+      sum(spend) FILTER (WHERE date=today-1) recent,
+      sum(spend) FILTER (WHERE date BETWEEN today-8 AND today-2)/7 baseline FROM days`,
+    [campaign,client.thresholds.lookback_days,wordKey(input.term),input.matchType]);
+  const stats = waste.results[0];
+  if (!stats || !wasteQualifies(stats,client.thresholds.waste_min_spend)) {
+    return refuse("insufficient_evidence",input.dryRun,"No qualifying spend without conversions");
   }
 
   const existing = await listKeywords(client, input.campaign, "negatives", ads);
   const already = existing.negatives.some(
     (row) =>
-      row.term.toLowerCase() === input.term.toLowerCase() &&
+      wordKey(row.term) === wordKey(input.term) &&
       row.matchType === input.matchType &&
       (input.scope === "campaign"
         ? row.scope === "campaign"
@@ -190,6 +230,7 @@ export async function removeNegative(
   input: {
     campaign: "testing" | "winners";
     resourceName: string;
+    approved?: boolean;
     dryRun: boolean;
   },
 ): Promise<WriteResult> {
@@ -210,8 +251,8 @@ export async function removeNegative(
   // These negatives keep Testers off queries another campaign owns. An agent can
   // remove a batch of them after misreading a paused week as starvation — so
   // this is a code-level refusal, not a prompt rule.
-  const protectedTerms = new Set((client.protected_negatives?.terms ?? []).map(normKey));
-  if (protectedTerms.has(normKey(match.term))) {
+  const protectedTerms = new Set((client.protected_negatives?.terms ?? []).map(wordKey));
+  if (protectedTerms.has(wordKey(match.term))) {
     return refuse(
       "protected_negative",
       input.dryRun,
@@ -219,6 +260,13 @@ export async function removeNegative(
     );
   }
 
+  const detail = { term:match.term,matchType:match.matchType,scope:match.scope,
+    adGroupId:match.adGroupId ?? null,campaignId:campaign };
+  if (await recentDecision(client,"remove_negative",{...input,...detail}))
+    return refuse("recent_decision",input.dryRun,"Declined or undone in the last 30 days");
+  if (!input.approved && !await appAdded(client,input.resourceName)) {
+    return {ok:true,applied:false,dryRun:input.dryRun,pendingApproval:true,detail};
+  }
   const isCampaign = match.scope === "campaign";
   const operations = isCampaign
     ? [{ campaignCriterionOperation: { remove: input.resourceName } }]
@@ -229,14 +277,7 @@ export async function removeNegative(
     applied: !input.dryRun,
     dryRun: input.dryRun,
     resourceNames: result.resourceNames,
-    // What Undo needs to put the negative back.
-    detail: {
-      term: match.term,
-      matchType: match.matchType,
-      scope: match.scope,
-      adGroupId: match.adGroupId ?? null,
-      campaignId: campaign,
-    },
+    detail,
   };
 }
 
@@ -292,7 +333,7 @@ export async function promoteSearchTerm(
   const existing = await listKeywords(client, "winners", "both", ads);
   if (
     existing.positives.some(
-      (row) => row.term.toLowerCase() === input.term.toLowerCase(),
+      (row) => wordKey(row.term) === wordKey(input.term),
     )
   ) {
     return {
@@ -304,7 +345,7 @@ export async function promoteSearchTerm(
   }
   if (
     existing.negatives.some(
-      (row) => row.term.toLowerCase() === input.term.toLowerCase(),
+      (row) => wordKey(row.term) === wordKey(input.term),
     )
   ) {
     return refuse(
@@ -314,7 +355,12 @@ export async function promoteSearchTerm(
     );
   }
 
+  const testingKeywords = await listKeywords(client,"testing","positives",ads);
+  if (testingKeywords.positives.some(k=>k.status==="ENABLED" && wordKey(k.term)===wordKey(input.term))) {
+    return refuse("blocks_target_keyword",input.dryRun);
+  }
   const converters = await listSearchTerms(client, {
+    promotionTerm: input.term,
     campaign: "testing",
     lookbackDays: 30,
     sort: "conversions",
@@ -322,9 +368,9 @@ export async function promoteSearchTerm(
     limit: 100,
   });
   const match = converters.find(
-    (row) => row.term.toLowerCase() === input.term.toLowerCase(),
+    (row) => wordKey(row.term) === wordKey(input.term),
   );
-  // Primary bar: Testers goal conversions (signals.testing_actions, else primary_actions) from the warehouse.
+  // Primary bar: Testers goal conversions (signals.testing_actions, else primary_actions) from the reports.
   let primaryMiss: string | null = null;
   if (!match || match.conversions < client.thresholds.min_conversions) {
     primaryMiss = `not enough ${testingActions(client).join(" + ")} conversions on Testing in the last 30 days`;
@@ -332,10 +378,10 @@ export async function promoteSearchTerm(
     primaryMiss = `CPA ${match.cpa.toFixed(2)} is above the ${client.thresholds.target_cpa} promotion bar`;
   }
   // Fallback action (signals.fallback_action) while Testers is thin on the
-  // primary action. Needs the Ads API — per-action counts are not in the warehouse.
+  // primary action. Needs the Ads API — per-action counts are not in the reports.
   let basis: "primary" | "plg_fallback" = "primary";
   let basisReason = match
-    ? `${match.conversions} ${testingActions(client).join(" + ")} at ${match.cpa != null ? `$${match.cpa.toFixed(0)}` : "—"} CPA`
+    ? `${match.conversions} ${testingActions(client).join(" + ")} at ${match.cpa != null ? `${moneyPrefix()}${match.cpa.toFixed(0)}` : "—"} CPA`
     : "";
   let sourceAdGroupId: string | null = match?.adGroupId ?? null;
   if (primaryMiss) {
@@ -390,6 +436,9 @@ export async function promoteSearchTerm(
         : "need 3 unique RSA headlines (brand_headline + headline_pool)",
     );
   }
+  if (descriptions(client.promotion.descriptions,2).length < 2) {
+    return refuse("invalid_scope",input.dryRun,"Need two complete descriptions");
+  }
   const operations = [
     {
       campaignCriterionOperation: {
@@ -429,11 +478,7 @@ export async function promoteSearchTerm(
             finalUrls: [landing.url],
             responsiveSearchAd: {
               headlines,
-              descriptions: client.promotion.descriptions
-                .slice(0, 2)
-                .map((text) => ({
-                  text: text.slice(0, 90),
-                })),
+              descriptions: descriptions(client.promotion.descriptions,2),
             },
           },
         },
@@ -441,7 +486,7 @@ export async function promoteSearchTerm(
     },
     // Second RSA = the winning Testers variant's own copy on the same
     // page, so Winners keeps an A/B (proven copy vs term-as-H1 copy) running.
-    ...(landing.copy
+    ...(landing.copy && uniqueHeadlines(landing.copy.headlines).length >= 3 && descriptions(landing.copy.descriptions,4).length >= 2
       ? [
           {
             adGroupAdOperation: {
@@ -452,10 +497,10 @@ export async function promoteSearchTerm(
                   finalUrls: [landing.url],
                   responsiveSearchAd: {
                     headlines: pinBrandHeadlines(
-                      landing.copy.headlines.slice(0, 15).map((text) => ({ text: text.slice(0, 30) })),
+                      uniqueHeadlines(landing.copy.headlines).slice(0,15).map(text=>({text})),
                       [client.display_name],
                     ),
-                    descriptions: landing.copy.descriptions.slice(0, 4).map((text) => ({ text: text.slice(0, 90) })),
+                    descriptions: descriptions(landing.copy.descriptions,4),
                   },
                 },
               },
@@ -488,9 +533,15 @@ export async function pauseAdGroup(
   const groups = await getAdTests(ads, client, role, client.ad_tests.group_writeoff_days);
   const group = groups.find((g) => g.adGroupId === input.adGroupId);
   if (!group) return refuse("not_in_campaign", input.dryRun, `ad group ${input.adGroupId} is not in ${role}`);
+  if (group.status!=="ENABLED") return refuse("invalid_scope",input.dryRun,"Group is not enabled");
   const enabled = groups.filter((g) => g.status === "ENABLED");
 
   if (role === "winners") {
+    const bar = client.winners_guardrails;
+    const {cost,conversions}=group.totals;
+    if (!(cost>=bar.demote_min_spend && (conversions===0 ||
+        (conversions>0 && cost/conversions>bar.target_cpa*bar.demote_cpa_multiple))))
+      return refuse("insufficient_evidence",input.dryRun,"Winners spend or CPA below the demotion bar");
     const winnersEnabled = await listEnabledAdGroups(client, campaign);
     if (Math.min(enabled.length, winnersEnabled.length || enabled.length) <= 1) {
       return refuse("last_winners_group", input.dryRun);
@@ -500,6 +551,12 @@ export async function pauseAdGroup(
     if (!verdict.ok) return refuse("insufficient_evidence", input.dryRun, verdict.reason);
   }
 
+  if (!/^\d+$/.test(input.adGroupId)) return refuse("invalid_scope",input.dryRun);
+  const current=await ads.search<{adGroup:{id:string;status:string}}>(
+    `SELECT ad_group.id, ad_group.status FROM ad_group WHERE campaign.id = ${campaign} AND ad_group.status = 'ENABLED'`);
+  const prior=current.find(row=>String(row.adGroup.id)===input.adGroupId)?.adGroup.status;
+  if (prior!=="ENABLED") return refuse("invalid_scope",input.dryRun,"Group is no longer enabled");
+  if (role==="winners" && current.length<=1) return refuse("last_winners_group",input.dryRun);
   const customer = cid(client);
   const result = await ads.mutate(
     [
@@ -520,7 +577,7 @@ export async function pauseAdGroup(
     applied: !input.dryRun,
     dryRun: input.dryRun,
     resourceNames: result.resourceNames,
-    detail: { campaign: role, adGroupName: group.adGroupName, totals: group.totals },
+    detail: { previousStatus:prior,campaign: role, adGroupName: group.adGroupName, totals: group.totals },
   };
 }
 
@@ -569,11 +626,11 @@ export async function pauseAd(
 
 type LiveBudgetRow = {
   campaign?: { id?: string | number };
-  campaignBudget?: { resourceName?: string; amountMicros?: string | number };
+  campaignBudget?: { resourceName?: string; amountMicros?: string | number; explicitlyShared?: boolean; referenceCount?: string | number };
 };
 
 /**
- * Budgets read LIVE from the Ads API. The warehouse copy lags a day, and a
+ * Budgets read LIVE from the Ads API. The reports copy lags a day, and a
  * stale "current" would misjudge whether a move is an increase (which needs
  * human approval) — e.g. it can show yesterday's budget hours after a person
  * raised it in the Ads UI.
@@ -583,9 +640,12 @@ export async function liveBudgets(
   ids: string[],
 ): Promise<{ campaignId: string; daily: number; resourceName: string }[]> {
   const rows = await ads.search<LiveBudgetRow>(`
-    SELECT campaign.id, campaign_budget.resource_name, campaign_budget.amount_micros
+    SELECT campaign.id, campaign_budget.resource_name, campaign_budget.explicitly_shared, campaign_budget.reference_count, campaign_budget.amount_micros
     FROM campaign
     WHERE campaign.id IN (${ids.map((id) => id.replace(/\D/g, "")).join(", ")})`);
+  if (rows.some(r=>r.campaignBudget?.explicitlyShared || Number(r.campaignBudget?.referenceCount)>1) ||
+      new Set(rows.map(r=>r.campaignBudget?.resourceName)).size!==rows.length)
+    throw Error("Shared budgets cannot be changed");
   return rows.map((row) => ({
     campaignId: String(row.campaign?.id ?? ""),
     daily: Number(row.campaignBudget?.amountMicros ?? 0) / 1_000_000,
@@ -593,7 +653,6 @@ export async function liveBudgets(
   }));
 }
 
-const CENT = 0.005;
 
 export async function rebalanceBudgets(
   ads: AdsClient,
@@ -601,6 +660,7 @@ export async function rebalanceBudgets(
   input: {
     testingDaily: number;
     winnersDaily: number;
+    expected?: Amounts & { testing:unknown; winners:unknown };
     dryRun: boolean;
     /**
      * The agent may cut budgets on its own, but any INCREASE to Testers or
@@ -622,8 +682,8 @@ export async function rebalanceBudgets(
   const resource = (id: string) =>
     rows.find((item) => item.campaignId === id)?.resourceName;
   const previous = {
-    testingDaily: Math.round(current(testing) * 100) / 100,
-    winnersDaily: Math.round(current(winners) * 100) / 100,
+    testingDaily: current(testing),
+    winnersDaily: current(winners),
   };
   const proposed = {
     testingDaily: Math.round(input.testingDaily * 100) / 100,
@@ -645,40 +705,25 @@ export async function rebalanceBudgets(
   };
 
   const increases =
-    proposed.testingDaily > previous.testingDaily + CENT ||
-    proposed.winnersDaily > previous.winnersDaily + CENT;
+    proposed.testingDaily > previous.testingDaily ||
+    proposed.winnersDaily > previous.winnersDaily;
 
-  if (!input.approved) {
-    // Step limit applies to the agent's own moves. Human approval is the
-    // override for both the step and the combined cap (a person owns the money).
-    if (
-      budgetStepExceeded(previous.testingDaily, proposed.testingDaily, client.budget.max_daily_shift_pct) ||
-      budgetStepExceeded(previous.winnersDaily, proposed.winnersDaily, client.budget.max_daily_shift_pct)
-    ) {
-      return refuse("budget_step", input.dryRun);
-    }
-    if (increases) {
-      // max_total_daily_budget caps Testing + Winners only (Brand is
-      // human-owned). It is checked here so the agent does not queue proposals
-      // above the cap the account owner set.
-      if (
-        budgetCapExceeded(
-          proposed.testingDaily,
-          proposed.winnersDaily,
-          0,
-          client.budget.max_total_daily_budget,
-        )
-      ) {
-        return refuse("budget_cap", input.dryRun);
-      }
-      return {
-        ok: true,
-        applied: false,
-        dryRun: input.dryRun,
-        pendingApproval: true,
-        detail,
-      };
-    }
+  if (input.expected && (testingBudget !== input.expected.testing || winnersBudget !== input.expected.winners ||
+      previous.testingDaily !== input.expected.testingDaily ||
+      previous.winnersDaily !== input.expected.winnersDaily))
+    return refuse("invalid_scope",input.dryRun,"Budgets changed since this was proposed");
+  if (await recentDecision(client,"rebalance_budgets",proposed,previous))
+    return refuse("recent_decision",input.dryRun,"Declined or undone in the last 30 days");
+  const opening = await dayStart(client);
+  for (const base of [previous,opening]) {
+    if (base && (budgetStepExceeded(base.testingDaily,proposed.testingDaily,client.budget.max_daily_shift_pct) ||
+        budgetStepExceeded(base.winnersDaily,proposed.winnersDaily,client.budget.max_daily_shift_pct)))
+      return refuse("budget_step",input.dryRun,"Budget step exceeds the live or opening limit");
+  }
+  if ((increases || input.approved) && budgetCapExceeded(proposed.testingDaily,proposed.winnersDaily,0,client.budget.max_total_daily_budget))
+    return refuse("budget_cap",input.dryRun);
+  if (increases && !input.approved) {
+    return {ok:true,applied:false,dryRun:input.dryRun,pendingApproval:true,detail};
   }
 
   const result = await ads.mutate(
@@ -703,6 +748,7 @@ export async function rebalanceBudgets(
       },
     ],
     input.dryRun,
+    previous,
   );
   return {
     ok: true,
@@ -725,7 +771,7 @@ function validSeedText(term: string): boolean {
  * Attach researched keywords to Testing. Reuses an existing enabled ad
  * group (or seed.testing_ad_group_id). If Testing has none, creates a
  * Discovery group + RSA in the same mutate. Skips terms already present
- * as positives or negatives. Cold-start path — warehouse may be empty.
+ * as positives or negatives. Cold-start path — reports may be empty.
  */
 export async function seedTestingKeywords(
   ads: AdsClient,
@@ -812,7 +858,7 @@ export async function seedTestingKeywords(
       client.promotion.brand_headline,
       ...client.promotion.headline_pool,
     ]);
-    if (headlines.length < 3) {
+    if (headlines.length < 3 || descriptions(client.promotion.descriptions,2).length < 2) {
       return {
         ok: false,
         applied: false,
@@ -845,9 +891,7 @@ export async function seedTestingKeywords(
               finalUrls: [client.promotion.landing_page_url],
               responsiveSearchAd: {
                 headlines,
-                descriptions: client.promotion.descriptions
-                  .slice(0, 2)
-                  .map((text) => ({ text: text.slice(0, 90) })),
+                descriptions: descriptions(client.promotion.descriptions,2),
               },
             },
           },

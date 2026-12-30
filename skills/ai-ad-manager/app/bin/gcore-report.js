@@ -1,12 +1,7 @@
 #!/usr/bin/env node
-// Render the Google Ads core-campaign digest for a chat channel.
-//
-// Same bridge as bin/pause-report.js: the cloud job (jobs.gads-core-daily)
-// records alerts + negative proposals; this tool signs into the private app with
-// a Graphed session cookie, reads the run, and prints markdown. A runner of your
-// choice (e.g. a headless Claude whose only tool sends a chat message) posts it.
-// No chat credentials anywhere in this project.
-//
+"use strict";
+
+// Print alerts and proposed Google Ads negatives.
 // Usage:
 //   node bin/gcore-report.js                # latest run → daily message (stdout)
 //   node bin/gcore-report.js --run-id 7     # a specific run
@@ -16,7 +11,6 @@
 //
 // Exit codes: 0 ok · 3 app unreachable / not signed in · 5 no weekly section on this run
 
-const { execFileSync } = require("child_process");
 const path = require("path");
 const os = require("os");
 
@@ -24,23 +18,10 @@ const args = process.argv.slice(2);
 const has = (f) => args.includes(f);
 const val = (f) => { const i = args.indexOf(f); return i >= 0 ? args[i + 1] : null; };
 
-function service() {
-  const json = execFileSync("graphed", ["services", "list", "--format", "json"], { encoding: "utf8", cwd: path.join(__dirname, "..") });
-  const svc = JSON.parse(json).services.find((s) => s.name === "web");
-  if (!svc || !svc.launch_url) throw new Error("could not resolve the web service from `graphed services list`");
-  return svc;
-}
-function newSession(launchUrl) {
-  const jar = require("./_app").cookieJar("gcorereport");
-  execFileSync("curl", ["-sf", "-c", jar, "-L", launchUrl, "-o", "/dev/null"]);
-  return jar;
-}
-function appGet(jar, base, p) { return JSON.parse(execFileSync("curl", ["-sf", "-b", jar, `${base}${p}`], { encoding: "utf8" })); }
-function appPost(jar, base, p, body) {
-  return JSON.parse(execFileSync("curl", ["-sf", "-m", "600", "-b", jar, "-X", "POST", "-H", "Content-Type: application/json", "-d", JSON.stringify(body || {}), `${base}${p}`], { encoding: "utf8" }));
-}
+const {get:appGet,post:appPost,appUrl}=require("./_app");
 
-const usd = (n) => `$${Math.round(Number(n) || 0).toLocaleString("en-US")}`;
+let currency;
+const usd = (n) => `${currency} ${Math.round(Number(n) || 0).toLocaleString("en-US")}`;
 const SEV = { high: 0, warn: 1, med: 1, info: 2, low: 2 };
 const TYPE_LABEL = {
   network_leak: "Non-Search spend in a Search campaign",
@@ -120,7 +101,7 @@ function renderWeekly({ run }, base) {
   out.push(`**Google Ads core · weekly recommendations · ${whenET(run.started_at)}**`);
   out.push(`_Recommend-only. Nothing below is changed automatically. Window ${wk.window.start} → ${wk.window.end} (28 days); pipeline is HubSpot qualified, 90 days._`);
   out.push("");
-  out.push("| Campaign | Spend (28d) | Conv | Cost/conv | vs prior 28d | Pipeline per $1 (90d) |");
+  out.push("| Campaign | Spend (28d) | Conv | Cost/conv | vs prior 28d | Pipeline / spend (90d) |");
   out.push("|---|---|---|---|---|---|");
   for (const r of wk.rows) {
     const trend = r.cpa28 && r.cpaPrev ? `${r.cpa28 > r.cpaPrev ? "+" : ""}${Math.round((r.cpa28 / r.cpaPrev - 1) * 100)}%` : "—";
@@ -137,20 +118,13 @@ function renderWeekly({ run }, base) {
 }
 
 function main() {
-  let svc, jar, base;
-  try {
-    svc = service();
-    base = svc.url.replace(/\/$/, "");
-    jar = newSession(svc.launch_url);
-  } catch (e) {
-    console.error(`cannot reach the app: ${e.message}`);
-    process.exit(3);
-  }
+  const base=appUrl();
   let data;
   try {
-    if (has("--trigger")) appPost(jar, base, "/api/gcore/run", { weekly: has("--weekly") });
+    currency=appGet("/api/config").currencies.google || "";
+    if (has("--trigger")) appPost("/api/gcore/run", { weekly: has("--weekly") });
     const id = val("--run-id");
-    data = appGet(jar, base, id ? `/api/gcore/run/${id}` : "/api/gcore/latest");
+    data = appGet(id ? `/api/gcore/run/${id}` : "/api/gcore/latest");
   } catch (e) {
     console.error(`app request failed: ${e.message}`);
     process.exit(3);

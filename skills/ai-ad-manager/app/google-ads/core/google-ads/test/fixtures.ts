@@ -52,7 +52,7 @@ export function sampleClient(
     promotion: {
       landing_page_url: "https://www.example.com/",
       brand_headline: "Acme",
-      descriptions: ["Ask your data anything.", "Warehouse-native AI."],
+      descriptions: ["Ask your data anything.", "Reports-native AI."],
       headline_pool: ["Ask Your Data Anything", "AI Analytics For Teams"],
       competitor_policy: "refuse",
       competitor_names: [],
@@ -61,9 +61,6 @@ export function sampleClient(
     relevance: {
       product_context: "Acme is AI analytics software.",
       min_confidence: 0.6,
-    },
-    metrics: {
-      googleAdsSchema: "google_ads_example",
     },
     writes: {
       enabled: false,

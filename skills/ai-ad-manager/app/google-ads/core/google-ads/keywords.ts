@@ -4,9 +4,9 @@ import { campaignId } from "./types";
 import {
   quoteNumericId,
   schemaFromClient,
-  warehouseQuery,
-  warehouseQueryAllowMissing,
-} from "./warehouse";
+  reportsQuery,
+  reportsQueryAllowMissing,
+} from "./reports";
 
 export type KeywordPositive = {
   adGroupId: string;
@@ -43,12 +43,12 @@ function text(row: Record<string, unknown>, key: string): string {
 }
 
 /**
- * Current positives / negatives from Fivetran history
+ * Current positives / negatives from report history
  * (`ad_group_criterion_history`, optional `campaign_criterion_history`).
  * Campaign-level negatives fall back to Ads search only when that
  * history table is not synced. A synced table with zero rows is trusted.
  * Resource names are reconstructed for Ads mutates when they come from
- * the warehouse.
+ * the reports.
  */
 export async function listKeywords(
   client: ClientConfig,
@@ -66,22 +66,21 @@ export async function listKeywords(
   const negatives: KeywordNegative[] = [];
 
   if (kind === "positives" || kind === "both") {
-    const result = await warehouseQuery(`SELECT
-        toString(c.ad_group_id) AS ad_group_id,
+    const result = await reportsQuery(`SELECT
+        c.ad_group_id AS ad_group_id,
         ag.name AS ad_group_name,
-        toString(c.id) AS criterion_id,
+        c.id AS criterion_id,
         c.keyword_text AS term,
-        ifNull(c.keyword_match_type, 'UNKNOWN') AS match_type,
-        ifNull(c.status, 'UNKNOWN') AS status
+        coalesce(c.keyword_match_type, 'UNKNOWN') AS match_type,
+        coalesce(c.status, 'UNKNOWN') AS status
       FROM ${schema}.ad_group_criterion_history c
       INNER JOIN ${schema}.ad_group_history ag
-        ON ag.id = c.ad_group_id AND ag._fivetran_active = 1
-      WHERE c._fivetran_active = 1
-        AND toString(ag.campaign_id) = '${campaignKey}'
+        ON ag.id = c.ad_group_id
+      WHERE ag.campaign_id = $1
         AND c.keyword_text IS NOT NULL
         AND c.keyword_text != ''
-        AND c.negative = 0
-        AND upper(ifNull(c.status, '')) != 'REMOVED'`);
+        AND NOT c.negative
+        AND upper(coalesce(c.status, '')) != 'REMOVED'`,[campaignKey]);
     for (const row of result.results) {
       const term = text(row, "term");
       if (!term) continue;
@@ -96,17 +95,16 @@ export async function listKeywords(
   }
 
   if (kind === "negatives" || kind === "both") {
-    const campaignRows = await warehouseQueryAllowMissing(`SELECT
-        toString(c.id) AS criterion_id,
+    const campaignRows = await reportsQueryAllowMissing(`SELECT
+        c.id AS criterion_id,
         c.keyword_text AS term,
-        ifNull(c.keyword_match_type, 'UNKNOWN') AS match_type
+        coalesce(c.keyword_match_type, 'UNKNOWN') AS match_type
       FROM ${schema}.campaign_criterion_history c
-      WHERE c._fivetran_active = 1
-        AND toString(c.campaign_id) = '${campaignKey}'
+      WHERE c.campaign_id = $1
         AND c.keyword_text IS NOT NULL
         AND c.keyword_text != ''
-        AND c.negative = 1
-        AND upper(ifNull(c.status, '')) != 'REMOVED'`);
+        AND c.negative
+        AND upper(coalesce(c.status, '')) != 'REMOVED'`,[campaignKey]);
     for (const row of campaignRows.results) {
       const term = text(row, "term");
       const criterionId = text(row, "criterion_id");
@@ -144,20 +142,19 @@ export async function listKeywords(
       }
     }
 
-    const agRows = await warehouseQuery(`SELECT
-        toString(c.ad_group_id) AS ad_group_id,
-        toString(c.id) AS criterion_id,
+    const agRows = await reportsQuery(`SELECT
+        c.ad_group_id AS ad_group_id,
+        c.id AS criterion_id,
         c.keyword_text AS term,
-        ifNull(c.keyword_match_type, 'UNKNOWN') AS match_type
+        coalesce(c.keyword_match_type, 'UNKNOWN') AS match_type
       FROM ${schema}.ad_group_criterion_history c
       INNER JOIN ${schema}.ad_group_history ag
-        ON ag.id = c.ad_group_id AND ag._fivetran_active = 1
-      WHERE c._fivetran_active = 1
-        AND toString(ag.campaign_id) = '${campaignKey}'
+        ON ag.id = c.ad_group_id
+      WHERE ag.campaign_id = $1
         AND c.keyword_text IS NOT NULL
         AND c.keyword_text != ''
-        AND c.negative = 1
-        AND upper(ifNull(c.status, '')) != 'REMOVED'`);
+        AND c.negative
+        AND upper(coalesce(c.status, '')) != 'REMOVED'`,[campaignKey]);
     for (const row of agRows.results) {
       const term = text(row, "term");
       const adGroupId = text(row, "ad_group_id");

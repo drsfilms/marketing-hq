@@ -77,6 +77,7 @@ export async function finishRun(input: {
 }
 
 export async function recordAction(input: {
+  customerId: string;
   clientKey: string;
   runId: string;
   tool: string;
@@ -90,6 +91,7 @@ export async function recordAction(input: {
     .insertInto("google_ads_actions")
     .values({
       client_key: input.clientKey,
+      customer_id: input.customerId,
       run_id: input.runId,
       tool: input.tool,
       input: input.payload,
@@ -143,6 +145,5 @@ export async function failStaleRuns(clientKey: string): Promise<void> {
     .set({ status: "failed", finished_at: new Date(), report: "Run never finished (hung or was killed); marked failed by the next run." })
     .where("client_key", "=", clientKey)
     .where("status", "=", "running")
-    .where("started_at", "<", new Date(Date.now() - 30 * 60_000))
     .execute();
 }

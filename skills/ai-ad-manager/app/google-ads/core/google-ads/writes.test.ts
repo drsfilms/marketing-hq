@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { sampleClient } from "./test/fixtures";
-import { withWarehouseQuery } from "./warehouse";
+import { withReportsQuery } from "./reports";
 import { parseBlockedTerms } from "./brand-guard";
 import {
   RSA_MAX_HEADLINES,
@@ -32,12 +32,12 @@ function rsaHeadlineTexts(operations: unknown[]): string[] {
   return texts;
 }
 
-function warehouseForPromote(term: string) {
+function reportsForPromote(term: string) {
   return async (query: string) => {
-    if (query.includes("max(toDate(date))")) {
+    if (query.includes("max(date)::text")) {
       return { columns: [], results: [{ max_d: "2026-09-18" }] };
     }
-    if (query.includes("search_term AS term")) {
+    if (query.includes("search_words AS term")) {
       return {
         columns: [],
         results: [
@@ -78,8 +78,8 @@ describe("promoteSearchTerm brand guard", () => {
         return { resourceNames: ["x"] };
       },
     };
-    const result = await withWarehouseQuery(
-      warehouseForPromote("kling image to video"),
+    const result = await withReportsQuery(
+      reportsForPromote("kling image to video"),
       () =>
         promoteSearchTerm(ads, sampleClient(), {
           term: "kling image to video",
@@ -113,8 +113,8 @@ describe("promoteSearchTerm brand guard", () => {
         competitor_policy: "safe_copy",
       },
     });
-    const result = await withWarehouseQuery(
-      warehouseForPromote("runway gen"),
+    const result = await withReportsQuery(
+      reportsForPromote("runway gen"),
       () =>
         promoteSearchTerm(ads, client, {
           term: "runway gen",
@@ -146,8 +146,8 @@ describe("promoteSearchTerm brand guard", () => {
         return { resourceNames: ["x"] };
       },
     };
-    const result = await withWarehouseQuery(
-      warehouseForPromote("ai analytics dashboard"),
+    const result = await withReportsQuery(
+      reportsForPromote("ai analytics dashboard"),
       () =>
         promoteSearchTerm(ads, sampleClient(), {
           term: "ai analytics dashboard",
@@ -174,8 +174,8 @@ describe("promoteSearchTerm brand guard", () => {
         return { resourceNames: ["x"] };
       },
     };
-    const result = await withWarehouseQuery(
-      warehouseForPromote("maybe a brand maybe not"),
+    const result = await withReportsQuery(
+      reportsForPromote("maybe a brand maybe not"),
       () =>
         promoteSearchTerm(ads, sampleClient(), {
           term: "maybe a brand maybe not",
@@ -206,8 +206,8 @@ describe("promoteSearchTerm brand guard", () => {
         return { resourceNames: ["x"] };
       },
     };
-    const result = await withWarehouseQuery(
-      warehouseForPromote("ai analytics dashboard"),
+    const result = await withReportsQuery(
+      reportsForPromote("ai analytics dashboard"),
       () =>
         promoteSearchTerm(ads, sampleClient(), {
           term: "ai analytics dashboard",
@@ -232,8 +232,8 @@ describe("promoteSearchTerm brand guard", () => {
       search: async () => [],
       mutate: async () => ({ resourceNames: ["x"] }),
     };
-    const result = await withWarehouseQuery(
-      warehouseForPromote("ai analytics dashboard"),
+    const result = await withReportsQuery(
+      reportsForPromote("ai analytics dashboard"),
       () =>
         promoteSearchTerm(ads, sampleClient(), {
           term: "ai analytics dashboard",

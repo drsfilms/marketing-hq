@@ -1,6 +1,7 @@
 node_modules
 npm-debug.log*
 .git
-.graphed.json
+.cloudflare
+.data
 .env*
 .DS_Store

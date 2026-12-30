@@ -1,41 +1,23 @@
 #!/usr/bin/env node
-// Render the daily Testers digest for a chat channel.
-//
-// Same bridge as bin/gcore-report.js: the cloud job (jobs.google-ads-daily) runs
-// the agent, which makes its Testers/Winners changes itself — except budget
-// increases, which wait for human approval on the Changes tab. This tool signs
-// into the private app with a Graphed session cookie, reads
-// /api/gads-agent/digest and prints markdown. Whatever posts to your chat tool
-// (a scheduled Claude routine, a script) posts it byte for byte. No chat
-// credentials anywhere in this project.
-//
+"use strict";
+
+// Print the latest Google Ads agent report.
 // Usage:
 //   node bin/gagent-report.js           # latest run → message (stdout)
 //   node bin/gagent-report.js --json    # raw digest JSON (routine preflight)
 //
 // Exit codes: 0 ok · 3 app unreachable / not signed in / no runs
 
-const { execFileSync } = require("child_process");
 const path = require("path");
 const os = require("os");
 
 const args = process.argv.slice(2);
 const has = (f) => args.includes(f);
 
-function service() {
-  const json = execFileSync("graphed", ["services", "list", "--format", "json"], { encoding: "utf8", cwd: path.join(__dirname, "..") });
-  const svc = JSON.parse(json).services.find((s) => s.name === "web");
-  if (!svc || !svc.launch_url) throw new Error("could not resolve the web service from `graphed services list`");
-  return svc;
-}
-function newSession(launchUrl) {
-  const jar = require("./_app").cookieJar("gagentreport");
-  execFileSync("curl", ["-sf", "-c", jar, "-L", launchUrl, "-o", "/dev/null"]);
-  return jar;
-}
-function appGet(jar, base, p) { return JSON.parse(execFileSync("curl", ["-sf", "-m", "180", "-b", jar, `${base}${p}`], { encoding: "utf8" })); }
+const {get:appGet,post:appPost,appUrl}=require("./_app");
 
-const usd = (n) => `$${Math.round(Number(n) || 0).toLocaleString("en-US")}`;
+let currency;
+const usd = (n) => `${currency} ${Math.round(Number(n) || 0).toLocaleString("en-US")}`;
 const num = (n) => (Number(n) || 0).toLocaleString("en-US", { maximumFractionDigits: 1 });
 function whenET(iso) {
   return new Date(iso).toLocaleString("en-US", { timeZone: "America/New_York", weekday: "short", month: "short", day: "numeric" });
@@ -50,8 +32,8 @@ function vsLine(b) {
   const y = b.yesterday, p = b.prior7;
   const avgClk = p.clk / 7, avgImpr = p.impr / 7;
   const dc = pct(y.clk, avgClk), di = pct(y.impr, avgImpr);
-  const cpc = y.cpc == null ? "—" : `$${y.cpc.toFixed(0)}`;
-  const pcpc = p.cpc == null ? "—" : `$${p.cpc.toFixed(0)}`;
+  const cpc = y.cpc == null ? "—" : `${currency} ${y.cpc.toFixed(0)}`;
+  const pcpc = p.cpc == null ? "—" : `${currency} ${p.cpc.toFixed(0)}`;
   return { dc, di, text: `${num(y.impr)} impr (${di == null ? "—" : `${di > 0 ? "+" : ""}${di}%`}), ${num(y.clk)} clicks (${dc == null ? "—" : `${dc > 0 ? "+" : ""}${dc}%`}), CPC ${cpc} vs ${pcpc}` };
 }
 
@@ -74,7 +56,7 @@ function render(d, base) {
   }
   out.push("");
 
-  out.push(`**Performance** (warehouse through ${m.asOf})`);
+  out.push(`**Performance** (synced through ${m.asOf})`);
   out.push(`| | Spend | Clicks | Conv | CPA |`);
   out.push(`|---|---|---|---|---|`);
   const row = (label, b) => `| ${label} | ${usd(b.spend)} | ${num(b.clk)} | ${num(b.conv)} | ${b.cpa == null ? "—" : usd(b.cpa)} |`;
@@ -131,18 +113,11 @@ function render(d, base) {
 }
 
 function main() {
-  let jar, base;
-  try {
-    const svc = service();
-    base = svc.url.replace(/\/$/, "");
-    jar = newSession(svc.launch_url);
-  } catch (e) {
-    console.error(`cannot reach the app: ${e.message}`);
-    process.exit(3);
-  }
+  const base=appUrl();
   let data;
   try {
-    data = appGet(jar, base, "/api/gads-agent/digest");
+    currency=appGet("/api/config").currencies.google || "";
+    data = appGet("/api/gads-agent/digest");
   } catch (e) {
     console.error(`app request failed: ${e.message}`);
     process.exit(3);

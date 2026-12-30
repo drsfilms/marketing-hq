@@ -1,0 +1,6 @@
+{
+  "campaigns": null,
+  "shared_negative_lists": [],
+  "negatives": { "phrase_both": [], "exact_testers_only": [], "phrase_winners_only": [] },
+  "ad_groups": []
+}

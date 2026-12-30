@@ -1,67 +1,10 @@
 "use strict";
 
-// storage.js — Graphed project object storage (S3-compatible).
-//
-// Replaces the old catbox hack (a third-party public image host we used because
-// the cloud service couldn't hold files). Now creatives live in THIS project's
-// own storage namespace. Credentials are AUTO-INJECTED by the hosted runtime and
-// by `graphed dev run` — never declared in graphed.yaml, never set as secrets:
-//   GRAPHED_STORAGE_ENDPOINT       public S3-compatible gateway (safe for presigned URLs)
-//   GRAPHED_STORAGE_BUCKET         bucket alias (usually "project")
-//   GRAPHED_STORAGE_ACCESS_KEY_ID  SigV4 key id
-//   GRAPHED_STORAGE_SECRET_ACCESS_KEY  SigV4 secret
-//
-// KEY DESIGN CHOICE: we persist the durable object KEY on the launch record and
-// mint a fresh presigned URL server-side right before it's needed. Presigned URLs
-// expire in ≤1h, but a launch can be approved days later — so we NEVER store a URL,
-// only the key, and resolve it at push time. There is no ListObjects in this store,
-// so the app must remember its keys (they ride in the launch package JSONB).
+const files = require("@app/client/files");
+const { isStorageKey, isMediaContentType } = require("./guards");
+const { pipeline } = require("node:stream/promises");
+const { Readable } = require("node:stream");
 
-const {
-  S3Client,
-  PutObjectCommand,
-  GetObjectCommand,
-  DeleteObjectCommand,
-  HeadObjectCommand,
-} = require("@aws-sdk/client-s3");
-const { getSignedUrl } = require("@aws-sdk/s3-request-presigner");
-
-const ENDPOINT = process.env.GRAPHED_STORAGE_ENDPOINT;
-const BUCKET = process.env.GRAPHED_STORAGE_BUCKET;
-const ACCESS_KEY_ID = process.env.GRAPHED_STORAGE_ACCESS_KEY_ID;
-const SECRET_ACCESS_KEY = process.env.GRAPHED_STORAGE_SECRET_ACCESS_KEY;
-
-// Presigned URLs live at most an hour; keep ours short since they're minted right
-// before use (a stage-time PUT, or a push-time GET consumed within seconds).
-const DEFAULT_EXPIRES = 15 * 60; // 15 minutes
-
-// True only when the runtime injected the storage env (hosted service / graphed
-// dev run). Locally-plain `node` has none of it → callers degrade gracefully.
-function configured() {
-  return Boolean(ENDPOINT && BUCKET && ACCESS_KEY_ID && SECRET_ACCESS_KEY);
-}
-
-let _client = null;
-function client() {
-  if (!configured()) {
-    throw new Error(
-      "object storage not configured (GRAPHED_STORAGE_* missing) — run in the hosted service or via `graphed dev run`"
-    );
-  }
-  if (!_client) {
-    _client = new S3Client({
-      region: "us-west-2",
-      endpoint: ENDPOINT,
-      forcePathStyle: true, // required for the path-style storage gateway
-      credentials: { accessKeyId: ACCESS_KEY_ID, secretAccessKey: SECRET_ACCESS_KEY },
-    });
-  }
-  return _client;
-}
-
-// Build a namespaced, collision-resistant object key. Callers pass a human hint
-// (ad name + size); we prefix a folder + a timestamp/random token. Sanitized so
-// the key is always URL/path safe.
 function keyFor({ prefix = "creatives", name = "creative", size = "", ext = "png" } = {}) {
   const clean = (s) =>
     String(s || "")
@@ -74,52 +17,132 @@ function keyFor({ prefix = "creatives", name = "creative", size = "", ext = "png
   return `${prefix}/${token}-${parts || "creative"}.${ext.replace(/[^a-z0-9]/gi, "")}`;
 }
 
-// Presigned PUT URL — hand this to a client (local stage script / browser) so it
-// can upload bytes directly to storage WITHOUT ever seeing our credentials.
-async function presignPut(key, contentType = "application/octet-stream", expiresIn = DEFAULT_EXPIRES) {
-  return getSignedUrl(
-    client(),
-    new PutObjectCommand({ Bucket: BUCKET, Key: key, ContentType: contentType }),
-    { expiresIn }
-  );
-}
 
-// Presigned GET URL — minted at push time so Meta can fetch the bytes once
-// (we upload them to /adimages for a durable image_hash immediately after).
-async function presignGet(key, expiresIn = DEFAULT_EXPIRES) {
-  return getSignedUrl(client(), new GetObjectCommand({ Bucket: BUCKET, Key: key }), { expiresIn });
-}
-
-// Server-side write (used by the creative generator, which runs inside the
-// hosted runtime with creds already injected). Body: Buffer | Uint8Array | string.
-async function putObject(key, body, contentType = "application/octet-stream") {
-  await client().send(
-    new PutObjectCommand({ Bucket: BUCKET, Key: key, Body: body, ContentType: contentType })
-  );
+function check(key) {
+  if (!isStorageKey(key) || key.split("/").some(s => !s || s === ".")) throw new Error("Bad media key");
   return key;
 }
 
-// Server-side read → Buffer.
-async function getObjectBuffer(key) {
-  const out = await client().send(new GetObjectCommand({ Bucket: BUCKET, Key: key }));
-  return Buffer.from(await out.Body.transformToByteArray());
+async function media(req,res,key) {
+  const file = await files.open(check(key), { range:req.headers.range });
+  if (!file) return res.sendStatus(404);
+  res.status(file.status);
+  for (const h of ["content-length","accept-ranges","content-range","content-type"]) {
+    if (file.headers.has(h)) res.set(h,file.headers.get(h));
+  }
+  res.set("Content-Security-Policy","default-src 'none'; sandbox");
+  res.set("X-Content-Type-Options","nosniff");
+  if (!file.body) return res.end();
+  await pipeline(Readable.fromWeb(file.body),res);
 }
 
-async function deleteObject(key) {
-  await client().send(new DeleteObjectCommand({ Bucket: BUCKET, Key: key }));
+const { exclusive } = require("./database");
+async function upload(req) {
+  const key = check(req.params[0]);
+  return exclusive("upload-"+key, async()=>{
+    const existing = await files.open(key,{range:"bytes=0-0"});
+    if (existing) {
+      await existing.body?.cancel();
+      throw new Error("File already exists. Upload with a new key.");
+    }
+    return uploadNew(req);
+  });
 }
 
-async function headObject(key) {
-  return client().send(new HeadObjectCommand({ Bucket: BUCKET, Key: key }));
+async function uploadNew(req) {
+  const key = check(req.params[0]);
+  const type = req.headers["content-type"];
+  const { op,id,n } = req.query;
+  if (op==="join") {
+    if (!Array.isArray(req.body.parts) || !id) throw new Error("Missing parts");
+    return { key:await files.joinParts(key,id,req.body.parts) };
+  }
+  if (!isMediaContentType(type)) throw new Error("Upload an image or video");
+  if (op==="start") return { id:await files.startParts(key,type) };
+  if(!op && type.startsWith("video/")) {
+    const upload = await files.startParts(key,type);
+    const parts = [];
+    let buffer = Buffer.alloc(0);
+    try {
+      const size = 8 * 1024 * 1024;
+      for await (const chunk of req) {
+        buffer = Buffer.concat([buffer,chunk]);
+        while(buffer.length >= size) {
+          parts.push(await files.putPart(key,upload,parts.length+1,buffer.subarray(0,size)));
+          buffer=buffer.subarray(size);
+        }
+      }
+      if(buffer.length) parts.push(await files.putPart(key,upload,parts.length+1,buffer));
+      return {key:await files.joinParts(key,upload,parts)};
+    } catch(e) {
+      await files.dropParts(key,upload).catch(()=>{});
+      throw e;
+    }
+  }
+  const parts = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > 90000000) throw new Error("Use parts above 90 MB");
+    parts.push(chunk);
+  }
+  const data = Buffer.concat(parts);
+  if (op==="part" && id) return files.putPart(key,id,Number(n),data);
+  if (op) throw new Error("Bad upload operation");
+  return { key:await files.put(key,data,type) };
+}
+const share = key => exclusive("share-"+check(key),()=>files.share(key));
+async function shared(key,fn) {
+  return exclusive("share-"+check(key),async()=>{
+    // The client reuses a previously published link.
+    const published = await files.get("shared/"+key+".json");
+    const url = await files.share(key);
+    try { return await fn(url); }
+    finally { if (!published) await files.unshare(key); }
+  });
 }
 
-module.exports = {
-  configured,
-  keyFor,
-  presignPut,
-  presignGet,
-  putObject,
-  getObjectBuffer,
-  deleteObject,
-  headObject,
-};
+async function stage(pkg) {
+  if (pkg.images || pkg.imageUrl) {
+    const copy = async url=>{
+      const {body,contentType} = await require("./safe_fetch").safeFetchImage(url,{maxBytes:15*1024*1024});
+      const key = keyFor({name:pkg.name,ext:contentType?.split("/")[1] || "png"});
+      await files.put(key,body,contentType);
+      return key;
+    };
+    delete pkg.videoKeys;
+    delete pkg.metaVideos;
+    delete pkg.videoCheck;
+    if (pkg.mediaType==="video") pkg.mediaType="image";
+    delete pkg.imageKey;
+    delete pkg.imageKeys;
+    if (pkg.images) {
+      pkg.imageKeys = {};
+      for (const size of ["square","vertical","horizontal"])
+        if (pkg.images[size]) pkg.imageKeys[size]=await copy(pkg.images[size]);
+    } else pkg.imageKey = await copy(pkg.imageUrl);
+    delete pkg.images;
+    delete pkg.imageUrl;
+  }
+  pkg.files = await hashes(pkg);
+}
+async function hashes(pkg) {
+  const keys = [pkg.imageKey,...Object.values(pkg.imageKeys||{}),...Object.values(pkg.videoKeys||{})];
+  const out = {};
+  for (const key of [...new Set(keys.filter(Boolean))].sort()) {
+    const file = await files.open(check(key));
+    if (!file?.body) throw Error("Missing media file "+key);
+    const hash = require("node:crypto").createHash("sha256");
+    for await (const chunk of file.body) hash.update(chunk);
+    out[key] = hash.digest("hex");
+  }
+  return out;
+}
+async function verify(pkg) {
+  const current = await hashes(pkg);
+  if (pkg.imageUrl || pkg.images || Object.keys(current).some(key=>pkg.files?.[key]!==current[key]))
+    throw Error("Media changed. Stage a new launch.");
+}
+module.exports = { configured:()=>true,keyFor,upload,media,shared,uploadUrl:key=>"/api/uploads/"+check(key),
+  share,stage,verify,putObject:files.put,deleteObject:files.remove,
+  getObjectBuffer:key=>files.get(key.startsWith("_healthcheck/") ? key : check(key)) };

@@ -16,23 +16,11 @@
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
-const { execFileSync } = require("child_process");
 
 const APP_URL = require("./_app").appUrl();
 const OUT = process.env.AD_COPY_LEARNINGS || path.join(process.cwd(), "ad-copy-learnings.md");
 
-// The app is private (Graphed authenticated access) — establish the session
-// cookie via the CLI's short-lived launch_url, exactly like stage-launch.js.
-function launchUrl() {
-  const json = execFileSync("graphed", ["services", "list", "--format", "json"], { encoding: "utf8" });
-  const svc = JSON.parse(json).services.find((s) => s.name === "web");
-  if (!svc || !svc.launch_url) throw new Error("could not resolve web service launch_url from `graphed services list`");
-  return svc.launch_url;
-}
-function fetchAll() {
-  const jar = require("./_app").cookieJar("synccopy");
-  execFileSync("curl", ["-sf", "-c", jar, "-L", launchUrl(), "-o", "/dev/null"]);
-  const get = (p) => JSON.parse(execFileSync("curl", ["-sf", "-b", jar, `${APP_URL}${p}`], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 }));
+function fetchAll(){ const {get}=require("./_app");
   const launches = get("/api/launches").launches || [];
   let creatives = [];
   try {
@@ -41,7 +29,6 @@ function fetchAll() {
   } catch (err) {
     console.warn("could not read /api/creatives (diffs skipped):", err.message);
   }
-  try { fs.unlinkSync(jar); } catch {}
   return { launches, creatives };
 }
 

@@ -2,10 +2,10 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { listCampaignBudgets } from "./account-state";
 import { sampleClient } from "./test/fixtures";
-import { withWarehouseQuery } from "./warehouse";
+import { withReportsQuery } from "./reports";
 
 describe("listCampaignBudgets", () => {
-  it("fills only the campaigns the warehouse omitted", async () => {
+  it("fills only the campaigns the reports omitted", async () => {
     let gaql = "";
     const ads = {
       search: async <T>(query: string): Promise<T[]> => {
@@ -22,7 +22,7 @@ describe("listCampaignBudgets", () => {
       },
     };
 
-    const rows = await withWarehouseQuery(
+    const rows = await withReportsQuery(
       async () => ({
         columns: ["campaign_id", "budget_id", "amount_micros"],
         results: [
@@ -44,7 +44,7 @@ describe("listCampaignBudgets", () => {
     );
   });
 
-  it("does not call Ads when every requested campaign is in the warehouse", async () => {
+  it("does not call Ads when every requested campaign is in the reports", async () => {
     let called = false;
     const ads = {
       search: async <T>(): Promise<T[]> => {
@@ -53,7 +53,7 @@ describe("listCampaignBudgets", () => {
       },
     };
 
-    const rows = await withWarehouseQuery(
+    const rows = await withReportsQuery(
       async () => ({
         columns: ["campaign_id", "budget_id", "amount_micros"],
         results: [
@@ -84,7 +84,7 @@ describe("listCampaignBudgets", () => {
       },
     };
 
-    const rows = await withWarehouseQuery(
+    const rows = await withReportsQuery(
       async () => ({ columns: [], results: [], missingTable: true }),
       () => listCampaignBudgets(sampleClient(), ["1", "2"], ads),
     );

@@ -1,15 +1,7 @@
 #!/usr/bin/env node
-// Read the pause engine's latest sweep and print a chat-ready digest.
-//
-// WHY THIS EXISTS. The nightly `pause-sweep` job pauses ads and records every
-// decision, but it deliberately does NOT report (see src/job_pause_sweep.js).
-// The message should arrive the way the team's other agent reports do — e.g.
-// through a person's Slack connector in a Claude session. So this tool is the bridge: it authenticates to the private cloud app,
-// pulls the sweep results, and emits markdown for `/ad-pause` to post.
-//
-// It does not touch Slack itself. Printing to stdout keeps the credential
-// surface at zero: no webhook, no bot token, nothing stored on this machine.
-//
+"use strict";
+
+// Print the latest sweep or preview a pause decision.
 // Usage:
 //   node bin/pause-report.js                 # report the latest recorded sweep
 //   node bin/pause-report.js --run           # trigger a sweep first, then report
@@ -19,7 +11,6 @@
 //
 // Exit codes: 0 ok · 3 app unreachable / not signed in · 4 bad input
 
-const { execFileSync } = require("child_process");
 const path = require("path");
 const os = require("os");
 
@@ -30,42 +21,7 @@ const val = (f) => {
   return i >= 0 ? args[i + 1] : null;
 };
 
-// --- app session via the Graphed auth cookie --------------------------------
-// Identical mechanism to bin/stage-launch.js: the cloud app is fully private
-// (every route 302s to the Graphed gateway), so we hit the service's short-lived
-// launch_url once to mint a session cookie and reuse the jar. Requires a signed-in
-// `graphed` CLI on this machine — which is exactly why the PAUSING doesn't live
-// here.
-function service() {
-  const json = execFileSync("graphed", ["services", "list", "--format", "json"], {
-    encoding: "utf8",
-    cwd: path.join(__dirname, ".."),
-  });
-  const svc = JSON.parse(json).services.find((s) => s.name === "web");
-  if (!svc || !svc.launch_url) throw new Error("could not resolve the web service from `graphed services list`");
-  return svc;
-}
-
-function newSession(launchUrl) {
-  const jar = require("./_app").cookieJar("pausereport");
-  execFileSync("curl", ["-sf", "-c", jar, "-L", launchUrl, "-o", "/dev/null"]);
-  return jar;
-}
-
-function appGet(jar, base, pathname) {
-  return JSON.parse(execFileSync("curl", ["-sf", "-b", jar, `${base}${pathname}`], { encoding: "utf8" }));
-}
-
-function appPost(jar, base, pathname, body) {
-  return JSON.parse(
-    execFileSync(
-      "curl",
-      ["-sf", "-b", jar, "-X", "POST", "-H", "Content-Type: application/json",
-       "-d", JSON.stringify(body || {}), `${base}${pathname}`],
-      { encoding: "utf8" }
-    )
-  );
-}
+const {get:appGet,post:appPost,appUrl}=require("./_app");
 
 // --- formatting -------------------------------------------------------------
 const RULE_LABELS = {
@@ -76,12 +32,14 @@ const RULE_LABELS = {
 };
 const GUARD_LABELS = {
   has_conversions: "have conversions",
+  incomplete_history: "lack lifetime history",
   new_ad_grace: "too new to judge",
   last_active_in_ad_set: "last ad in their ad set",
   ad_set_not_delivering: "in ad sets that aren't delivering",
 };
 
-const usd = (n) => `$${Math.round(Number(n) || 0).toLocaleString()}`;
+let currency;
+const usd = (n) => `${currency} ${Math.round(Number(n) || 0).toLocaleString()}`;
 const pct = (n) => `${(Number(n) * 100).toFixed(2)}%`;
 
 // A one-line "why" built from the metrics the rule fired on. The full sentence
@@ -219,25 +177,15 @@ function render({ mode, rows, totals, config, adSets, spared, when, dashboardUrl
 }
 
 function main() {
-  let svc, jar, base;
-  try {
-    svc = service();
-    base = svc.url.replace(/\/$/, "");
-    jar = newSession(svc.launch_url);
-  } catch (e) {
-    console.error(
-      `Could not reach the ad manager: ${e.message}\n` +
-        `Is the graphed CLI signed in? Try: graphed services list`
-    );
-    process.exit(3);
-  }
+  const base=appUrl();
 
   const dashboardUrl = `${base}/#pauser`;
 
   try {
+    currency=appGet("/api/config").currencies.meta || "";
     // --preview reports the live dry-run evaluation instead of a recorded sweep.
     if (has("--preview")) {
-      const d = appGet(jar, base, "/api/pauser/preview");
+      const d = appGet("/api/pauser/preview");
       const body = render({
         mode: "preview", rows: d.decisions, totals: d.totals, config: d.config,
         adSets: d.adSets, spared: d.spared, dashboardUrl,
@@ -250,7 +198,7 @@ function main() {
     // --run triggers a real sweep (subject to the same two locks) then reports it.
     let runId = val("--run-id");
     if (has("--run")) {
-      const r = appPost(jar, base, "/api/pauser/run", { trigger: "ad-pause" });
+      const r = appPost("/api/pauser/run", { trigger: "ad-pause" });
       runId = r.runId || null;
       if (!runId) {
         // No DB (shouldn't happen in the cloud) — report the response directly.
@@ -268,13 +216,13 @@ function main() {
     // EXECUTED decisions across all runs — so a dry-run sweep looks empty. Get
     // the run list first, then re-fetch scoped by run id, which returns every
     // decision for that sweep whether it executed or not.
-    const runs = appGet(jar, base, "/api/pauser/history").runs || [];
+    const runs = appGet("/api/pauser/history").runs || [];
     if (!runs.length) {
       console.log("No pause sweeps have run yet.");
       return;
     }
     const run = runId ? runs.find((r) => String(r.id) === String(runId)) || runs[0] : runs[0];
-    const h = appGet(jar, base, `/api/pauser/history?runId=${encodeURIComponent(run.id)}`);
+    const h = appGet(`/api/pauser/history?runId=${encodeURIComponent(run.id)}`);
     const rows = h.decisions || [];
 
     if (has("--json")) {
@@ -296,8 +244,9 @@ function main() {
       })
     );
     const t = run.totals || {};
+    if (t.incompleteHistory) console.log(`Kept ${t.incompleteHistory} ads because their conversion history may be incomplete.`);
     if (t.sparedByGuardrail) {
-      console.log(`\n**${t.sparedByGuardrail} protected by guardrails** (ads with conversions, too new to judge, or the last ad in an ad set).`);
+      console.log(`\n**${t.sparedByGuardrail} protected by guardrails** (conversions, missing history, new ads or the last ad in a set).`);
     }
   } catch (e) {
     console.error(`Report failed: ${e.message}`);

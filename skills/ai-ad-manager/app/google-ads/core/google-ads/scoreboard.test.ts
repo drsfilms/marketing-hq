@@ -1,25 +1,25 @@
 import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
 import {
-  getWarehouseLagHours,
+  getReportsLagHours,
   resetCampaignStatsSyncedProbe,
 } from "./scoreboard";
 import { sampleClient } from "./test/fixtures";
-import { withWarehouseQuery } from "./warehouse";
+import { withReportsQuery } from "./reports";
 
 describe("loadCampaignStatsAsOf probe", () => {
   afterEach(() => {
     resetCampaignStatsSyncedProbe();
   });
 
-  it("does not re-probe _fivetran_synced after an unknown-column miss", async () => {
+  it("does not re-probe last_success after an unknown-column miss", async () => {
     const sqls: string[] = [];
-    await withWarehouseQuery(
+    await withReportsQuery(
       async (sql) => {
         sqls.push(sql);
-        if (sql.includes("_fivetran_synced")) {
+        if (sql.includes("last_success")) {
           throw new Error(
-            "Unknown expression identifier `_fivetran_synced`",
+            "Unknown expression identifier `last_success`",
           );
         }
         return {
@@ -28,15 +28,15 @@ describe("loadCampaignStatsAsOf probe", () => {
         };
       },
       async () => {
-        await getWarehouseLagHours(sampleClient());
-        await getWarehouseLagHours(sampleClient());
+        await getReportsLagHours(sampleClient());
+        await getReportsLagHours(sampleClient());
       },
     );
 
     assert.equal(
-      sqls.filter((sql) => sql.includes("_fivetran_synced")).length,
+      sqls.filter((sql) => sql.includes("last_success")).length,
       1,
     );
-    assert.equal(sqls.filter((sql) => !sql.includes("_fivetran_synced")).length, 2);
+    assert.equal(sqls.filter((sql) => !sql.includes("last_success")).length, 2);
   });
 });

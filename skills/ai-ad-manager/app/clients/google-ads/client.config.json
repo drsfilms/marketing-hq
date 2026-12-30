@@ -1,5 +1,5 @@
 {
-  "client_key": "your-company",
+  "client_key": "default",
   "display_name": "",
   "product_one_liner": "",
   "google_ads": {
@@ -35,7 +35,8 @@
   "agent": {
     "loop_owns_promotions": false,
     "max_writes_per_run": 20,
-    "max_api_operations_per_run": 200
+    "max_api_operations_per_run": 200,
+    "enabled": false
   },
   "safeguard": {
     "impressions_drop_pct": 0.5,
@@ -57,9 +58,6 @@
   "relevance": {
     "product_context": "",
     "min_confidence": 0.7
-  },
-  "metrics": {
-    "googleAdsSchema": ""
   },
   "digest": {
     "since": "",
@@ -89,7 +87,11 @@
     "group_writeoff_spend": 1500
   },
   "landing_pages": {
-    "allowed": []
+    "allowed": [],
+    "banned_paths": [],
+    "by_ad_group": {},
+    "segments": [],
+    "price_only_paths": []
   },
   "seed": {
     "max_keywords": 30,
@@ -101,14 +103,10 @@
     "target": ""
   },
   "protected_negatives": {
-    "_doc": "Testers campaign negatives the agent may NEVER remove (queries another campaign already owns).",
     "terms": []
   },
-  "adjust_other_campaigns": {
-    "_doc": "Campaigns other than Testers that an adjustment file (clients/google-ads/adjustments/*.json) may add keywords to, keyed by the name used in the file's \"campaign\" field: { \"<key>\": { \"id\": \"<campaign id>\", \"name\": \"<exact campaign name>\" } }. Empty = Testers only."
-  },
+  "adjust_other_campaigns": {},
   "setup": {
-    "_about": "Shared negative keyword lists the Setup tab checks for (names as they appear in Google Ads). recommended = should be attached to Testers; avoid = must not be (e.g. a list that blocks your own product terms).",
     "recommended_negative_lists": [],
     "avoid_negative_lists": []
   }

@@ -1,7 +1,7 @@
 import { asDateString, num } from "./dates";
 import type { CampaignRole, ClientConfig } from "./types";
-import { campaignId, campaignRole } from "./types";
-import { quoteNumericId, schemaFromClient, warehouseQuery } from "./warehouse";
+import { campaignId, campaignRole, wordKey } from "./types";
+import { quoteNumericId, schemaFromClient, reportsQuery } from "./reports";
 
 export type SearchTermRow = {
   term: string;
@@ -27,6 +27,7 @@ export async function listSearchTerms(
     conversions?: SearchTermConversions;
     minSpend?: number;
     limit?: number;
+    promotionTerm?: string;
   },
 ): Promise<SearchTermRow[]> {
   const schema = schemaFromClient(client);
@@ -36,59 +37,52 @@ export async function listSearchTerms(
   // An unconfigured role must not drop the campaign filter: that would
   // return ACCOUNT-WIDE terms, which the agent could mistake for Testing/Winners data. No id → no rows.
   if (!scopedId) return [];
-  const maxRes = await warehouseQuery(
-    `SELECT max(toDate(date)) AS max_d FROM ${schema}.search_term_keyword_stats`,
+  const maxRes = await reportsQuery(
+    `SELECT max(date)::text AS max_d FROM (SELECT complete_day+1 AS date FROM sync_state
+      JOIN ad_accounts USING(source,account) WHERE source='google' AND report='searchTermDays') days`,
   );
   const asOf = asDateString(maxRes.results[0]?.max_d);
   if (!asOf) return [];
 
-  const filters = [
-    `toDate(date) > toDate('${asOf}') - ${input.lookbackDays}`,
-    `toDate(date) <= toDate('${asOf}')`,
-  ];
-  {
-    filters.push(
-      `toString(campaign_id) = '${quoteNumericId(scopedId, "campaign id")}'`,
-    );
-  }
-
-  // ClickHouse treats `sum(conversions) AS conversions` as an aggregate in
-  // WHERE. Aggregate filters belong in HAVING — including minSpend, or LIMIT
-  // truncates before the spend floor is applied.
+  const params: unknown[] = [asOf,input.lookbackDays,quoteNumericId(scopedId,"campaign id")];
+  const filters = ["date > $1::date - $2::int","date <= $1::date","campaign_id = $3"];
+  const promotion = input.promotionTerm !== undefined;
   const having: string[] = [];
-  if (input.conversions === "converters") having.push("conversions > 0");
-  if (input.conversions === "zero") having.push("conversions = 0");
+  if (input.conversions === "converters") having.push("sum(conversions) > 0");
+  if (input.conversions === "zero") having.push("sum(conversions) = 0");
   if (
     typeof input.minSpend === "number" &&
     Number.isFinite(input.minSpend)
   ) {
-    having.push(`spend >= ${Number(input.minSpend)}`);
+    having.push("sum(cost_micros)/1e6 >= $4");
+    params.push(input.minSpend);
   }
 
+  if (promotion) filters.push(`search_words=$${params.push(wordKey(input.promotionTerm!))}`);
   const order =
     input.sort === "conversions"
       ? "conversions DESC, spend DESC"
       : input.sort === "cpa"
-        ? "if(conversions > 0, spend / conversions, 1e12) DESC"
+        ? "coalesce(sum(cost_micros)/1e6/nullif(sum(conversions),0),1e12) DESC"
         : "spend DESC";
 
   const limit = Math.min(Math.max(input.limit ?? 50, 1), 100);
   const havingSql = having.length > 0 ? `\n    HAVING ${having.join(" AND ")}` : "";
   const sql = `SELECT
-      search_term AS term,
-      toString(campaign_id) AS campaign_id,
-      toString(ad_group_id) AS ad_group_id,
+      ${promotion ? "search_words" : "search_term"} AS term,
+      campaign_id AS campaign_id,
+      ${promotion ? "(array_agg(ad_group_id ORDER BY conversions DESC,cost_micros DESC,ad_group_id))[1]" : "ad_group_id"} AS ad_group_id,
       sum(cost_micros)/1e6 AS spend,
       sum(clicks) AS clicks,
       sum(impressions) AS impressions,
       sum(conversions) AS conversions
-    FROM ${schema}.search_term_keyword_stats
+    FROM ${schema}.search_term_stats
     WHERE ${filters.join(" AND ")}
-    GROUP BY search_term, campaign_id, ad_group_id${havingSql}
+    GROUP BY 1, campaign_id${promotion ? "" : ", ad_group_id"}${havingSql}
     ORDER BY ${order}
-    LIMIT ${limit}`;
+    LIMIT $${params.push(limit)}`;
 
-  const result = await warehouseQuery(sql);
+  const result = await reportsQuery(sql,params);
   return result.results.map((row) => {
     const spend = num(row.spend);
     const conversions = num(row.conversions);

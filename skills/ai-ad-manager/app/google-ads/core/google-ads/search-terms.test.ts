@@ -2,14 +2,15 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { listSearchTerms } from "./search-terms";
 import { sampleClient } from "./test/fixtures";
-import { withWarehouseQuery } from "./warehouse";
+import { withReportsQuery } from "./reports";
 
 describe("listSearchTerms", () => {
   it("puts conversion and minSpend filters in HAVING, not WHERE", async () => {
     const sql: string[] = [];
-    await withWarehouseQuery(async (query) => {
+    await withReportsQuery(async (query,params) => {
+      if (query.includes("search_term AS term")) assert.deepEqual(params, ["2026-05-13",30,"1",25,50]);
       sql.push(query);
-      if (query.includes("max(toDate(date))")) {
+      if (query.includes("max(date)::text")) {
         return { columns: [], results: [{ max_d: "2026-05-13" }] };
       }
       return { columns: [], results: [] };
@@ -25,15 +26,16 @@ describe("listSearchTerms", () => {
 
     const hunt = sql.find((query) => query.includes("search_term AS term"));
     assert.ok(hunt);
-    assert.match(hunt, /HAVING conversions = 0 AND spend >= 25/);
-    assert.match(hunt, /toString\(campaign_id\) = '1'/);
+    assert.match(hunt, /HAVING sum\(conversions\) = 0 AND sum\(cost_micros\)\/1e6 >= \$4/);
+    assert.match(hunt, /campaign_id = \$3/);
   });
 
-  it("quotes a dashed campaign id", async () => {
+  it("binds a dashed campaign id as digits", async () => {
     const sql: string[] = [];
-    await withWarehouseQuery(async (query) => {
+    await withReportsQuery(async (query,params) => {
+      if (query.includes("search_term AS term")) assert.deepEqual(params, ["2026-05-13",7,"1234567890",50]);
       sql.push(query);
-      if (query.includes("max(toDate(date))")) {
+      if (query.includes("max(date)::text")) {
         return { columns: [], results: [{ max_d: "2026-05-13" }] };
       }
       return { columns: [], results: [] };
@@ -59,6 +61,6 @@ describe("listSearchTerms", () => {
 
     const hunt = sql.find((query) => query.includes("search_term AS term"));
     assert.ok(hunt);
-    assert.match(hunt, /toString\(campaign_id\) = '1234567890'/);
+    assert.match(hunt, /campaign_id = \$3/);
   });
 });

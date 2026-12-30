@@ -1,34 +1,29 @@
 "use strict";
 
 // One-time launch build for the Testers / Winners campaign pair.
-// Reads clients/google-ads/testers_build.json and turns it into ONE googleAds:mutate
+// Reads Settings under Testers build and turns it into ONE googleAds:mutate
 // batch: network + tracking + impression-share settings, budgets, the Placeholder
 // pause, shared negative lists, campaign negatives, keywords and 3 RSAs per
 // Testers ad group (A proven page + angle 1, B challenger page + angle 1,
 // C proven page + angle 2).
 //
 // Guard rails (this is a setup tool, not the daily agent):
-//  - touches ONLY the two campaign ids in client.config.json, and only ad groups
+//  - touches ONLY the two campaign ids in Settings, and only ad groups
 //    that belong to them (looked up live, by exact name);
 //  - refuses to APPLY unless both campaigns are PAUSED — nothing here can change
 //    live delivery — and unless both write locks are on (ACTUATOR_LIVE=true and
-//    writes.enabled in client.config.json, see src/gads_locks.js);
+//    writes.enabled in Settings, see src/gads_locks.js);
 //  - idempotent: existing keywords / ads (identical page + headlines + pins +
 //    descriptions) /
 //    negatives / list links are skipped, so a re-run only adds what is missing;
 //  - `validate` sends the identical batch with validateOnly=true and
 //    partialFailure=true, so Google reports every bad operation without writing.
 
-const fs = require("fs");
-const path = require("path");
 const google = require("./google");
 const gadsLocks = require("./gads_locks");
 
-const ROOT = path.join(__dirname, "..");
-const readJson = (p) => JSON.parse(fs.readFileSync(path.join(ROOT, p), "utf8"));
 
 async function adsPost(body) {
-  // google.post picks the transport (Graphed connection, or the service's own Google Ads keys).
   return google.post("googleAds:mutate", body);
 }
 
@@ -37,7 +32,7 @@ const norm = (s) => String(s || "").toLowerCase().replace(/\s+/g, " ").trim();
 async function liveState(ids) {
   const list = ids.join(",");
   const [camps, groups, kws, ads, negs, links, sets, agNegs] = await Promise.all([
-    google.search(`SELECT campaign.id, campaign.name, campaign.status, campaign.campaign_budget,
+    google.search(`SELECT campaign.id, campaign.name, campaign.status, campaign.campaign_budget, campaign_budget.explicitly_shared, campaign_budget.reference_count,
         campaign.ai_max_setting.enable_ai_max FROM campaign WHERE campaign.id IN (${list})`),
     google.search(`SELECT campaign.id, ad_group.id, ad_group.name, ad_group.status FROM ad_group
         WHERE campaign.id IN (${list}) AND ad_group.status != 'REMOVED'`),
@@ -62,11 +57,14 @@ async function liveState(ids) {
 }
 
 async function buildPlan() {
-  const cfg = readJson(process.env.GOOGLE_ADS_CONFIG_PATH || "clients/google-ads/client.config.json");
-  const build = readJson("clients/google-ads/testers_build.json");
+  const cfg = gadsLocks.clientConfig();
+  const build = require("./config_store").get("testers_build");
+  if (!build.campaigns) throw new Error("Set the two campaigns in Settings under Testers build");
+  if (build.campaigns.testing.daily_budget + build.campaigns.winners.daily_budget > cfg.budget.max_total_daily_budget)
+    throw new Error("The two budgets exceed the daily cap");
   const cid = google.customerId();
   const ids = { testing: cfg.campaigns.testing_campaign_id, winners: cfg.campaigns.winners_campaign_id };
-  if (!ids.testing || !ids.winners) throw new Error("Set both campaign ids in client.config.json first.");
+  if (!ids.testing || !ids.winners) throw new Error("Set both campaign ids in Settings first.");
   const st = await liveState([ids.testing, ids.winners]);
 
   const ops = [];
@@ -79,6 +77,11 @@ async function buildPlan() {
     const id = ids[role];
     const live = st.camps.find((r) => r.campaign.id === id);
     if (!live) { problems.push(`${role} campaign ${id} not found`); continue; }
+    if (!live.campaign.campaignBudget || live.campaignBudget?.explicitlyShared || Number(live.campaignBudget?.referenceCount)>1 ||
+        st.camps.some(c=>c!==live && c.campaign.campaignBudget===live.campaign.campaignBudget)) {
+      problems.push(role+" needs its own budget");
+      continue;
+    }
     const spec = build.campaigns[role];
     const tis = spec.target_impression_share;
     const mask = [
@@ -101,9 +104,9 @@ async function buildPlan() {
       update.aiMaxSetting = { enableAiMax: false };
       mask.push("ai_max_setting.enable_ai_max");
     }
-    add(`${live.campaign.name}: Search only, fixed tracking template, ${tis.location} ${tis.fraction * 100}% @ max $${tis.cpc_ceiling} CPC${update.aiMaxSetting ? ", AI Max OFF" : ""}`,
+    add(`${live.campaign.name}: Search only, fixed tracking template, ${tis.location} ${tis.fraction * 100}% @ max ${require("./config_store").moneyPrefix("google")}${tis.cpc_ceiling} CPC${update.aiMaxSetting ? ", AI Max OFF" : ""}`,
       { campaignOperation: { update, updateMask: mask.join(",") } });
-    add(`${live.campaign.name}: daily budget $${spec.daily_budget}`, {
+    add(`${live.campaign.name}: daily budget ${require("./config_store").moneyPrefix("google")}${spec.daily_budget}`, {
       campaignBudgetOperation: {
         update: { resourceName: live.campaign.campaignBudget, amountMicros: String(Math.round(spec.daily_budget * 1e6)) },
         updateMask: "amount_micros",
@@ -238,6 +241,7 @@ function partialErrors(json) {
 async function run(mode) {
   const plan = await buildPlan();
   const base = { summary: plan.summary, operations: plan.ops.length, problems: plan.problems, statuses: plan.statuses };
+  if (mode==="apply" && plan.problems.length) return {mode,...base,refused:plan.problems.join(". ")};
   if (mode === "plan" || plan.ops.length === 0) return { mode, ...base };
   if (mode === "apply") {
     const locked = gadsLocks.applyRefusal();

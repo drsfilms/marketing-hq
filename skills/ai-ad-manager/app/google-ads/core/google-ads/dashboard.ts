@@ -1,7 +1,7 @@
 import { adGroupWriteOffVerdict, adPauseVerdict, getAdTests } from "./adtests";
 import { createAdsClient } from "./client";
-import { loadClientConfig } from "./config";
-import { isWarehouseStale, WAREHOUSE_STALE_HOURS } from "./dates";
+import { dashboardConfig } from "./config";
+import { isReportsStale, REPORTS_STALE_HOURS } from "./dates";
 import { getServingHealth } from "./health";
 import { formatDroppedNameListNote } from "./name-list";
 import { campaignBreakdown, totalsForWindow } from "./overview";
@@ -9,7 +9,7 @@ import { getScoreboard } from "./scoreboard";
 import { getRun, listActions, listRuns } from "./store";
 import { parseStoredTrace } from "./trace";
 import { campaignId, writesEnabled } from "./types";
-import { warehouseConfigured } from "./warehouse";
+import { reportsConfigured } from "./reports";
 
 // Adaptation of the kit's Next.js page (packages/dashboard/app/
 // google-ads/page.tsx): the same data, returned as JSON for the ad manager's
@@ -17,18 +17,18 @@ import { warehouseConfigured } from "./warehouse";
 // tsx's tsImport so the web service reuses the agent's own code paths.
 
 export async function overviewData() {
-  const client = loadClientConfig();
-  const schema = client.metrics.googleAdsSchema.trim();
+  const client = dashboardConfig();
+  const schema = "google";
   let boardError: string | null = null;
   const board =
-    schema && warehouseConfigured()
+    schema && reportsConfigured()
       ? await getScoreboard(client, [7, 30], "campaign").catch((error: unknown) => {
-          boardError = error instanceof Error ? error.message : "warehouse error";
+          boardError = error instanceof Error ? error.message : "reports error";
           return null;
         })
       : null;
   const health = board ? await getServingHealth(client).catch(() => null) : null;
-  const lagHours = board?.warehouseLagHours ?? null;
+  const lagHours = board?.reportsLagHours ?? null;
 
   return {
     client: {
@@ -63,12 +63,12 @@ export async function overviewData() {
         ? formatDroppedNameListNote(client.nameListDrops)
         : null,
     },
-    warehouse: {
-      configured: warehouseConfigured(),
+    reports: {
+      configured: reportsConfigured(),
       asOfDate: board?.asOfDate ?? null,
       lagHours,
-      stale: isWarehouseStale(lagHours),
-      staleHours: WAREHOUSE_STALE_HOURS,
+      stale: isReportsStale(lagHours),
+      staleHours: REPORTS_STALE_HOURS,
       error: boardError,
     },
     d7: board ? totalsForWindow(board.rows, 7) : null,
@@ -80,7 +80,7 @@ export async function overviewData() {
 }
 
 export async function sessionsData(selectedId?: string) {
-  const client = loadClientConfig();
+  const client = dashboardConfig();
   const runs = await listRuns(client.client_key, 40);
   const runId = selectedId ?? runs[0]?.id;
   const selected = runId ? await getRun(runId, client.client_key) : undefined;
@@ -104,7 +104,7 @@ export async function sessionsData(selectedId?: string) {
 
 /** Ad / landing-page variant tests for the dashboard (Ads API, read-only). */
 export async function adTestsData() {
-  const client = loadClientConfig();
+  const client = dashboardConfig();
   const ads = await createAdsClient(client, 50);
   if (!ads) return { available: false, reason: "ads_credentials_missing", campaigns: [] };
   const out = [];

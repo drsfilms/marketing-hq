@@ -20,6 +20,14 @@
       "types": "./google.d.ts",
       "default": "./google.js"
     },
+    "./google-ads": {
+      "types": "./google-ads.d.ts",
+      "default": "./google-ads.js"
+    },
+    "./meta-ads": {
+      "types": "./meta-ads.d.ts",
+      "default": "./meta-ads.js"
+    },
     "./hubspot": {
       "types": "./hubspot.d.ts",
       "default": "./hubspot.js"

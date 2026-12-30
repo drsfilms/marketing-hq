@@ -1,17 +1,7 @@
 #!/usr/bin/env node
 "use strict";
 
-// stage-launch.js — LOCAL glue between the creative pipeline and the cloud app.
-//
-// The cloud service can't read files on your Mac, so this runs HERE: it takes
-// a finished ad (an ad build / resize output folder, or explicit PNG paths),
-// uploads the sizes to the project's OBJECT STORAGE (via a presigned PUT URL the
-// app hands back — no third-party host, no credentials on this machine), maps in
-// copy from /ad-copy, assembles a launch package carrying the durable storage
-// KEYS, and POSTs it to the private cloud app (via the Graphed auth cookie) as a
-// pending_approval launch. A person then reviews/edits/approves in the app — the
-// launch record stays the source of truth. (Replaces the old catbox upload.)
-//
+// Upload PNGs and stage a Meta ad for approval.
 // Usage:
 //   node bin/stage-launch.js --dir <ad-output-folder> --name <ad-name> \
 //        [--tsv <adcopy.tsv> | --copy <copy.json> | --headline .. --primary .. --description ..] \
@@ -24,16 +14,15 @@
 //            create the launch (still needs the app reachable to mint upload URLs).
 //
 // Copy precedence: explicit flags > --copy JSON > --tsv (matched by --name).
-// Defaults: link = brand.site, cta = brand.default_cta (clients/sources.json),
+// Defaults: link = brand.site, cta = brand.default_cta (Settings),
 //           description = the CTA (ruleset: description repeats the CTA).
 
 const fs = require("fs");
 const path = require("path");
-const { execFileSync } = require("child_process");
 
 const APP_URL = require("./_app").appUrl();
 const DEFAULT_LINK = require("./_app").brandSite();
-const DEFAULT_CTA = require("../src/sources").brand.default_cta || "Learn more";
+const DEFAULT_CTA = require("./_app").config().sources.brand.default_cta || "Learn more";
 
 // Target geometry per size (exact px the pipeline renders).
 const TARGET_DIMS = {
@@ -62,16 +51,14 @@ function die(msg) {
 }
 
 // --- image discovery ---------------------------------------------------------
-// Classify a PNG by aspect ratio (portrait=vertical, landscape=horizontal,
-// square=square) using macOS `sips`. Robust to naming differences between
-// common output layouts (all_sizes/<slug>_9x16_..png, 1080x1920/ad.png).
+// PNG stores the dimensions in the first chunk.
 function dims(file) {
   try {
-    const out = execFileSync("sips", ["-g", "pixelWidth", "-g", "pixelHeight", file], {
-      encoding: "utf8",
-    });
-    const w = Number((out.match(/pixelWidth:\s*(\d+)/) || [])[1]);
-    const h = Number((out.match(/pixelHeight:\s*(\d+)/) || [])[1]);
+    const header=Buffer.alloc(24);
+    const fd=fs.openSync(file,"r");
+    try { fs.readSync(fd,header,0,24,0); } finally { fs.closeSync(fd); }
+    if (header.toString("ascii",12,16)!=="IHDR") return null;
+    const w=header.readUInt32BE(16), h=header.readUInt32BE(20);
     return w && h ? { w, h } : null;
   } catch {
     return null;
@@ -173,39 +160,9 @@ function resolveCopy(args) {
   return copy;
 }
 
-// --- app session via Graphed auth cookie -------------------------------------
-// The cloud app is private (all routes 302 → the Graphed auth gateway). We hit
-// the service's short-lived launch_url once to set a session cookie, then reuse
-// that cookie jar for every authed request (upload-url mint + launch create).
-function graphedLaunchUrl() {
-  const json = execFileSync("graphed", ["services", "list", "--format", "json"], { encoding: "utf8" });
-  const svc = JSON.parse(json).services.find((s) => s.name === "web");
-  if (!svc || !svc.launch_url) throw new Error("could not resolve web service launch_url from `graphed services list`");
-  return svc.launch_url;
-}
-
-function newSession() {
-  const jar = require("./_app").cookieJar("stagelaunch");
-  execFileSync("curl", ["-sf", "-c", jar, "-L", graphedLaunchUrl(), "-o", "/dev/null"]);
-  return jar;
-}
-
-function appPost(jar, pathname, body) {
-  const out = execFileSync(
-    "curl",
-    ["-sf", "-b", jar, "-X", "POST", "-H", "Content-Type: application/json",
-     "-d", JSON.stringify(body), `${APP_URL}${pathname}`],
-    { encoding: "utf8" }
-  );
-  return JSON.parse(out);
-}
-
-// --- object storage upload ---------------------------------------------------
-// Ask the app for one presigned PUT URL per size, then PUT the bytes straight to
-// storage (the presigned URL is signed server-side; our machine never sees any
-// storage credential). Returns { size -> objectKey }.
-function uploadToStorage(jar, name, images, sizeKeys) {
-  const { uploads } = appPost(jar, "/api/creative/upload-url", {
+const {post:appPost}=require("./_app");
+function uploadToStorage(name, images, sizeKeys) {
+  const { uploads } = appPost("/api/creative/upload-url", {
     name,
     sizes: sizeKeys,
     contentType: "image/png",
@@ -216,9 +173,7 @@ function uploadToStorage(jar, name, images, sizeKeys) {
   const keys = {};
   uploads.forEach((u, i) => {
     const size = sizeKeys[i]; // server preserves order
-    // Content-Type MUST match what the URL was signed with (image/png).
-    execFileSync("curl", ["-sf", "-X", "PUT", "-H", "Content-Type: image/png",
-      "--upload-file", images[size], u.uploadUrl, "-o", "/dev/null"]);
+    require("./_app").upload(u.uploadUrl,images[size],"image/png");
     keys[size] = u.key;
   });
   return keys;
@@ -245,7 +200,7 @@ function main() {
   if (!copy.primaryText) die("no primary text (provide --primary, --copy JSON, or a matching --tsv row)");
 
   const link = typeof args.link === "string" ? args.link : DEFAULT_LINK;
-  if (!link) die("no --link given and clients/sources.json brand.site is empty");
+  if (!link) die("no --link given and Settings brand.site is empty");
 
   console.log(`\n▸ ${args.name}`);
   console.log(`  sizes:     ${sizeKeys.map((k) => `${k} (${path.basename(images[k])})`).join(", ")}`);
@@ -254,21 +209,12 @@ function main() {
   console.log(`  desc/cta:  ${copy.description} / ${copy.cta}`);
   console.log(`  link:      ${link}`);
 
-  // open one authed session (cookie) for both the upload URLs and the launch POST
-  let jar;
-  try {
-    jar = newSession();
-  } catch (e) {
-    die(`could not open an app session (gateway may be down): ${e.message}`);
-  }
-
   // upload images to object storage → durable keys
   console.log(`\n↑ uploading ${sizeKeys.length} image(s) to object storage…`);
   let keys;
   try {
-    keys = uploadToStorage(jar, args.name, images, sizeKeys);
+    keys = uploadToStorage(args.name, images, sizeKeys);
   } catch (e) {
-    try { fs.unlinkSync(jar); } catch {}
     die(`storage upload failed: ${e.message}`);
   }
   for (const k of sizeKeys) console.log(`  ${k}: ${keys[k]}`);
@@ -282,14 +228,13 @@ function main() {
     link,
     cta: copy.cta,
     // 3-size path when ≥2 sizes present; else single via imageKey. Keys are durable;
-    // the app mints fresh presigned URLs from them at push time.
+
     imageKeys: sizeKeys.length >= 2 ? keys : null,
     imageKey: sizeKeys.length >= 2 ? null : keys[sizeKeys[0]],
   };
   if (typeof args.adset === "string") pkg.adSetId = args.adset;
 
   if (args.print) {
-    try { fs.unlinkSync(jar); } catch {}
     console.log(`\n(--print) package (NOT posted):\n${JSON.stringify(pkg, null, 2)}`);
     return;
   }
@@ -297,15 +242,14 @@ function main() {
   console.log(`\n→ posting launch to ${APP_URL}/api/launch …`);
   let res;
   try {
-    res = appPost(jar, "/api/launch", pkg);
+    res = appPost("/api/launch", pkg);
   } catch (e) {
     die(`POST failed (app gateway may be down): ${e.message}\n  Re-run with --print to stage without posting.`);
   } finally {
-    try { fs.unlinkSync(jar); } catch {}
   }
   const id = res.launch && res.launch.id;
   console.log(`✓ launch #${id} created (status: ${res.launch && res.launch.status}, actuatorLive: ${res.actuatorLive})`);
-  console.log(`  review/approve: ${APP_URL}/approvals.html  (open via the app; approve to push a PAUSED ad)`);
+  console.log(`  review/approve: ${APP_URL}/approvals.html  (open via the app; approval can start spending)`);
 }
 
 main();

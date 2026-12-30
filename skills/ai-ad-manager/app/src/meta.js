@@ -1,62 +1,24 @@
 "use strict";
-
-// Meta Marketing/Graph API client. Two transports, chosen per call:
-//   connection — the Graphed Meta Ads connection (Settings → Connections, or META_CONNECTION_ID). Graphed
-//                holds the OAuth token; each call is a Graphed Tools run (src/graphed_conn.js, meta_conn.js).
-//   token      — META_ACCESS_TOKEN, sent as an Authorization: Bearer header (never in a URL).
-// A connection wins when one is set. New ads are copies of a template ad with the full creative as the
-// override (createCreativeAndAd), new images come in through image_url, and a UTM re-tag is a copy plus a
-// pause. The one write the connection cannot express is an ad set spend cap: that uses the token when it is
-// set and otherwise stops before any write with a clear message (meta_conn.ConnectorGap).
-
 const storage = require("./storage");
-const { safeFetchImage, checkUrl } = require("./safe_fetch");
-const conns = require("./graphed_conn");
-const metaConn = require("./meta_conn");
 
-const GRAPH_VERSION = process.env.META_API_VERSION || "v21.0";
-const GRAPH = `https://graph.facebook.com/${GRAPH_VERSION}`;
-// Per-call version override. Legacy creatives built in Ads Manager can carry
-// fields a newer API version refuses to re-create on copy (see the landmines in
-// the README), and an older version is sometimes the only way to move them
-// verbatim — so the copy path can pin its own version without moving the app's.
-const graphBase = (version) =>
-  version ? `https://graph.facebook.com/${version.startsWith("v") ? version : "v" + version}` : GRAPH;
-
-// Meta ad account IDs are addressed as `act_<digits>`. Accept the value with or
-// without the prefix (a stored value may be either) and normalize.
+const config = require("./config_store");
+const writes = require("./actions");
+const api = require("./platforms").meta;
+const GRAPH_VERSION = process.env.META_API_VERSION || "default";
+// Meta uses its own minor units. Never guess a spending limit.
+function minorUnit(currency=config.currency("meta")) {
+  if ("CLP COP CRC HUF IDR ISK JPY KRW PYG TWD VND".split(" ").includes(currency)) return 1;
+  if ("AED ARS AUD BDT BGN BOB BRL CAD CHF CNY CZK DKK EGP EUR GBP HKD ILS INR KES MOP MXN MYR NGN NOK NZD PEN PHP PKR PLN QAR RON RUB SAR SEK SGD THB TRY UAH USD UYU ZAR".split(" ").includes(currency)) return 100;
+  throw Error("Unsupported Meta currency. Check the account and sync first.");
+}
 function accountId() {
-  const raw = String(conns.current("meta").account || process.env.META_AD_ACCOUNT_ID || "").trim();
+  const raw = String(config.account("meta") || process.env.META_AD_ACCOUNT_ID || "").trim();
   if (!raw) return null;
   return raw.startsWith("act_") ? raw : `act_${raw}`;
 }
 
-function connectionId() {
-  return conns.current("meta").connectionId;
-}
-function hasToken() {
-  return Boolean(process.env.META_ACCESS_TOKEN);
-}
-// "connection" | "token" | null. Sync: graphed_conn.ensure() keeps the stored choice at most a minute old.
-function transport() {
-  if (connectionId()) return "connection";
-  if (hasToken()) return "token";
-  return null;
-}
-function configured() {
-  return Boolean(transport() && accountId());
-}
-
-// Meta's `error.message` is often a bare "Invalid parameter" while the real reason
-// sits in `error_user_msg` (e.g. subcode 1487809 = the ad set is at the 50-ad cap).
-// Surfacing the generic string sent a real, fixable cause to the launch history as
-// noise, so prefer the human message and keep the generic one as context.
-function metaErrMessage(error, fallback) {
-  if (!error) return fallback;
-  const human = error.error_user_msg || error.error_user_title;
-  if (!human) return error.message || fallback;
-  return error.message && !human.includes(error.message) ? `${human} (${error.message})` : human;
-}
+const transport = () => api.connected() ? "token" : null;
+const configured = () => Boolean(transport() && accountId());
 
 // Every Graph path this module builds starts with a numeric object id (or the
 // act_<digits> ad account), or is a bare "?ids=…" batch read. Refuse anything
@@ -74,19 +36,22 @@ function assertGraphPath(p) {
 
 async function graphGet(pathAndQuery) {
   assertGraphPath(pathAndQuery);
-  await conns.ensure();
-  if (connectionId()) return metaConn.get(pathAndQuery, connectionId());
-  const token = process.env.META_ACCESS_TOKEN;
-  const res = await fetch(`${GRAPH}/${pathAndQuery}`, {
-    headers: { Authorization: `Bearer ${token}` },
-  });
-  const body = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    const err = new Error(metaErrMessage(body?.error, res.statusText));
-    err.meta = body?.error || null;
-    throw err;
+  const [path, query] = pathAndQuery.split("?");
+  const params = Object.fromEntries(new URLSearchParams(query));
+  if (Object.keys(params).some(k => k.toLowerCase() === "access_token")) throw new Error("unsupported Graph param");
+  if (!path) {
+    const ids = params.ids.split(",");
+    if (!ids.every(require("./guards").isMetaId)) throw new Error("invalid ids");
+    return Object.fromEntries(await Promise.all(ids.map(async id => [id, await graphGet(id + "?fields=" + params.fields)])));
   }
-  return body;
+  if (path.split("/").length > 2) throw new Error("unsupported Graph path");
+  for (let n = 0; ; n++) {
+    try { return await api.get(path, params); }
+    catch (e) {
+      if (n >= 3 || ![1, 2, 341].includes(Number(e.code)) && !e.meta?.is_transient) throw e;
+      await new Promise(resolve => setTimeout(resolve, 1500 * 2 ** n));
+    }
+  }
 }
 
 // account_status: 1 = ACTIVE, 2 = DISABLED, 3 = UNSETTLED, 101 = PENDING_RISK_REVIEW, etc.
@@ -106,7 +71,6 @@ const ACCOUNT_STATUS = {
 // Read-only credential + reachability check. Returns a normalized status object;
 // never throws to the caller (errors are captured in the result).
 async function verify() {
-  await conns.ensure();
   const acct = accountId();
   if (!configured()) {
     const error = transport()
@@ -122,7 +86,7 @@ async function verify() {
       ok: true,
       configured: true,
       transport: transport(),
-      creativeWrites: transport() === "token" || hasToken() ? "token" : "unavailable",
+      creativeWrites: "token",
       account: {
         id: acct,
         name: a.name,
@@ -130,8 +94,8 @@ async function verify() {
         currency: a.currency,
         timezone: a.timezone_name,
         // amount_spent is returned as a string in the account currency's minor
-        // unit (cents). Surface as a major-unit number for display.
-        amountSpent: a.amount_spent != null ? Number(a.amount_spent) / 100 : null,
+        // unit. Surface as a major-unit number for display.
+        amountSpent: a.amount_spent != null ? Number(a.amount_spent) / minorUnit(a.currency) : null,
       },
     };
   } catch (err) {
@@ -140,18 +104,20 @@ async function verify() {
 }
 
 // Read-only: list ad sets so a launch can target an existing one (inheriting
-// its targeting + budget). Budgets come back as strings in minor units (cents).
+// its targeting + budget). Budgets come back as strings in minor units.
+const objects=(report,key,value)=>require("./sync").objects("meta",report,key,value);
+
 async function listAdSets() {
-  const acct = accountId();
-  const fields = "id,name,status,effective_status,daily_budget,lifetime_budget,campaign{id,name,objective}";
-  const body = await graphGet(`${acct}/adsets?fields=${fields}&limit=200`);
+  const [sets,campaigns]=await Promise.all([objects("adSets"),objects("campaigns")]);
+  const byId=new Map(campaigns.map(c=>[c.id,c]));
+  const body={data:sets.map(a=>({...a,campaign:byId.get(a.campaign_id)}))};
   return (body.data || []).map((a) => ({
     id: a.id,
     name: a.name,
     status: a.status,
     effectiveStatus: a.effective_status,
-    dailyBudget: a.daily_budget != null ? Number(a.daily_budget) / 100 : null,
-    lifetimeBudget: a.lifetime_budget != null ? Number(a.lifetime_budget) / 100 : null,
+    dailyBudget: a.daily_budget != null ? Number(a.daily_budget) / minorUnit() : null,
+    lifetimeBudget: a.lifetime_budget != null ? Number(a.lifetime_budget) / minorUnit() : null,
     campaign: a.campaign
       ? { id: a.campaign.id, name: a.campaign.name, objective: a.campaign.objective }
       : null,
@@ -168,18 +134,15 @@ async function listAdSets() {
 // units (cents) → major. A campaign with no daily/lifetime budget is ABO (budget
 // lives on its ad sets).
 async function listCampaigns() {
-  const acct = accountId();
-  const fields =
-    "id,name,objective,status,effective_status,daily_budget,lifetime_budget,buying_type,special_ad_categories";
-  const body = await graphGet(`${acct}/campaigns?fields=${fields}&limit=200`);
+  const body={data:await objects("campaigns")};
   return (body.data || []).map((c) => ({
     id: c.id,
     name: c.name,
     objective: c.objective || null,
     status: c.status,
     effectiveStatus: c.effective_status,
-    dailyBudget: c.daily_budget != null ? Number(c.daily_budget) / 100 : null,
-    lifetimeBudget: c.lifetime_budget != null ? Number(c.lifetime_budget) / 100 : null,
+    dailyBudget: c.daily_budget != null ? Number(c.daily_budget) / minorUnit() : null,
+    lifetimeBudget: c.lifetime_budget != null ? Number(c.lifetime_budget) / minorUnit() : null,
     budgetLevel:
       c.daily_budget != null || c.lifetime_budget != null ? "campaign (CBO)" : "ad set (ABO)",
     buyingType: c.buying_type || null,
@@ -190,16 +153,14 @@ async function listCampaigns() {
 // The ad sets that make up a campaign (with budgets) — the source structure a
 // clone mirrors, and the basis for "which ad set's audience/settings to copy".
 async function listAdSetsInCampaign(campaignId) {
-  const fields =
-    "id,name,status,effective_status,daily_budget,lifetime_budget,optimization_goal,billing_event";
-  const body = await graphGet(`${campaignId}/adsets?fields=${fields}&limit=200`);
+  const body={data:await objects("adSets","campaign_id",campaignId)};
   return (body.data || []).map((a) => ({
     id: a.id,
     name: a.name,
     status: a.status,
     effectiveStatus: a.effective_status,
-    dailyBudget: a.daily_budget != null ? Number(a.daily_budget) / 100 : null,
-    lifetimeBudget: a.lifetime_budget != null ? Number(a.lifetime_budget) / 100 : null,
+    dailyBudget: a.daily_budget != null ? Number(a.daily_budget) / minorUnit() : null,
+    lifetimeBudget: a.lifetime_budget != null ? Number(a.lifetime_budget) / minorUnit() : null,
     optimizationGoal: a.optimization_goal || null,
     billingEvent: a.billing_event || null,
   }));
@@ -209,10 +170,9 @@ async function listAdSetsInCampaign(campaignId) {
 // checkbox list for "which ads to duplicate into the new campaign". De-duped by
 // creative so the same creative running across several ad sets shows once per ad.
 async function listAdsInCampaign(campaignId) {
-  const fields =
-    "id,name,status,effective_status,adset{id,name}," +
-    "creative{id,thumbnail_url,image_url,object_story_spec{link_data{message,name,picture}}}";
-  const body = await graphGet(`${campaignId}/ads?fields=${fields}&limit=200`);
+  const [ads,sets]=await Promise.all([objects("ads","campaign_id",campaignId),objects("adSets","campaign_id",campaignId)]);
+  const byId=new Map(sets.map(a=>[a.id,a]));
+  const body={data:ads.map(a=>({...a,adset:byId.get(a.adset_id)}))};
   return (body.data || []).map((ad) => {
     const c = ad.creative || {};
     const ld = c.object_story_spec?.link_data || {};
@@ -232,11 +192,11 @@ async function listAdsInCampaign(campaignId) {
 
 // The ads inside a single ad set — the checkbox list for "which ads to bring
 // along" when duplicating THIS ad set (the clone source).
-async function listAdsInAdSet(adSetId) {
+async function listAdsInAdSet(adSetId, checkLive=false) {
   const fields =
     "id,name,status,effective_status," +
     "creative{id,thumbnail_url,image_url,object_story_spec{link_data{message,name,picture}}}";
-  const body = await graphGet(`${adSetId}/ads?fields=${fields}&limit=200`);
+  const body = {data:checkLive ? await api.all(adSetId+"/ads",{fields,limit:200}) : await objects("ads","adset_id",adSetId)};
   return (body.data || []).map((ad) => {
     const c = ad.creative || {};
     const ld = c.object_story_spec?.link_data || {};
@@ -327,31 +287,23 @@ async function listSavedAudiences() {
 // immediately. Flip to "PAUSED" here to restore the two-gate behavior.
 const LAUNCH_AD_STATUS = "ACTIVE";
 
-function live() {
-  return process.env.ACTUATOR_LIVE === "true";
-}
+const live = () => writes.live("manual");
 
-async function graphPost(path, body, { version } = {}) {
+async function graphPost(path, body, { version, scope = "manual" } = {}) {
   assertGraphPath(path);
   if (version && !/^v?\d{1,3}\.\d{1,2}$/.test(String(version))) throw new Error(`bad Graph API version ${version}`);
-  await conns.ensure();
-  // The connection carries every write its tools can express; the rest use the token when there is one.
-  if (connectionId() && (metaConn.supportsPost(path, body) || !hasToken())) {
-    return metaConn.post(path, body, connectionId(), { accountId: accountId() });
-  }
-  const token = process.env.META_ACCESS_TOKEN;
-  const res = await fetch(`${graphBase(version)}/${path}`, {
-    method: "POST",
-    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-    body: JSON.stringify(body),
+  if (version && "v" + version.replace(/^v/, "") !== GRAPH_VERSION) throw new Error("Use META_API_VERSION for the whole app");
+  if (path.startsWith("act_") && path.split("/")[0] !== accountId()) throw new Error("Meta account changed");
+  return writes.send("meta", accountId(), scope, path, body, async () => {
+    const result = await api.post(path, body);
+    if (path.endsWith("/adimages") && !Object.values(result.images||{}).some(i=>i.hash)
+        || /^\d+$/.test(path) && result.success !== true && !result.id
+        || /\/(adcreatives|ads|advideos)$/.test(path) && !result.id ||
+        path.endsWith("/copies") && !(result.id || result.copied_ad_id || result.copied_adset_id || result.copied_ad_set_id || result.ad_object_ids?.length)) {
+      throw Object.assign(new Error("Meta returned no id"), { sent: null });
+    }
+    return result;
   });
-  const json = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    const err = new Error(metaErrMessage(json?.error, res.statusText));
-    err.meta = json?.error || null;
-    throw err;
-  }
-  return json;
 }
 
 // Resolve the Facebook Page a new ad should use. Preference order:
@@ -427,7 +379,7 @@ function resolveCta(cta) {
 
 // --- UTM convention (see docs/utm_naming_convention.md) ----------------------
 // utm_campaign carries the AD SET — the level that actually holds the audience —
-// not the campaign group. The slug comes from clients/utm_registry.json keyed on AD SET
+// not the campaign group. The slug comes from Settings under UTM registry keyed on AD SET
 // ID, and is never derived from a name at runtime nor inherited from sibling ads.
 //
 //   utm_source   = meta-ads       (constant)
@@ -450,7 +402,6 @@ function resolveCta(cta) {
 // matching dropdown option fragments reporting, which is why new slugs are a
 // deliberate two-step.
 // Emitted via Meta's url_tags so link_data.link stays the clean landing page.
-const UTM_REGISTRY = require("../clients/utm_registry.json");
 
 function slug(s) {
   return String(s || "").trim().toLowerCase().replace(/\s+/g, "-").replace(/[^a-z0-9-]/g, "").replace(/-+/g, "-").replace(/^-|-$/g, "");
@@ -463,7 +414,7 @@ function buildUtm({ source, medium, campaign, content }) {
 function utmRegistryEntry(adSetId) {
   const key = String(adSetId == null ? "" : adSetId).trim();
   if (!key) return null;
-  return UTM_REGISTRY.adSets[key] || null;
+  return config.get("utm_registry").adSets[key] || null;
 }
 // Resolve the url_tags for an ad landing in `adSetId`. Throws on an unregistered
 // ad set so the slug stays a decision rather than a derivation.
@@ -471,12 +422,12 @@ function utmTagsForAdSet(adSetId, adName) {
   const entry = utmRegistryEntry(adSetId);
   if (!entry || !entry.slug) {
     throw new Error(
-      `Ad set ${adSetId} has no utm_campaign slug in clients/utm_registry.json — refusing to launch an ` +
+      `Ad set ${adSetId} has no utm_campaign slug in Settings under UTM registry — refusing to launch an ` +
         `unattributable ad. Add an entry (slug + group), create the matching CRM dropdown option if ` +
         `utm_campaign feeds one, then retry. See docs/utm_naming_convention.md.`
     );
   }
-  const { source, medium } = UTM_REGISTRY.constants;
+  const { source, medium } = config.get("utm_registry").constants;
   return {
     tags: buildUtm({ source, medium, campaign: entry.slug, content: slug(adName) }),
     slug: entry.slug,
@@ -496,7 +447,7 @@ async function assertUtmRegistryCurrent(adSetId) {
     throw new Error(
       `Ad set ${adSetId} is now named "${name}", but its utm_campaign slug "${entry.slug}" was assigned ` +
         `when it was "${entry.name}". Confirm the slug still fits (and exists in your CRM dropdown, if any), ` +
-        `update the entry in clients/utm_registry.json, then retry.`
+        `update the entry in Settings under UTM registry, then retry.`
     );
   }
 }
@@ -585,7 +536,7 @@ async function adSetContext(adSetId) {
         `start_time,end_time,targeting,promoted_object,campaign{name,objective,daily_budget,lifetime_budget}`
     );
     const t = a.targeting || {};
-    const money = (v) => (v != null ? Number(v) / 100 : null);
+    const money = (v) => (v != null ? Number(v) / minorUnit() : null);
     const auds = [
       ...(t.custom_audiences || []).map((x) => ({ id: x.id, name: x.name || x.id, type: "included" })),
       ...(t.excluded_custom_audiences || []).map((x) => ({ id: x.id, name: x.name || x.id, type: "excluded" })),
@@ -648,27 +599,8 @@ async function instagramInfo(adSetId) {
   return { pageId, fromPage, fromAccount, resolved };
 }
 
-// Upload an image (by URL) to the ad account and return its image_hash.
-// image_hash is required for asset_feed_spec (3-size placement customization).
-// `fromStorage` = a presigned URL this app just minted for its own object store;
-// any other URL came from a launch package (legacy imageUrl / images) and is
-// fetched through safe_fetch (public hosts only, redirects re-checked, 15 MB cap).
-async function uploadImageHash(url, { fromStorage = false, pageId = null } = {}) {
-  await conns.ensure();
-  if (transport() === "connection") {
-    // The connection cannot take bytes: Meta downloads the URL itself (a presigned storage URL, or a public
-    // package URL checked the same way safe_fetch checks it) and keeps the image in the ad account.
-    if (!fromStorage) assertPublicImageUrl(url);
-    return metaConn.importImage(url, { accountId: accountId(), pageId: pageId || (await accountPageId()) }, connectionId());
-  }
-  let bytes;
-  if (fromStorage) {
-    const resp = await fetch(url);
-    if (!resp.ok) throw new Error(`image fetch failed (${resp.status}) from object storage`);
-    bytes = Buffer.from(await resp.arrayBuffer());
-  } else {
-    bytes = (await safeFetchImage(url, { maxBytes: 15 * 1024 * 1024 })).body;
-  }
+async function uploadImageHash(key) {
+  const bytes = await storage.getObjectBuffer(key);
   const b64 = bytes.toString("base64");
   const out = await graphPost(`${accountId()}/adimages`, { bytes: b64 });
   const first = out.images && Object.values(out.images)[0];
@@ -676,82 +608,7 @@ async function uploadImageHash(url, { fromStorage = false, pageId = null } = {})
   return first.hash;
 }
 
-function assertPublicImageUrl(url) {
-  try {
-    checkUrl(url);
-  } catch (e) {
-    throw new Error(`image URL refused: ${e.message}`);
-  }
-}
-
-async function accountPageId() {
-  if (process.env.META_PAGE_ID) return process.env.META_PAGE_ID;
-  try {
-    const body = await graphGet(`${accountId()}?fields=promote_pages{id,name}`);
-    return body?.promote_pages?.data?.[0]?.id || null;
-  } catch {
-    return null;
-  }
-}
-
-// --- New creative + ad, on either transport ---------------------------------------------------------
-// Token: POST /adcreatives then POST /ads, as before. Connection: copy a template ad with the whole creative
-// as the override (meta_conn.createAdByCopy), which reads the result back and deletes it if it differs.
-// The template is an ad of the same format (placement images or not, video or not), from the destination ad
-// set first, then the ad account; META_TEMPLATE_AD_ID pins one.
-function creativeFormat(c) {
-  const afs = (c && c.asset_feed_spec) || {};
-  const oss = (c && c.object_story_spec) || {};
-  return {
-    multi: Boolean(c && c.asset_feed_spec),
-    video: Boolean((afs.videos || []).length || oss.video_data || (c && c.video_id) || (afs.ad_formats || []).some((f) => /VIDEO|AUTOMATIC/.test(f))),
-  };
-}
-
-async function templateAdFor(adSetId, spec) {
-  if (process.env.META_TEMPLATE_AD_ID) return process.env.META_TEMPLATE_AD_ID;
-  const want = creativeFormat(spec);
-  const fields = "id,creative{asset_feed_spec{videos,ad_formats},object_story_spec{video_data{video_id}},video_id}";
-  let any = null;
-  for (const where of [adSetId, accountId()].filter(Boolean)) {
-    let rows = [];
-    try {
-      rows = (await graphGet(`${where}/ads?fields=${fields}&limit=50`)).data || [];
-    } catch {
-      continue;
-    }
-    const match = rows.find((r) => {
-      const f = creativeFormat(r.creative || {});
-      return f.multi === want.multi && f.video === want.video;
-    });
-    if (match) return match.id;
-    // A placement (asset feed) spec cannot go onto a plain link ad: Meta keeps the template's text or refuses the copy.
-    any = any || rows.find((r) => !want.multi || creativeFormat(r.creative || {}).multi)?.id;
-  }
-  if (any) return any;
-  throw new Error(
-    "No ad to copy from: the Graphed Meta Ads connection builds new ads by copying an existing one. " +
-      (want.multi
-        ? "Create one ad with different images per placement in this ad account by hand (paused is fine), or set META_TEMPLATE_AD_ID."
-        : "Create one ad in this ad account by hand (any, paused is fine), or set META_TEMPLATE_AD_ID.")
-  );
-}
-
 async function createCreativeAndAd({ acct, spec, adSetId, name, status, version }) {
-  await conns.ensure();
-  if (transport() === "connection") {
-    const templateAdId = await templateAdFor(adSetId, spec);
-    let creative = spec;
-    // Meta refuses a copy whose link_data names a picture URL; import the image and send its hash.
-    const ld = spec.object_story_spec?.link_data;
-    if (ld?.picture && !ld.image_hash) {
-      const { picture, ...rest } = ld;
-      const image_hash = await uploadImageHash(picture, { pageId: spec.object_story_spec.page_id });
-      creative = { ...spec, object_story_spec: { ...spec.object_story_spec, link_data: { ...rest, image_hash } } };
-    }
-    const r = await metaConn.createAdByCopy({ templateAdId, adSetId, name, status, creative }, connectionId());
-    return { creativeId: r.creativeId, adId: r.adId, templateAdId, via: "connection" };
-  }
   const creative = await graphPost(`${acct}/adcreatives`, spec, { version });
   const ad = await graphPost(`${acct}/ads`, { name, adset_id: adSetId, creative: { creative_id: creative.id }, status }, { version });
   return { creativeId: creative.id, adId: ad.id, via: "token" };
@@ -782,48 +639,22 @@ function rulesetIntent() {
 // Resolve creative images to what the payload needs, from either object-storage
 // KEYS (the new path) or raw URLs (legacy/external).
 //
-// Storage keys are durable; presigned URLs expire in ≤1h. So when a launch
-// carries keys we mint a FRESH presigned GET here — at push time, not stage time —
 // and upload the bytes straight to /adimages for a permanent image_hash. That way
 // Meta never depends on the expiring URL: the hash outlives it.
 //   pkg.imageKeys = { square, vertical, horizontal }  → 3-size, storage-backed
 //   pkg.imageKey  = "creatives/…png"                  → single, storage-backed
 //   pkg.images / pkg.imageUrl                         → legacy raw-URL path
-// In dry-run we DON'T upload or presign — placeholders keep the payload reviewable.
 async function resolveImages(pkg, isLive, { pageId = null } = {}) {
-  const keyImgs = pkg.imageKeys && typeof pkg.imageKeys === "object" ? pkg.imageKeys : null;
-  const urlImgs = pkg.images && typeof pkg.images === "object" ? pkg.images : null;
-  const keySizeKeys = keyImgs ? ["square", "vertical", "horizontal"].filter((k) => keyImgs[k]) : [];
-  const urlSizeKeys = urlImgs ? ["square", "vertical", "horizontal"].filter((k) => urlImgs[k]) : [];
-
-  // 3-size (multi) path — prefer storage keys when present.
-  if (keySizeKeys.length >= 2 || urlSizeKeys.length >= 2) {
-    const useKeys = keySizeKeys.length >= 2;
-    const sizeKeys = useKeys ? keySizeKeys : urlSizeKeys;
+  const keys = pkg.imageKeys || {};
+  const sizeKeys = ["square","vertical","horizontal"].filter(size=>keys[size]);
+  if (sizeKeys.length > 1) {
     const hashes = {};
-    for (const k of sizeKeys) {
-      if (!isLive) { hashes[k] = `<image_hash:${k}>`; continue; }
-      const url = useKeys ? await storage.presignGet(keyImgs[k]) : urlImgs[k];
-      hashes[k] = await uploadImageHash(url, { fromStorage: useKeys, pageId });
-    }
-    return { mode: "multi", sizeKeys, hashes };
+    for (const size of sizeKeys) hashes[size] = isLive ? await uploadImageHash(keys[size]) : `<image_hash:${size}>`;
+    return {mode:"multi",sizeKeys,hashes};
   }
-
-  // Single image, storage-backed → upload to a durable hash (URL would expire).
-  // A creative carrying only ONE size in imageKeys counts as single: square-only is
-  // normal in the library (the 9:16 / 1.91:1 resizes are optional). Before this it
-  // fell past the >=2 multi path straight to "none", and the push died with
-  // "No creative image provided" even though a real image was stored.
-  const singleKey = pkg.imageKey || (keySizeKeys.length === 1 ? keyImgs[keySizeKeys[0]] : null);
-  if (singleKey) {
-    if (!isLive) return { mode: "single", imageHash: "<image_hash:single>" };
-    const url = await storage.presignGet(singleKey);
-    return { mode: "single", imageHash: await uploadImageHash(url, { fromStorage: true, pageId }) };
-  }
-  // Single image, legacy raw URL → keep the proven picture-URL path.
-  const singleUrl = pkg.imageUrl || (urlSizeKeys.length === 1 ? urlImgs[urlSizeKeys[0]] : null);
-  if (singleUrl) return { mode: "single", pictureUrl: singleUrl };
-  return { mode: "none" };
+  const key = pkg.imageKey || keys[sizeKeys[0]];
+  if (!key) return {mode:"none"};
+  return {mode:"single",imageHash:isLive ? await uploadImageHash(key) : "<image_hash:single>"};
 }
 
 // --- 3-size placement asset customization ------------------------------------
@@ -1111,13 +942,14 @@ function buildCreativeSpec(pkg, ctx, images) {
 // Create an ad in an existing ad set and ship it at LAUNCH_AD_STATUS (ACTIVE by
 // default — dashboard approval is the single gate). Two-step: adcreative -> ad.
 // Returns { dryRun, adId, creativeId, payloads, appliedRules, intent }.
-async function createAd(pkg) {
+async function createAd(pkg,saveVideos) {
   const acct = accountId();
   const isLive = live();
   const pageId = await pageIdForAdSet(pkg.adSetId);
   // Resolve UTMs BEFORE any other work: an unregistered ad set is a hard fail,
   // and failing on a local registry lookup is cheaper than failing after reads.
   const utm = utmTagsForAdSet(pkg.adSetId, pkg.name);
+  if (pkg.urlTags && pkg.urlTags[pkg.adSetId]!==utm.tags) throw Error("UTM settings changed. Stage the ad again.");
   await assertUtmRegistryCurrent(pkg.adSetId);
   const [igActor, campaignName, adCount] = await Promise.all([
     igActorForAdSet(pkg.adSetId, pageId),
@@ -1139,19 +971,12 @@ async function createAd(pkg) {
   }
   const effectivePageId = pageId || "<page_id:unresolved>";
   if (pkg.mediaType === "video") {
-    return createVideoAd(pkg, { acct, isLive, pageId: effectivePageId, igActor, campaignName, urlTags, utm, adCount });
+    return createVideoAd(pkg, { saveVideos, acct, isLive, pageId: effectivePageId, igActor, campaignName, urlTags, utm, adCount });
   }
   let images = await resolveImages(pkg, isLive, { pageId });
   if (images.mode === "none") {
     throw new Error("No creative image provided (need imageKey/imageKeys from storage, or legacy imageUrl/images.{square,vertical,horizontal}).");
   }
-  // Through the connection a new ad is a copy of a multi-size ad, and Meta only takes new text and images
-  // in a copy as a labeled asset feed with placement rules. A single image fills both the feed and the tall slots.
-  if (images.mode === "single" && transport() === "connection") {
-    const hash = images.imageHash || (isLive ? await uploadImageHash(images.pictureUrl, { pageId }) : "<image_hash:single>");
-    images = { mode: "multi", sizeKeys: ["square", "vertical"], hashes: { square: hash, vertical: hash } };
-  }
-
   // 3-size path needs the ad set's real placements to build coverage-complete
   // customization rules. Reading targeting is cheap; only fetch it when needed.
   let placements = null;
@@ -1217,7 +1042,7 @@ async function createAd(pkg) {
     creativeId: made.creativeId,
     adId: made.adId,
     payloads: { creative: creativeSpec, ad: adPayloadFor(made.creativeId) },
-    appliedRules: { ...appliedRules, transport: made.via, ...(made.templateAdId ? { copiedFrom: made.templateAdId } : {}) },
+    appliedRules: { ...appliedRules, transport: made.via },
     intent,
   };
 }
@@ -1232,7 +1057,6 @@ async function createAd(pkg) {
 //
 // Videos reach Meta at STAGE time (prepareVideos), not on approve: a 4K master takes
 // minutes to process, and approve is a synchronous click. Meta fetches the file from a
-// presigned storage URL itself, so the bytes never pass through this service.
 
 const VIDEO_SIZES = ["square", "vertical", "horizontal"];
 
@@ -1312,14 +1136,17 @@ async function videoStatus(id) {
 
 // Send every staged size to Meta that isn't there yet; return the full
 // { size: {id, state, progress, thumbnailUrl} } map for the launch package.
-async function prepareVideos(pkg) {
+async function prepareVideos(pkg,save=async()=>{}) {
   const sizes = videoSizeKeys(pkg);
   if (!sizes.length) throw new Error("launch has no videoKeys");
-  const out = { ...(pkg.metaVideos || {}) };
+  const out = {};
   for (const k of sizes) {
-    if (!out[k] || !out[k].id) {
-      const url = await storage.presignGet(pkg.videoKeys[k], 3600);
-      out[k] = { id: await uploadVideo(url, `${pkg.name} ${k}`) };
+    const old = pkg.metaVideos?.[k];
+    if (old?.key===pkg.videoKeys[k] && old.id && old.state!=="error") out[k]=old;
+    else {
+      if (!live()) throw new Error("Video upload locked");
+      out[k] = { key:pkg.videoKeys[k], id:await storage.shared(pkg.videoKeys[k],url => uploadVideo(url, `${pkg.name} ${k}`)) };
+      await save({...pkg.metaVideos,...out});
     }
     out[k] = { ...out[k], ...(await videoStatus(out[k].id)) };
   }
@@ -1419,18 +1246,19 @@ function buildVideoCreativeSpec(pkg, ctx, videos, rules) {
 // Resolve the staged Meta videos for a push. Uploads anything prepareVideos missed
 // and waits briefly for processing; a video still processing after that fails the
 // push with a plain message rather than a raw Graph error.
-async function readyVideos(pkg, isLive) {
+async function readyVideos(pkg, isLive, save) {
   const sizes = videoSizeKeys(pkg);
   if (!sizes.length) throw new Error("No videos on this launch (videoKeys is empty).");
   if (!isLive) {
     return Object.fromEntries(sizes.map((k) => [k, { id: `<video_id:${k}>`, thumbnailUrl: `<thumbnail:${k}>` }]));
   }
-  let videos = await prepareVideos(pkg);
+  let videos = await prepareVideos(pkg,save);
   for (let i = 0; i < 9 && sizes.some((k) => videos[k].state !== "ready"); i++) {
     if (sizes.some((k) => videos[k].state === "error")) break;
     await new Promise((r) => setTimeout(r, 10000));
     for (const k of sizes) videos[k] = { ...videos[k], ...(await videoStatus(videos[k].id)) };
   }
+  if (save) await save(videos);
   const bad = sizes.filter((k) => videos[k].state !== "ready");
   if (bad.length) {
     throw new Error(
@@ -1445,7 +1273,7 @@ async function createVideoAd(pkg, ctx) {
   if (ctx.isLive && !ctx.igActor && sizes.length > 1) {
     throw new Error("Multi-size video ads need an Instagram identity — set META_IG_ACTOR_ID.");
   }
-  const videos = await readyVideos(pkg, ctx.isLive);
+  const videos = await readyVideos(pkg, ctx.isLive, ctx.saveVideos);
   const rules = sizes.length > 1 ? await videoPlacementRules(pkg.adSetId, sizes) : [];
   const creativeSpec = buildVideoCreativeSpec(pkg, ctx, videos, rules);
   const adPayloadFor = (creativeId) => ({
@@ -1474,7 +1302,7 @@ async function createVideoAd(pkg, ctx) {
     creativeId: made.creativeId,
     adId: made.adId,
     payloads: { creative: creativeSpec, ad: adPayloadFor(made.creativeId) },
-    appliedRules: { ...appliedRules, transport: made.via, ...(made.templateAdId ? { copiedFrom: made.templateAdId } : {}) },
+    appliedRules: { ...appliedRules, transport: made.via },
   };
 }
 
@@ -1550,18 +1378,7 @@ async function retagAd(adId) {
     }
     spec.creative_sourcing_spec = css;
   }
-  if (!live()) return { adId, dryRun: true, before, after: utm.slug, mode, dropped, spec, ...(transport() === "connection" ? { replacesAd: true } : {}) };
-  if (transport() === "connection") {
-    // The connection cannot swap an ad's creative, so the fixed ad is a copy of this one with the new
-    // creative, in the same ad set and status, and the old ad is paused. Its stats stay on the old ad.
-    const { status: oldStatus, name: oldName } = await graphGet(`${adId}?fields=status,name`);
-    const r = await metaConn.createAdByCopy(
-      { templateAdId: adId, adSetId, name: oldName || raw.name, status: oldStatus === "ACTIVE" ? "ACTIVE" : "PAUSED", creative: spec },
-      connectionId()
-    );
-    if (oldStatus === "ACTIVE") await graphPost(adId, { status: "PAUSED" });
-    return { adId, newAdId: r.adId, replacedAd: true, before, after: utm.slug, oldCreativeId: raw.creative.id, newCreativeId: r.creativeId, mode, dropped };
-  }
+  if (!live()) return { adId, dryRun: true, before, after: utm.slug, mode, dropped, spec };
   const creative = await graphPost(`${accountId()}/adcreatives`, spec);
   await graphPost(adId, { creative: { creative_id: creative.id } });
   return { adId, before, after: utm.slug, oldCreativeId: raw.creative.id, newCreativeId: creative.id, mode, dropped };
@@ -1583,8 +1400,15 @@ async function retagAd(adId) {
 // is a bigger commitment than one creative and must be inspected before it spends.
 function spendPatch(pkg) {
   const p = {};
-  if (pkg.dailySpendCap) p.daily_spend_cap = Math.round(Number(pkg.dailySpendCap) * 100);
-  if (pkg.dailyMinSpend) p.daily_min_spend_target = Math.round(Number(pkg.dailyMinSpend) * 100);
+  for (const [field,key] of [["dailySpendCap","daily_spend_cap"],["dailyMinSpend","daily_min_spend_target"]]) {
+    if (pkg[field]==null) continue;
+    if (!["string","number"].includes(typeof pkg[field]) || !/^\d+(\.\d+)?$/.test(String(pkg[field])))
+      throw Error("Enter a positive amount in the account currency");
+    const amount=Number(pkg[field])*minorUnit(pkg.currency);
+    if (!Number.isSafeInteger(Math.round(amount)) || Math.round(amount)<=0 || Math.abs(amount-Math.round(amount))>1e-6)
+      throw Error("Enter a positive amount in the account currency");
+    p[key]=Math.round(amount);
+  }
   return p;
 }
 
@@ -1816,7 +1640,7 @@ async function copyAdViaRebuild(sourceAdId, destAdSetId, { version } = {}) {
 }
 
 function metaErrInfo(e) {
-  const m = e.meta || {};
+  const m = e.meta || { code: Number(e.code), error_subcode: e.subcode };
   return {
     error: e.message,
     code: m.code ?? null,
@@ -1828,16 +1652,16 @@ function metaErrInfo(e) {
 }
 
 async function copyAdsIntoAdSet(adIds, destAdSetId, { attempts = 3, version, rescueLegacy = true } = {}) {
-  const createdAdIds = [];
+  const copies = [];
   const adErrors = [];
   const rebuilt = [];
   for (const id of adIds) {
     let last = null;
     for (let attempt = 1; attempt <= attempts; attempt++) {
       try {
-        const r = await graphPost(`${id}/copies`, { adset_id: destAdSetId, status_option: "PAUSED" }, { version });
+        const r = await writes.track({targetId:String(id)},()=>graphPost(`${id}/copies`, { adset_id: destAdSetId, status_option: "PAUSED" }, { version }));
         const cid = r.copied_ad_id || r.id || (Array.isArray(r.ad_object_ids) && r.ad_object_ids[0]);
-        if (cid) createdAdIds.push(cid);
+        if (cid) copies.push({sourceAdId:id,adId:cid});
         last = null;
         break;
       } catch (e) {
@@ -1847,16 +1671,16 @@ async function copyAdsIntoAdSet(adIds, destAdSetId, { attempts = 3, version, res
           `[clone] ad ${id} → ${destAdSetId} attempt ${attempt}/${attempts} failed:`,
           JSON.stringify(info)
         );
-        if (!info.transient || attempt === attempts) break;
+        if (e.sent !== false || !info.transient || attempt === attempts) break;
         await new Promise((r) => setTimeout(r, 1500 * attempt));
       }
     }
     // Meta refused to re-create a deprecated creative field: rebuild it clean
     // rather than leaving the ad behind. Any other error is a real failure.
-    if (last && rescueLegacy && LEGACY_CREATIVE_SUBCODES.has(metaErrInfo(last).subcode)) {
+    if (last?.sent === false && rescueLegacy && (LEGACY_CREATIVE_SUBCODES.has(metaErrInfo(last).subcode) || /deprecated creative|creative field.*no longer supported/i.test(last.message))) {
       try {
-        const r = await copyAdViaRebuild(id, destAdSetId, { version });
-        createdAdIds.push(r.adId);
+        const r = await writes.track({targetId:String(id)},()=>copyAdViaRebuild(id, destAdSetId, { version }));
+        copies.push({sourceAdId:id,adId:r.adId});
         rebuilt.push({ sourceAdId: id, ...r, because: metaErrInfo(last).userTitle });
         console.error(`[clone] ad ${id} rescued via ${r.mode}: new ad ${r.adId}, dropped ${JSON.stringify(r.droppedFields)}, diffs ${JSON.stringify(r.diffs)}`);
         last = null;
@@ -1865,17 +1689,59 @@ async function copyAdsIntoAdSet(adIds, destAdSetId, { attempts = 3, version, res
         last = e2;
       }
     }
-    if (last) adErrors.push({ sourceAdId: id, ...metaErrInfo(last) });
+    if (last) adErrors.push({ unknown:last.sent===null, sourceAdId: id, ...metaErrInfo(last) });
+    if (last?.sent===null) break;
   }
   if (adErrors.length) {
     console.error(`[clone] ${adErrors.length}/${adIds.length} ad copies failed into ${destAdSetId}`);
   }
-  return { createdAdIds, adErrors, rebuilt: rebuilt.length ? rebuilt : undefined };
+  return { copies,createdAdIds:copies.map(c=>c.adId), adErrors, rebuilt: rebuilt.length ? rebuilt : undefined };
+}
+
+function setupPatch(pkg) {
+  const {targeting}=normalizePositionsForWrite(pkg.sourceTargeting);
+  return {
+    name:pkg.newName, status:"PAUSED", ...spendPatch(pkg),
+    targeting:{
+      ...targeting,
+      custom_audiences:pkg.includeAudiences.map(a=>({id:a.id})),
+      excluded_custom_audiences:(pkg.excludeAudiences || []).map(a=>({id:a.id})),
+      targeting_automation:{...targeting.targeting_automation,advantage_audience:0},
+    },
+  };
+}
+
+async function checkCopiedSet(launch,id) {
+  const p=launch.package;
+  if (!require("./guards").isMetaId(id) || (typeof id==="number" && !Number.isSafeInteger(id)))
+    throw Error("Enter the exact copied ad set id");
+  if (BigInt(id)===BigInt(p.sourceAdSetId)) throw Error("That is the source ad set. Enter the copy's id.");
+  let set;
+  try {
+    // Ads also have campaign_id, created_time and account_id. Only ad sets have targeting.
+    set=await graphGet(id+"?fields=campaign_id,created_time,account_id,targeting");
+  } catch {
+    throw Error("Could not read the copy from Meta. Check the ad set id and access.");
+  }
+  if (!set?.campaign_id || !set.targeting || typeof set.targeting!=="object" || set.adset_id)
+    throw Error("Meta did not confirm that this id belongs to an ad set");
+  if (p.account!==accountId() || "act_"+set.account_id!==p.account)
+    throw Error("The ad set must belong to the selected account used for this launch");
+  if (p.targetCampaignId && String(set.campaign_id)!==String(p.targetCampaignId))
+    throw Error("The ad set is outside the destination campaign");
+  const created=Date.parse(set.created_time);
+  if (!Number.isFinite(created)) throw Error("Meta did not return a valid creation time for this ad set");
+  if (created<new Date(launch.created_at).getTime()-60000) throw Error("The ad set is older than this launch");
+}
+
+async function setupAdSet(id,patch) {
+  if (!patch || !id) throw Error("Missing ad set or approved setup");
+  return writes.track({targetId:"setup"},()=>graphPost(String(id),patch));
 }
 
 async function duplicateAdSet(pkg, opts = {}) {
-  // forceDryRun lets the UI preview the exact tree (using live READS of the
-  // source targeting) WITHOUT any write, even when the actuator is armed live.
+  // Preview the approved setup. During delivery the caller saves the copy id
+  // before applying this patch or sending any ads.
   const isLive = live() && !opts.forceDryRun;
   const sourceId = pkg.sourceAdSetId;
   if (!sourceId) throw new Error("clone needs a sourceAdSetId");
@@ -1887,18 +1753,12 @@ async function duplicateAdSet(pkg, opts = {}) {
 
   // Build the swapped targeting off the source's real targeting so geo, placements,
   // age/gender, locales, etc. carry over unchanged and only the audiences swap.
-  const rawSrcTargeting = await rawTargeting(sourceId);
+  const rawSrcTargeting = pkg.sourceTargeting || await rawTargeting(sourceId);
+  if (isLive && pkg.sourceTargeting && !require("node:util").isDeepStrictEqual(rawSrcTargeting,await rawTargeting(sourceId)))
+    throw Error("Source targeting changed. Stage the clone again.");
   // Placement lists Meta hands back can be invalid to write back verbatim — patch
   // in any missing companion positions before we PATCH (see normalizePositionsForWrite).
   const { targeting: srcTargeting, added: placementFixes } = normalizePositionsForWrite(rawSrcTargeting);
-  const newTargeting = {
-    ...srcTargeting,
-    custom_audiences: include.map((a) => ({ id: a.id })),
-    excluded_custom_audiences: exclude.map((a) => ({ id: a.id })),
-    // GUARD: never let Meta expand the audience beyond what was chosen.
-    targeting_automation: { ...(srcTargeting.targeting_automation || {}), advantage_audience: 0 },
-  };
-
   // PRE-FLIGHT: make the SOURCE's placement list writable before copying, or
   // /copies is rejected before anything exists (subcode 2490392).
   // Placements only — the source keeps its own audiences, budget, automation.
@@ -1908,7 +1768,8 @@ async function duplicateAdSet(pkg, opts = {}) {
 
   const copyBody = { deep_copy: false, status_option: "PAUSED" };
   if (pkg.targetCampaignId) copyBody.campaign_id = pkg.targetCampaignId;
-  const patchBody = { name: pkg.newName, targeting: newTargeting, status: "PAUSED", ...spendPatch(pkg) };
+  const patchBody = pkg.setupPatch;
+  if (!patchBody) throw Error("Missing approved setup");
 
   const appliedRules = {
     op: "clone_adset",
@@ -1918,9 +1779,9 @@ async function duplicateAdSet(pkg, opts = {}) {
     include: include.map((a) => a.name || a.id),
     exclude: exclude.length ? exclude.map((a) => a.name || a.id) : ["(none)"],
     budget: pkg.dailySpendCap
-      ? `$${pkg.dailySpendCap}/day spend cap`
+      ? `${pkg.currency} ${pkg.dailySpendCap}/day spend cap`
       : pkg.dailyMinSpend
-        ? `$${pkg.dailyMinSpend}/day min`
+        ? `${pkg.currency} ${pkg.dailyMinSpend}/day min`
         : "campaign budget (CBO) — inherited",
     adsToCopy: adIds.length,
     advantageAudience: "OFF (forced)",
@@ -1941,12 +1802,6 @@ async function duplicateAdSet(pkg, opts = {}) {
     return { dryRun: true, plan: appliedRules, payloads, appliedRules };
   }
 
-  // Every write below must be one the transport can carry, checked before the first one lands: a clone
-  // that stops halfway leaves a real paused ad set behind.
-  if (transport() === "connection" && !hasToken() && !metaConn.supportsPost(`${sourceId}`, patchBody)) {
-    throw new metaConn.ConnectorGap("Setting an ad set spend cap on a clone");
-  }
-
   // 0) pre-flight: make the source's placement list writable (else step 1 fails)
   if (sourcePatchBody) {
     try {
@@ -1964,56 +1819,37 @@ async function duplicateAdSet(pkg, opts = {}) {
     (Array.isArray(copied.ad_object_ids) && copied.ad_object_ids[0]);
   if (!newAdSetId) throw new Error(`ad set copy returned no id: ${JSON.stringify(copied)}`);
 
-  // 2) rename + swap audiences + guard + optional spend cap.
-  // Step 1 already created a real (PAUSED, unnamed-copy) ad set on Meta, so a
-  // failure here would otherwise leave an invisible orphan: carry the id out on
-  // the error so the launch records it and the operator knows what to clean up.
-  try {
-    await graphPost(`${newAdSetId}`, patchBody);
-  } catch (e) {
-    e.newAdSetId = newAdSetId;
-    e.message = `${e.message} — the copied ad set ${newAdSetId} EXISTS (paused, still named "<source> - Copy", audiences NOT swapped): finish it by hand or delete it before retrying`;
-    throw e;
-  }
-
-  // 3) copy the checked ads into the new ad set (each lands PAUSED)
-  const { createdAdIds, adErrors, rebuilt } = await copyAdsIntoAdSet(adIds, newAdSetId);
-
   return {
-    dryRun: false,
-    adId: newAdSetId, // stored as the launch's external_id (the new ad set)
-    adSetId: newAdSetId,
-    createdAdIds,
-    adErrors: adErrors.length ? adErrors : undefined,
-    rebuilt,
-    plan: appliedRules,
-    payloads: { ...payloads, patchAdSet: { edge: newAdSetId, body: patchBody } },
-    appliedRules: { ...appliedRules, newAdSetId, createdAds: createdAdIds.length },
+    dryRun:false, adId:newAdSetId, adSetId:newAdSetId, plan:appliedRules,
+    payloads:{...payloads,patchAdSet:{edge:newAdSetId,body:patchBody}},
+    appliedRules:{...appliedRules,newAdSetId},
   };
 }
 
 // Finish a clone that landed the ad set but not all of its ads. Re-copies only
 // the package ads that AREN'T already in the destination (matched on the source
 // ad's name, since Meta appends " - Copy" to copies) so it's safe to run twice.
-async function copyMissingAds(adIds, destAdSetId, { version, limit } = {}) {
+async function copyMissingAds(adIds, destAdSetId, { version, limit, heldIds=[] } = {}) {
   const [dest, sources] = await Promise.all([
-    listAdsInAdSet(destAdSetId),
+    listAdsInAdSet(destAdSetId,true),
     Promise.all(adIds.map((id) => adCreativeShape(id).catch(() => ({ adId: id, name: null })))),
   ]);
-  const present = new Set(
-    dest.map((a) => String(a.name || "").replace(/\s+-\s+Copy(\s+\d+)?$/i, "").trim())
-  );
+  const used = new Set(heldIds.map(String));
   const already = [];
   const todo = [];
   for (const s of sources) {
     const base = String(s.name || "").trim();
-    if (base && present.has(base)) already.push({ sourceAdId: s.adId, name: s.name });
-    else todo.push(s.adId);
+    const match = base && dest.find(a=>a.id && !used.has(String(a.id)) &&
+      String(a.name || "").replace(/\s+-\s+Copy(\s+\d+)?$/i, "").trim()===base);
+    if (match) {
+      used.add(String(match.id));
+      already.push({sourceAdId:s.adId,adId:match.id,name:s.name});
+    } else todo.push(s.adId);
   }
   // `limit` exists to prove a repair on one ad before committing the whole batch.
   const batch = limit ? todo.slice(0, Number(limit)) : todo;
   if (!live()) return { dryRun: true, destAdSetId, wouldCopy: batch, alreadyPresent: already };
-  const { createdAdIds, adErrors, rebuilt } = await copyAdsIntoAdSet(batch, destAdSetId, { version });
+  const { copies, createdAdIds, adErrors, rebuilt } = await copyAdsIntoAdSet(batch, destAdSetId, { version });
   return {
     dryRun: false,
     destAdSetId,
@@ -2022,6 +1858,7 @@ async function copyMissingAds(adIds, destAdSetId, { version, limit } = {}) {
     attempted: batch.length,
     remaining: todo.length - batch.length,
     alreadyPresent: already.map((a) => a.name),
+    copies:[...already,...copies],
     createdAdIds,
     adErrors: adErrors.length ? adErrors : undefined,
   };
@@ -2030,10 +1867,10 @@ async function copyMissingAds(adIds, destAdSetId, { version, limit } = {}) {
 // --- Manage a launched ad -----------------------------------------------------
 // In-place status change (pause/resume). Ad status IS mutable on Meta (unlike the
 // creative text). Guarded by ACTUATOR_LIVE; dry-run returns the intended payload.
-async function setAdStatus(adId, status) {
+async function setAdStatus(adId, status, scope = "manual") {
   const s = String(status).toUpperCase() === "ACTIVE" ? "ACTIVE" : "PAUSED";
-  if (!live()) return { dryRun: true, adId, wouldSet: s };
-  await graphPost(`${adId}`, { status: s });
+  if (!writes.live(scope)) return { dryRun: true, adId, wouldSet: s, payload:{status:s} };
+  await graphPost(`${adId}`, { status: s }, { scope });
   return { dryRun: false, adId, status: s };
 }
 
@@ -2067,34 +1904,12 @@ function adsManagerLink(adId) {
   return `https://adsmanager.facebook.com/adsmanager/manage/ads?act=${acct}&selected_ad_ids=${adId}`;
 }
 
-// Daily account- or campaign-level insights for a date window, straight from the
-// Graph API. The dashboard normally reads the warehouse; this exists so it can fill
-// days the warehouse Meta source failed to sync (a source can stop syncing while
-// still reporting "ready"). Follows `after` cursors rather than `paging.next`, which
-// would carry no token since we authenticate by header.
-async function insightsDaily({ since, until, level = "account" }) {
-  const fields = level === "campaign"
-    ? "campaign_name,spend,impressions,inline_link_clicks,reach,actions"
-    : "spend,impressions,inline_link_clicks,reach,actions";
-  const base = `${accountId()}/insights?level=${level}&time_increment=1&limit=500` +
-    `&fields=${fields}&time_range=${encodeURIComponent(JSON.stringify({ since, until }))}`;
-  const rows = [];
-  let after = null;
-  for (let page = 0; page < 20; page++) {
-    const body = await graphGet(base + (after ? `&after=${encodeURIComponent(after)}` : ""));
-    rows.push(...(body.data || []));
-    after = body.paging?.next ? body.paging?.cursors?.after : null;
-    if (!after) break;
-  }
-  return rows;
-}
 
 module.exports = {
   transport,
-  connectionId,
+  graphGet,
   verify,
   configured,
-  insightsDaily,
   accountId,
   setAdStatus,
   archivePausedAd,
@@ -2107,7 +1922,7 @@ module.exports = {
   listAdsInAdSet,
   listCustomAudiences,
   listSavedAudiences,
-  duplicateAdSet,
+  duplicateAdSet, setupPatch, checkCopiedSet, setupAdSet, copyAdsIntoAdSet,
   pagesInfo,
   instagramInfo,
   placementPlan,
@@ -2123,12 +1938,12 @@ module.exports = {
   prepareVideos,
   previewVideoAd,
   retagAd,
-  templateAdFor,
+  uploadImageHash,
   createCreativeAndAd,
   buildCreativeSpec,
   // Exported so the retrofit/audit tooling can resolve the expected tags for an
   // ad set without going through a launch.
-  utmTagsForAdSet,
+  minorUnit,rawTargeting,spendPatch,utmTagsForAdSet,
   utmRegistryEntry,
   LAUNCH_AD_STATUS,
 };

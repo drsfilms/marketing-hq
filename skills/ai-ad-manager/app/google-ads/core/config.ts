@@ -2,7 +2,6 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { z } from "zod";
 
-// Shim for the google-ads kit, which expects the Graphed scaffold's
 // packages/core/src/config.ts. This app is not a scaffold project, so the
 // two helpers the kit uses live here.
 

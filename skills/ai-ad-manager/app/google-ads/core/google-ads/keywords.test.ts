@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { listKeywords } from "./keywords";
 import { sampleClient } from "./test/fixtures";
-import { withWarehouseQuery } from "./warehouse";
+import { withReportsQuery } from "./reports";
 
 describe("listKeywords", () => {
   it("filters REMOVED campaign negatives in the Ads fallback", async () => {
@@ -14,7 +14,7 @@ describe("listKeywords", () => {
       },
     };
 
-    await withWarehouseQuery(async (query) => {
+    await withReportsQuery(async (query) => {
       if (query.includes("campaign_criterion_history")) {
         return { columns: [], results: [], missingTable: true };
       }
@@ -33,7 +33,7 @@ describe("listKeywords", () => {
       },
     };
 
-    await withWarehouseQuery(
+    await withReportsQuery(
       async () => ({ columns: [], results: [] }),
       () => listKeywords(sampleClient(), "testing", "negatives", ads),
     );
