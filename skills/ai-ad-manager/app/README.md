@@ -53,15 +53,22 @@ settings. `PUT /api/config/:name` merges objects and replaces arrays. It rejects
 `clients/` supply defaults only. A server refreshes within a minute. Jobs refresh at startup. Advanced settings include
 the [UTM registry](docs/utm_naming_convention.md), Google setup plans, dated adjustments, campaign rules and copy.
 
+Set a mapping entry to `null` to remove it. Registered UTM slugs stay fixed. A bad stored setting keeps the last
+valid value, or the template at first boot. Settings and the JSON API show a warning. Writes stay locked until
+the setting is fixed. The health check works without refreshing settings.
+
 The six-hour sync also updates the PMax and video asset reports. Search jobs skip these reports.
 The first ad sync covers 90 days by default. Set `sources.meta.launch_date` to start Meta reports on the launch
 day, up to 37 months ago. The API also accepts `sources.launch_date`. Moving the date earlier fills missing
 days at the next sync. Account settings shows the first covered day, including days without impressions.
 The app reads ad reports in periods of up to 14 days. Subsequent syncs read 14 days of
 impression share and 30 days of reports that include conversions. HubSpot gets a full read daily and a 15-minute overlap on incremental reads.
-Each ad report period is replaced in a transaction. Removed rows drop out of that period. Current objects keep a history of changes to watched settings.
+Each ad report period is replaced in a transaction. Removed rows drop out of that period. Meta also imports archived
+campaigns and ads. It keeps earlier spend when the campaign, ad set or ad leaves the live inventory. Current objects keep a history of changes to watched settings.
 An error marks that report stale while the rest continue. A day follows the ad account's time zone. Year-to-date and
-lifetime numbers only cover imported history. Reach sums daily campaign reach and can count the same person more than
+longer ranges start at the first covered day if it falls inside the range. Spend, deals and revenue use that same
+start. HubSpot uses `amount_in_home_currency` before `amount`. The qualification date defaults to
+`hs_v2_date_entered_qualifiedtobuy`. A missing field shows as “not set”. Reach sums daily campaign reach and can count the same person more than
 once. Use accounts in the same currency for comparisons. The app does no currency conversion.
 
 | Job | America/New_York | Work |
@@ -70,6 +77,20 @@ once. Use accounts in the same currency for comparisons. The app does no currenc
 | `pause-sweep` | 09:00 | Sync Meta, check active ads and record decisions. |
 | `gads-core-daily` | 09:00 | Sync, check selected campaigns and propose exact negatives. Missing CRM data blocks proposals. |
 | `google-ads-daily` | 10:00 | Skip unless `client.agent.enabled` is on. Sync Google Ads before running. |
+
+## Launch review
+
+Stage a package with `POST /api/launch`. Reddit changes sent to `POST /api/reddit/call` also go to Approvals.
+Use a path under the selected Reddit account or an object the app can verify belongs to it. Reads run directly.
+
+Save edits and check the complete package before approving. The card sends `{"hash":"…"}` to
+`POST /api/launch/:id/approve`. A changed package needs another review. The app copies remote images at staging,
+checks file hashes and reuses a Meta video id only for the same key. Google clones use the staged source copy,
+pins and keyword status. Pause and Resume also control a cloned group or ad set.
+
+Reject only a pending launch. Delete only an unsent one. Retry creates a new card for a failed or rejected launch
+without a created object. A revision pauses each old ad after its replacement succeeds. Check the result and history
+for failed pauses or partial copies. Stage a new clone to change its copy.
 
 ## Write switches
 
@@ -89,7 +110,9 @@ landing pages, headlines, descriptions and total daily budget cap before enablin
 
 The app blocks writes when required reports are missing, failed or older than 12 hours. It records the action before
 sending. A lost answer blocks more writes to the account. Check the platform, including the object id, status and time.
-In Account settings mark the action applied or failed only after confirming the result. This only updates the record.
+In Account settings mark the action applied or failed only after confirming the result. Enter the ad id if known.
+This updates the linked launch without sending again. An interrupted push or core apply becomes unknown once its
+lease expires.
 The next sync, status check or send marks an interrupted send unknown once its lease is free. Jobs have no automatic retries. `/health` shows the locks and
 `/api/busy` reports work in progress.
 
@@ -98,9 +121,15 @@ and the last active ad in each set. It skips ads created before the first covere
 date. Moving the launch date later changes the spend window but keeps known conversions protected.
 It checks dead clicks, low click-through rate in both windows, spend without a
 conversion across the same concept, and crowding. Quality decisions get the pause allowance first. A live pause checks
-the current ad status again.
+the current ad status again. The selected conversion must appear in imported history. The engine records its decision
+before sending. Resume uses the manual switch even when automatic pauses are off. A preview leaves the pause open.
 
 ## Google Ads changes
+
+Only a person can edit blocked promotion terms in Settings. A Winners group must be enabled and meet the minimum
+spend with zero conversions or a CPA above the demotion threshold. Undo uses the saved status. Setup and the agent
+refuse shared budgets. Enter limits in the account currency. Meta uses its minor unit and refuses spend limits
+for unsupported currencies.
 
 Review budget increases and requests to remove negatives the agent cannot trace to this app in Changes.
 Approval checks serving health again. A failed approval stays pending. For 30 days after a rejection or undo,
@@ -111,7 +140,7 @@ that the live amounts still match the change and that the restored amounts fit t
 
 The agent totals spend and conversions for a search term across Testing before promoting it. A negative must leave
 enabled target keywords alone. It needs zero conversions and the configured waste spend, or a spike. For a spike,
-yesterday must exceed twice the prior seven-day average, with a positive average and at least the larger of $10
+yesterday must exceed twice the prior seven-day average, with a positive average and at least the larger of 10 account currency units
 and half the waste limit.
 
 ## Cost and files
@@ -119,12 +148,15 @@ and half the waste limit.
 The shared client uses backup models. The agent stops at the first answer without tools or after 24 steps.
 Allow $2 per agent run, $0.60 per HTML edit and $1 per image edit. Google Keyword Planner runs first for free.
 A DataForSEO fallback has a $0.10 limit per lookup. `DAILY_LIMIT_USD` defaults to $5 across a rolling 24 hours.
+The HTML editor replaces embedded image data with placeholders for the model and restores the bytes after editing.
+A search string must match exactly once. The app reserves up to three attempts per model using one token per three
+characters and a fixed image allowance. It checks the remaining budget again before each backup model.
 The app reserves the run limit and records costs in `paid_runs`. Token costs are estimates. The shared client
 counts lost requests. The app estimates answers without usage and keeps the reservation for an interrupted run. A last answer
 can cross a limit. These limits exclude ad spend, hosting and database charges.
 
-Upload bytes to `PUT /api/uploads/<key>` under `creatives/` or `references/`. For large files send `?op=start`, then
+Use a new key for every upload. Upload bytes to `PUT /api/uploads/<key>` under `creatives/` or `references/`. For large files send `?op=start`, then
 `?op=part&id=…&n=1` and subsequent parts, then `?op=join&id=…` with the JSON list in `parts`. Use 16 MiB parts.
 The media route `/api/storage/image?key=…` accepts ranges. Meta video uploads and image edits use temporary shared
 links. The shared client's link creation copies the object into memory and has a 1 GB workspace limit. Explicit
-share links for external previews may last seven days. Keep them private.
+share links for external previews may last seven days. An edit leaves an existing shared link in place. Keep them private.

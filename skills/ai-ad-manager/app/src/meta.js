@@ -1,10 +1,16 @@
 "use strict";
 const storage = require("./storage");
-const { safeFetchImage } = require("./safe_fetch");
+
 const config = require("./config_store");
 const writes = require("./actions");
 const api = require("./platforms").meta;
 const GRAPH_VERSION = process.env.META_API_VERSION || "default";
+// Meta uses its own minor units. Never guess a spending limit.
+function minorUnit(currency=config.currency("meta")) {
+  if ("CLP COP CRC HUF IDR ISK JPY KRW PYG TWD VND".split(" ").includes(currency)) return 1;
+  if ("AED ARS AUD BDT BGN BOB BRL CAD CHF CNY CZK DKK EGP EUR GBP HKD ILS INR KES MOP MXN MYR NGN NOK NZD PEN PHP PKR PLN QAR RON RUB SAR SEK SGD THB TRY UAH USD UYU ZAR".split(" ").includes(currency)) return 100;
+  throw Error("Unsupported Meta currency. Check the account and sync first.");
+}
 function accountId() {
   const raw = String(config.account("meta") || process.env.META_AD_ACCOUNT_ID || "").trim();
   if (!raw) return null;
@@ -88,8 +94,8 @@ async function verify() {
         currency: a.currency,
         timezone: a.timezone_name,
         // amount_spent is returned as a string in the account currency's minor
-        // unit (cents). Surface as a major-unit number for display.
-        amountSpent: a.amount_spent != null ? Number(a.amount_spent) / 100 : null,
+        // unit. Surface as a major-unit number for display.
+        amountSpent: a.amount_spent != null ? Number(a.amount_spent) / minorUnit(a.currency) : null,
       },
     };
   } catch (err) {
@@ -98,7 +104,7 @@ async function verify() {
 }
 
 // Read-only: list ad sets so a launch can target an existing one (inheriting
-// its targeting + budget). Budgets come back as strings in minor units (cents).
+// its targeting + budget). Budgets come back as strings in minor units.
 const objects=(report,key,value)=>require("./sync").objects("meta",report,key,value);
 
 async function listAdSets() {
@@ -110,8 +116,8 @@ async function listAdSets() {
     name: a.name,
     status: a.status,
     effectiveStatus: a.effective_status,
-    dailyBudget: a.daily_budget != null ? Number(a.daily_budget) / 100 : null,
-    lifetimeBudget: a.lifetime_budget != null ? Number(a.lifetime_budget) / 100 : null,
+    dailyBudget: a.daily_budget != null ? Number(a.daily_budget) / minorUnit() : null,
+    lifetimeBudget: a.lifetime_budget != null ? Number(a.lifetime_budget) / minorUnit() : null,
     campaign: a.campaign
       ? { id: a.campaign.id, name: a.campaign.name, objective: a.campaign.objective }
       : null,
@@ -135,8 +141,8 @@ async function listCampaigns() {
     objective: c.objective || null,
     status: c.status,
     effectiveStatus: c.effective_status,
-    dailyBudget: c.daily_budget != null ? Number(c.daily_budget) / 100 : null,
-    lifetimeBudget: c.lifetime_budget != null ? Number(c.lifetime_budget) / 100 : null,
+    dailyBudget: c.daily_budget != null ? Number(c.daily_budget) / minorUnit() : null,
+    lifetimeBudget: c.lifetime_budget != null ? Number(c.lifetime_budget) / minorUnit() : null,
     budgetLevel:
       c.daily_budget != null || c.lifetime_budget != null ? "campaign (CBO)" : "ad set (ABO)",
     buyingType: c.buying_type || null,
@@ -153,8 +159,8 @@ async function listAdSetsInCampaign(campaignId) {
     name: a.name,
     status: a.status,
     effectiveStatus: a.effective_status,
-    dailyBudget: a.daily_budget != null ? Number(a.daily_budget) / 100 : null,
-    lifetimeBudget: a.lifetime_budget != null ? Number(a.lifetime_budget) / 100 : null,
+    dailyBudget: a.daily_budget != null ? Number(a.daily_budget) / minorUnit() : null,
+    lifetimeBudget: a.lifetime_budget != null ? Number(a.lifetime_budget) / minorUnit() : null,
     optimizationGoal: a.optimization_goal || null,
     billingEvent: a.billing_event || null,
   }));
@@ -530,7 +536,7 @@ async function adSetContext(adSetId) {
         `start_time,end_time,targeting,promoted_object,campaign{name,objective,daily_budget,lifetime_budget}`
     );
     const t = a.targeting || {};
-    const money = (v) => (v != null ? Number(v) / 100 : null);
+    const money = (v) => (v != null ? Number(v) / minorUnit() : null);
     const auds = [
       ...(t.custom_audiences || []).map((x) => ({ id: x.id, name: x.name || x.id, type: "included" })),
       ...(t.excluded_custom_audiences || []).map((x) => ({ id: x.id, name: x.name || x.id, type: "excluded" })),
@@ -593,11 +599,8 @@ async function instagramInfo(adSetId) {
   return { pageId, fromPage, fromAccount, resolved };
 }
 
-// Upload an image (by URL) to the ad account and return its image_hash.
-// image_hash is required for asset_feed_spec (3-size placement customization).
-async function uploadImageHash(url, { fromStorage = false } = {}) {
-  const bytes = fromStorage ? await storage.getObjectBuffer(url)
-    : (await safeFetchImage(url, { maxBytes: 15 * 1024 * 1024 })).body;
+async function uploadImageHash(key) {
+  const bytes = await storage.getObjectBuffer(key);
   const b64 = bytes.toString("base64");
   const out = await graphPost(`${accountId()}/adimages`, { bytes: b64 });
   const first = out.images && Object.values(out.images)[0];
@@ -642,39 +645,16 @@ function rulesetIntent() {
 //   pkg.imageKey  = "creatives/…png"                  → single, storage-backed
 //   pkg.images / pkg.imageUrl                         → legacy raw-URL path
 async function resolveImages(pkg, isLive, { pageId = null } = {}) {
-  const keyImgs = pkg.imageKeys && typeof pkg.imageKeys === "object" ? pkg.imageKeys : null;
-  const urlImgs = pkg.images && typeof pkg.images === "object" ? pkg.images : null;
-  const keySizeKeys = keyImgs ? ["square", "vertical", "horizontal"].filter((k) => keyImgs[k]) : [];
-  const urlSizeKeys = urlImgs ? ["square", "vertical", "horizontal"].filter((k) => urlImgs[k]) : [];
-
-  // 3-size (multi) path — prefer storage keys when present.
-  if (keySizeKeys.length >= 2 || urlSizeKeys.length >= 2) {
-    const useKeys = keySizeKeys.length >= 2;
-    const sizeKeys = useKeys ? keySizeKeys : urlSizeKeys;
+  const keys = pkg.imageKeys || {};
+  const sizeKeys = ["square","vertical","horizontal"].filter(size=>keys[size]);
+  if (sizeKeys.length > 1) {
     const hashes = {};
-    for (const k of sizeKeys) {
-      if (!isLive) { hashes[k] = `<image_hash:${k}>`; continue; }
-      const url = useKeys ? keyImgs[k] : urlImgs[k];
-      hashes[k] = await uploadImageHash(url, { fromStorage: useKeys, pageId });
-    }
-    return { mode: "multi", sizeKeys, hashes };
+    for (const size of sizeKeys) hashes[size] = isLive ? await uploadImageHash(keys[size]) : `<image_hash:${size}>`;
+    return {mode:"multi",sizeKeys,hashes};
   }
-
-  // Single image, storage-backed → upload to a durable hash (URL would expire).
-  // A creative carrying only ONE size in imageKeys counts as single: square-only is
-  // normal in the library (the 9:16 / 1.91:1 resizes are optional). Before this it
-  // fell past the >=2 multi path straight to "none", and the push died with
-  // "No creative image provided" even though a real image was stored.
-  const singleKey = pkg.imageKey || (keySizeKeys.length === 1 ? keyImgs[keySizeKeys[0]] : null);
-  if (singleKey) {
-    if (!isLive) return { mode: "single", imageHash: "<image_hash:single>" };
-    const url = singleKey;
-    return { mode: "single", imageHash: await uploadImageHash(url, { fromStorage: true, pageId }) };
-  }
-  // Single image, legacy raw URL → keep the proven picture-URL path.
-  const singleUrl = pkg.imageUrl || (urlSizeKeys.length === 1 ? urlImgs[urlSizeKeys[0]] : null);
-  if (singleUrl) return { mode: "single", imageHash: isLive ? await uploadImageHash(singleUrl) : "<image_hash:single>" };
-  return { mode: "none" };
+  const key = pkg.imageKey || keys[sizeKeys[0]];
+  if (!key) return {mode:"none"};
+  return {mode:"single",imageHash:isLive ? await uploadImageHash(key) : "<image_hash:single>"};
 }
 
 // --- 3-size placement asset customization ------------------------------------
@@ -962,13 +942,14 @@ function buildCreativeSpec(pkg, ctx, images) {
 // Create an ad in an existing ad set and ship it at LAUNCH_AD_STATUS (ACTIVE by
 // default — dashboard approval is the single gate). Two-step: adcreative -> ad.
 // Returns { dryRun, adId, creativeId, payloads, appliedRules, intent }.
-async function createAd(pkg) {
+async function createAd(pkg,saveVideos) {
   const acct = accountId();
   const isLive = live();
   const pageId = await pageIdForAdSet(pkg.adSetId);
   // Resolve UTMs BEFORE any other work: an unregistered ad set is a hard fail,
   // and failing on a local registry lookup is cheaper than failing after reads.
   const utm = utmTagsForAdSet(pkg.adSetId, pkg.name);
+  if (pkg.urlTags && pkg.urlTags[pkg.adSetId]!==utm.tags) throw Error("UTM settings changed. Stage the ad again.");
   await assertUtmRegistryCurrent(pkg.adSetId);
   const [igActor, campaignName, adCount] = await Promise.all([
     igActorForAdSet(pkg.adSetId, pageId),
@@ -990,7 +971,7 @@ async function createAd(pkg) {
   }
   const effectivePageId = pageId || "<page_id:unresolved>";
   if (pkg.mediaType === "video") {
-    return createVideoAd(pkg, { acct, isLive, pageId: effectivePageId, igActor, campaignName, urlTags, utm, adCount });
+    return createVideoAd(pkg, { saveVideos, acct, isLive, pageId: effectivePageId, igActor, campaignName, urlTags, utm, adCount });
   }
   let images = await resolveImages(pkg, isLive, { pageId });
   if (images.mode === "none") {
@@ -1155,14 +1136,17 @@ async function videoStatus(id) {
 
 // Send every staged size to Meta that isn't there yet; return the full
 // { size: {id, state, progress, thumbnailUrl} } map for the launch package.
-async function prepareVideos(pkg) {
+async function prepareVideos(pkg,save=async()=>{}) {
   const sizes = videoSizeKeys(pkg);
   if (!sizes.length) throw new Error("launch has no videoKeys");
-  const out = { ...(pkg.metaVideos || {}) };
+  const out = {};
   for (const k of sizes) {
-    if (!out[k] || !out[k].id) {
+    const old = pkg.metaVideos?.[k];
+    if (old?.key===pkg.videoKeys[k] && old.id && old.state!=="error") out[k]=old;
+    else {
       if (!live()) throw new Error("Video upload locked");
-      out[k] = { id: await storage.shared(pkg.videoKeys[k],url => uploadVideo(url, `${pkg.name} ${k}`)) };
+      out[k] = { key:pkg.videoKeys[k], id:await storage.shared(pkg.videoKeys[k],url => uploadVideo(url, `${pkg.name} ${k}`)) };
+      await save({...pkg.metaVideos,...out});
     }
     out[k] = { ...out[k], ...(await videoStatus(out[k].id)) };
   }
@@ -1262,18 +1246,19 @@ function buildVideoCreativeSpec(pkg, ctx, videos, rules) {
 // Resolve the staged Meta videos for a push. Uploads anything prepareVideos missed
 // and waits briefly for processing; a video still processing after that fails the
 // push with a plain message rather than a raw Graph error.
-async function readyVideos(pkg, isLive) {
+async function readyVideos(pkg, isLive, save) {
   const sizes = videoSizeKeys(pkg);
   if (!sizes.length) throw new Error("No videos on this launch (videoKeys is empty).");
   if (!isLive) {
     return Object.fromEntries(sizes.map((k) => [k, { id: `<video_id:${k}>`, thumbnailUrl: `<thumbnail:${k}>` }]));
   }
-  let videos = await prepareVideos(pkg);
+  let videos = await prepareVideos(pkg,save);
   for (let i = 0; i < 9 && sizes.some((k) => videos[k].state !== "ready"); i++) {
     if (sizes.some((k) => videos[k].state === "error")) break;
     await new Promise((r) => setTimeout(r, 10000));
     for (const k of sizes) videos[k] = { ...videos[k], ...(await videoStatus(videos[k].id)) };
   }
+  if (save) await save(videos);
   const bad = sizes.filter((k) => videos[k].state !== "ready");
   if (bad.length) {
     throw new Error(
@@ -1288,7 +1273,7 @@ async function createVideoAd(pkg, ctx) {
   if (ctx.isLive && !ctx.igActor && sizes.length > 1) {
     throw new Error("Multi-size video ads need an Instagram identity — set META_IG_ACTOR_ID.");
   }
-  const videos = await readyVideos(pkg, ctx.isLive);
+  const videos = await readyVideos(pkg, ctx.isLive, ctx.saveVideos);
   const rules = sizes.length > 1 ? await videoPlacementRules(pkg.adSetId, sizes) : [];
   const creativeSpec = buildVideoCreativeSpec(pkg, ctx, videos, rules);
   const adPayloadFor = (creativeId) => ({
@@ -1415,8 +1400,15 @@ async function retagAd(adId) {
 // is a bigger commitment than one creative and must be inspected before it spends.
 function spendPatch(pkg) {
   const p = {};
-  if (pkg.dailySpendCap) p.daily_spend_cap = Math.round(Number(pkg.dailySpendCap) * 100);
-  if (pkg.dailyMinSpend) p.daily_min_spend_target = Math.round(Number(pkg.dailyMinSpend) * 100);
+  for (const [field,key] of [["dailySpendCap","daily_spend_cap"],["dailyMinSpend","daily_min_spend_target"]]) {
+    if (pkg[field]==null) continue;
+    if (!["string","number"].includes(typeof pkg[field]) || !/^\d+(\.\d+)?$/.test(String(pkg[field])))
+      throw Error("Enter a positive amount in the account currency");
+    const amount=Number(pkg[field])*minorUnit(pkg.currency);
+    if (!Number.isSafeInteger(Math.round(amount)) || Math.round(amount)<=0 || Math.abs(amount-Math.round(amount))>1e-6)
+      throw Error("Enter a positive amount in the account currency");
+    p[key]=Math.round(amount);
+  }
   return p;
 }
 
@@ -1697,7 +1689,7 @@ async function copyAdsIntoAdSet(adIds, destAdSetId, { attempts = 3, version, res
         last = e2;
       }
     }
-    if (last) adErrors.push({ sourceAdId: id, ...metaErrInfo(last) });
+    if (last) adErrors.push({ unknown:last.sent===null, sourceAdId: id, ...metaErrInfo(last) });
   }
   if (adErrors.length) {
     console.error(`[clone] ${adErrors.length}/${adIds.length} ad copies failed into ${destAdSetId}`);
@@ -1719,7 +1711,9 @@ async function duplicateAdSet(pkg, opts = {}) {
 
   // Build the swapped targeting off the source's real targeting so geo, placements,
   // age/gender, locales, etc. carry over unchanged and only the audiences swap.
-  const rawSrcTargeting = await rawTargeting(sourceId);
+  const rawSrcTargeting = pkg.sourceTargeting || await rawTargeting(sourceId);
+  if (isLive && pkg.sourceTargeting && !require("node:util").isDeepStrictEqual(rawSrcTargeting,await rawTargeting(sourceId)))
+    throw Error("Source targeting changed. Stage the clone again.");
   // Placement lists Meta hands back can be invalid to write back verbatim — patch
   // in any missing companion positions before we PATCH (see normalizePositionsForWrite).
   const { targeting: srcTargeting, added: placementFixes } = normalizePositionsForWrite(rawSrcTargeting);
@@ -1750,9 +1744,9 @@ async function duplicateAdSet(pkg, opts = {}) {
     include: include.map((a) => a.name || a.id),
     exclude: exclude.length ? exclude.map((a) => a.name || a.id) : ["(none)"],
     budget: pkg.dailySpendCap
-      ? `$${pkg.dailySpendCap}/day spend cap`
+      ? `${pkg.currency} ${pkg.dailySpendCap}/day spend cap`
       : pkg.dailyMinSpend
-        ? `$${pkg.dailyMinSpend}/day min`
+        ? `${pkg.currency} ${pkg.dailyMinSpend}/day min`
         : "campaign budget (CBO) — inherited",
     adsToCopy: adIds.length,
     advantageAudience: "OFF (forced)",
@@ -1932,7 +1926,7 @@ module.exports = {
   buildCreativeSpec,
   // Exported so the retrofit/audit tooling can resolve the expected tags for an
   // ad set without going through a launch.
-  utmTagsForAdSet,
+  minorUnit,rawTargeting,spendPatch,utmTagsForAdSet,
   utmRegistryEntry,
   LAUNCH_AD_STATUS,
 };

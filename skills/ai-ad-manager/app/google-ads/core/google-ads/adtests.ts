@@ -1,3 +1,4 @@
+import { moneyPrefix } from "./types";
 import {snapshot} from "./client";
 import type { AdsClient } from "./client";
 import type { ClientConfig } from "./types";
@@ -165,14 +166,14 @@ export function adPauseVerdict(
       return { ok: false, reason: `no sibling has ${cfg.min_winner_conversions}+ conversions yet — too early to call` };
     }
     if (target.cost < cfg.min_spend_per_ad) {
-      return { ok: false, reason: `spent $${target.cost.toFixed(0)} < $${cfg.min_spend_per_ad} floor` };
+      return { ok: false, reason: `spent ${moneyPrefix()}${target.cost.toFixed(0)} < ${moneyPrefix()}${cfg.min_spend_per_ad} floor` };
     }
-    return { ok: true, reason: `$${target.cost.toFixed(0)} spent, 0 conversions, while ${best.headline1 ?? best.adId} (${best.finalUrl}) has ${best.conversions}` };
+    return { ok: true, reason: `${moneyPrefix()}${target.cost.toFixed(0)} spent, 0 conversions, while ${best.headline1 ?? best.adId} (${best.finalUrl}) has ${best.conversions}` };
   }
   const tc = cpa(target);
   const bc = cpa(best);
   if (target.conversions >= 2 && best.conversions >= 2 && tc != null && bc != null && tc >= cfg.cpa_multiple * bc) {
-    return { ok: true, reason: `CPA $${tc.toFixed(0)} is ≥ ${cfg.cpa_multiple}× the best variant's $${bc.toFixed(0)}` };
+    return { ok: true, reason: `CPA ${moneyPrefix()}${tc.toFixed(0)} is ≥ ${cfg.cpa_multiple}× the best variant's ${moneyPrefix()}${bc.toFixed(0)}` };
   }
   return { ok: false, reason: "not enough evidence against this variant" };
 }
@@ -191,9 +192,9 @@ export function adGroupWriteOffVerdict(
     return { ok: false, reason: `${t.conversions} ${testingActions(client).join("/")} + ${t.fallback} ${client.signals.fallback_action} — it is producing` };
   }
   if (t.cost < cfg.group_writeoff_spend) {
-    return { ok: false, reason: `spent $${t.cost.toFixed(0)} < $${cfg.group_writeoff_spend} write-off floor` };
+    return { ok: false, reason: `spent ${moneyPrefix()}${t.cost.toFixed(0)} < ${moneyPrefix()}${cfg.group_writeoff_spend} write-off floor` };
   }
-  return { ok: true, reason: `$${t.cost.toFixed(0)} in ${cfg.group_writeoff_days}d with 0 conversions and 0 ${client.signals.fallback_action}` };
+  return { ok: true, reason: `${moneyPrefix()}${t.cost.toFixed(0)} in ${cfg.group_writeoff_days}d with 0 conversions and 0 ${client.signals.fallback_action}` };
 }
 
 /** Best-performing enabled ad in a group: most conversions, then lowest CPA, then most clicks. */

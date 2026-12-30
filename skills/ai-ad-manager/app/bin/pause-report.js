@@ -38,7 +38,8 @@ const GUARD_LABELS = {
   ad_set_not_delivering: "in ad sets that aren't delivering",
 };
 
-const usd = (n) => `$${Math.round(Number(n) || 0).toLocaleString()}`;
+let currency;
+const usd = (n) => `${currency} ${Math.round(Number(n) || 0).toLocaleString()}`;
 const pct = (n) => `${(Number(n) * 100).toFixed(2)}%`;
 
 // A one-line "why" built from the metrics the rule fired on. The full sentence
@@ -181,6 +182,7 @@ function main() {
   const dashboardUrl = `${base}/#pauser`;
 
   try {
+    currency=appGet("/api/config").currencies.meta || "";
     // --preview reports the live dry-run evaluation instead of a recorded sweep.
     if (has("--preview")) {
       const d = appGet("/api/pauser/preview");

@@ -19,7 +19,7 @@ const inside = ({start,end})=>r=>r.date>=start && r.date<=end;
 let name = "A", posts = 0, failAds = false, validations = [];
 const windows=[];
 Object.assign(meta,{
-  connected:()=>true, accounts:async()=>[{id:"11",name:"Test"}],accountInfo:async()=>({timezone_name:zone}),
+  connected:()=>true, accounts:async()=>[{id:"11",name:"Test"}],accountInfo:async()=>({currency:"JPY",timezone_name:zone}),
   campaigns:async()=>[{id:"1",name}],adSets:async()=>[{id:"2",name:"Set"}],
   ads:async()=>{if(failAds) throw new Error("Missing ads");return [{id:"3",adset_id:"2",name:"Ad",created_time:yesterday+"T12:00:00Z",status:"ACTIVE",effective_status:"ACTIVE"},{id:"8",adset_id:"2",name:"Other",created_time:yesterday+"T12:00:00Z",effective_status:"ACTIVE"}];},
   insights:async(_id,p)=>{
@@ -27,7 +27,7 @@ Object.assign(meta,{
     return (p.level==="campaign" ? rows : [{...rows[0],ad_id:"3",actions:{}}]).filter(inside(p));
   },
   get:async()=>({data:[],status:"ACTIVE",promoted_object:{page_id:"9"}}),
-  all:async()=>[{name:"Lost",id:"90"}],
+  all:async path=>path.endsWith("/insights") ? [] : [{name:"Lost",id:"90"}],
   post:async path=>{
     posts++;
     assert.equal((await pool.query("SELECT status FROM ad_actions ORDER BY id DESC LIMIT 1")).rows[0].status,"sending");
@@ -52,8 +52,8 @@ Object.assign(google,{
   mutateResource:async(id,resource,ops,options)=>{ validations.push({id,resource,ops,...options});return {}; },
 });
 const deals=[
-  {id:"5",properties:{createdate:yesterday,closedate:yesterday,hs_is_closed_won:"true",amount:"120",
-    hs_analytics_source:"PAID_SOCIAL",dealname:"<img> '",hs_v_2_date_entered_qualifiedtobuy:yesterday,custom_tag:"ad"}},
+  {id:"5",properties:{createdate:yesterday,closedate:yesterday,hs_is_closed_won:"true",amount:"900",amount_in_home_currency:"120",
+    hs_analytics_source:"PAID_SOCIAL",dealname:"<img> '",hs_v2_date_entered_qualifiedtobuy:yesterday,custom_tag:"ad"}},
   {id:"6",properties:{createdate:yesterday,hs_analytics_source:"PAID_SEARCH",amount:"45"}},
   {id:"9",properties:{createdate:yesterday,hs_is_closed_lost:"true",closedate:yesterday,amount:null,hs_analytics_source:"PAID_SEARCH"}},
 ];
@@ -91,7 +91,7 @@ test("Local app",async t=>{
   const providers=(await get("/api/connections")).providers;
   assert.equal(providers.reddit.configured,false);
   assert.equal(providers.hubspot.ok,true);
-  assert.ok(providers.hubspot.missingFields.includes("deals.hs_v_2_date_entered_qualifiedtobuy"));
+  assert.ok(providers.hubspot.missingFields.includes("deals.hs_v2_date_entered_qualifiedtobuy"));
   assert.ok(!providers.hubspot.missingFields.includes("contacts.hs_analytics_first_url"));
   assert.deepEqual(providers.hubspot.accounts,[]);
   for(const source of ["meta","google"]){
@@ -120,6 +120,22 @@ test("Local app",async t=>{
   assert.equal((await get("/api/roi?channel=google&range=ytd")).roi.pipeline,45);
   assert.equal((await get("/api/deals?channel=meta")).deals[0].name,"<img> '");
   const [deal]=(await get("/api/deals?channel=meta")).deals;
+  assert.equal(deal.amount,120);
+  await put(settings,{hubspot:{qualified_date_field:"missing"}});
+  assert.equal((await get("/api/roi?channel=meta")).roi.qualifiedDeals,null);
+  assert.equal((await get("/api/deals?channel=meta")).qualifiedAvailable,false);
+  await put(settings,{hubspot:{qualified_date_field:"hs_v2_date_entered_qualifiedtobuy"}});
+  await pool.query("UPDATE sync_state SET first_day=$1 WHERE report='campaignDays'",[today]);
+  for(const channel of ["google","meta"]) {
+    const q="?range=ytd&channel="+channel;
+    const overview=await get("/api/overview"+q);
+    assert.equal(overview.totals.spend,channel==="meta"?20:0);
+    const {roi}=await get("/api/roi"+q);
+    assert.equal(roi.start,today);
+    assert.deepEqual([roi.revenue,roi.pipelineDeals],[0,0]);
+    assert.deepEqual((await get("/api/deals"+q)).deals,[]);
+  }
+  await pool.query("UPDATE sync_state SET first_day=$1 WHERE report='campaignDays'",[sync.shift(today,-89)]);
   assert.equal(deal.url,null);
   assert.equal(deal.utmContent,"ad");
   assert.equal((await get("/api/roi?channel=google")).roi.lostDeals,1);
@@ -161,13 +177,14 @@ test("Local app",async t=>{
   const part=await send("?op=part&id="+id+"&n=1","sample");
   await put(video+"?op=join&id="+id,{parts:[part]});
   assert.equal(await request("GET","/api/storage/image?key=creatives/test.mp4",null,{range:"bytes=3-5"},206),"ple");
-  await send("","stream");
-  assert.equal(await request("GET","/api/storage/image?key=creatives/test.mp4",null,{range:"bytes=1-3"},206),"tre");
+  await request("PUT",video,Buffer.from("overwrite"),{"content-type":"video/mp4"},400);
+  await request("PUT","/api/uploads/creatives/second.mp4",Buffer.from("stream"),{"content-type":"video/mp4"});
+  assert.equal(await request("GET","/api/storage/image?key=creatives/second.mp4",null,{range:"bytes=1-3"},206),"tre");
   await put("/api/config/utm_registry",{adSets:{"2":{slug:"test"}}});
   const pkg={name:"Test",primaryText:"Text",link:"https://example.org",adSetId:"2",imageKey:key};
   const launch=(await post("/api/launch",pkg,201)).launch;
   const approve="/api/launch/"+launch.id+"/approve";
-  const result=(await post(approve)).results[0];
+  const result=(await post(approve,{hash:launch.hash})).results[0];
   assert.ok(result.dryRun && result.payloads);
   await post(approve,{},409);
   await pool.query("INSERT INTO launches(channel,status,package,external_id) VALUES('meta','pushed','{}','3')");

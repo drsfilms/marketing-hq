@@ -120,15 +120,39 @@ async function accessToken() {
   return body.access_token;
 }
 
-async function api(method, path, payload) {
-  if (method === "GET") return request(method,path,payload);
-  if (!require("./actions").live("manual")) return { dryRun: true, method, path, payload };
-  return require("./actions").send("reddit", adAccountId(), "manual", path, payload,
-    () => request(method,path,payload));
+async function validate({method,path,body}) {
+  const account=adAccountId();
+  if (!account || !["PATCH","POST","DELETE"].includes(method) || typeof path!=="string" ||
+      !/^\/[a-zA-Z0-9_-]+(?:\/[a-zA-Z0-9_-]+)+$/.test(path)) throw Error("Invalid Reddit account or write path");
+  const [,kind,id,child] = path.split("/");
+  if (kind==="ad_accounts") {
+    if (id!==account || !child) throw Error("Use a path below the selected account");
+  } else {
+    if (!["ads","campaigns","ad_groups","creatives"].includes(kind)) throw Error("Unsupported Reddit object");
+    const {data}=await api("GET",`/${kind}/${id}`);
+    if (data?.ad_account_id!==account) throw Error("Reddit object belongs to another account");
+  }
+  JSON.stringify(body,(key,value)=>{
+    if (/token|authorization|secret|password/i.test(key)) throw Error("Do not include credentials");
+    if (key==="ad_account_id" && value!==account) throw Error("Account mismatch");
+    return value;
+  });
+  return {channel:"reddit",method,path,body:body??null,account};
 }
-async function request(method, path, payload) {
-  const token = await accessToken();
-  if (method!=="GET") await require("./database").assertLeases();
+async function api(method,path,payload) {
+  if (method!=="GET") throw Error("Stage a Reddit launch for approval");
+  return request(method,path,payload,await module.exports.accessToken());
+}
+async function push(pkg) {
+  const {method,path,body,account}=await validate(pkg);
+  if (pkg.account!==account) throw Error("Reddit account changed");
+  if (!require("./actions").live("manual")) return {dryRun:true,method,path,body};
+  const token=await module.exports.accessToken();
+  const result=await require("./actions").send("reddit",account,"manual",path,{method,body},
+    ()=>request(method,path,body,token));
+  return {adId:result.data?.id,dryRun:false};
+}
+async function request(method,path,payload,token) {
   const res = await fetch(`${API}${path}`, {
     method, redirect: "error",
     headers: {
@@ -141,7 +165,7 @@ async function request(method, path, payload) {
   const body = await res.json().catch(() => ({}));
   if (!res.ok) {
     const err = new Error(`Reddit Ads API ${method} ${path} → ${res.status}: ${JSON.stringify(body).slice(0, 400)}`);
-    err.sent = res.status >= 500 ? null : false;
+    err.sent = res.status >= 500 || [408,409].includes(res.status) ? null : false;
     throw err;
   }
   return body;
@@ -169,6 +193,6 @@ module.exports = {
   startAuthorization,
   handleCallback,
   accessToken,
-  api,
+  api, validate, push,
   verify,
 };

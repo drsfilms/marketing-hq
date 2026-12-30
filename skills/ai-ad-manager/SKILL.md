@@ -60,3 +60,17 @@ staging. Never approve a launch on the user's behalf without permission.
 
 If a write has an unknown result, stop. Check the destination account and the recorded action in Account settings.
 Only a person who knows the outcome should mark it applied or failed. Never replay the request to find out.
+
+## Review a change
+
+Save edits and check the complete card again, including files and every target. Use a new key for each upload.
+A revision pauses the old ad in each target that succeeded. Check warnings for old ads still running.
+Queue Reddit writes in Approvals too. Review the account, method, path and body.
+
+Only retry a failed or rejected launch with no live result. Check unknown sends in the account first.
+Record the outcome and any known ad id in Settings. Never send again to find out what happened.
+
+Set limits in the ad account currency. Compare HubSpot home amounts with spend only when the currencies agree.
+Check the first covered day and the sync notices before reporting return on spend. Choose a conversion present
+in the imported history before enabling automatic pauses. Resume uses the manual switch. Only a person can edit
+blocked promotion terms in Settings.

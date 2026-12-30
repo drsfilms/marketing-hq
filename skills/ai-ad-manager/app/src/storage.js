@@ -36,7 +36,20 @@ async function media(req,res,key) {
   await pipeline(Readable.fromWeb(file.body),res);
 }
 
+const { exclusive } = require("./database");
 async function upload(req) {
+  const key = check(req.params[0]);
+  return exclusive("upload-"+key, async()=>{
+    const existing = await files.open(key,{range:"bytes=0-0"});
+    if (existing) {
+      await existing.body?.cancel();
+      throw new Error("File already exists. Upload with a new key.");
+    }
+    return uploadNew(req);
+  });
+}
+
+async function uploadNew(req) {
   const key = check(req.params[0]);
   const type = req.headers["content-type"];
   const { op,id,n } = req.query;
@@ -78,11 +91,58 @@ async function upload(req) {
   if (op) throw new Error("Bad upload operation");
   return { key:await files.put(key,data,type) };
 }
+const share = key => exclusive("share-"+check(key),()=>files.share(key));
 async function shared(key,fn) {
-  check(key);
-  try { return await fn(await files.share(key)); }
-  finally { await files.unshare(key); }
+  return exclusive("share-"+check(key),async()=>{
+    // The client reuses a previously published link.
+    const published = await files.get("shared/"+key+".json");
+    const url = await files.share(key);
+    try { return await fn(url); }
+    finally { if (!published) await files.unshare(key); }
+  });
+}
+
+async function stage(pkg) {
+  if (pkg.images || pkg.imageUrl) {
+    const copy = async url=>{
+      const {body,contentType} = await require("./safe_fetch").safeFetchImage(url,{maxBytes:15*1024*1024});
+      const key = keyFor({name:pkg.name,ext:contentType?.split("/")[1] || "png"});
+      await files.put(key,body,contentType);
+      return key;
+    };
+    delete pkg.videoKeys;
+    delete pkg.metaVideos;
+    delete pkg.videoCheck;
+    if (pkg.mediaType==="video") pkg.mediaType="image";
+    delete pkg.imageKey;
+    delete pkg.imageKeys;
+    if (pkg.images) {
+      pkg.imageKeys = {};
+      for (const size of ["square","vertical","horizontal"])
+        if (pkg.images[size]) pkg.imageKeys[size]=await copy(pkg.images[size]);
+    } else pkg.imageKey = await copy(pkg.imageUrl);
+    delete pkg.images;
+    delete pkg.imageUrl;
+  }
+  pkg.files = await hashes(pkg);
+}
+async function hashes(pkg) {
+  const keys = [pkg.imageKey,...Object.values(pkg.imageKeys||{}),...Object.values(pkg.videoKeys||{})];
+  const out = {};
+  for (const key of [...new Set(keys.filter(Boolean))].sort()) {
+    const file = await files.open(check(key));
+    if (!file?.body) throw Error("Missing media file "+key);
+    const hash = require("node:crypto").createHash("sha256");
+    for await (const chunk of file.body) hash.update(chunk);
+    out[key] = hash.digest("hex");
+  }
+  return out;
+}
+async function verify(pkg) {
+  const current = await hashes(pkg);
+  if (pkg.imageUrl || pkg.images || Object.keys(current).some(key=>pkg.files?.[key]!==current[key]))
+    throw Error("Media changed. Stage a new launch.");
 }
 module.exports = { configured:()=>true,keyFor,upload,media,shared,uploadUrl:key=>"/api/uploads/"+check(key),
-  share:key=>files.share(check(key)),putObject:files.put,deleteObject:files.remove,
+  share,stage,verify,putObject:files.put,deleteObject:files.remove,
   getObjectBuffer:key=>files.get(key.startsWith("_healthcheck/") ? key : check(key)) };

@@ -24,4 +24,4 @@ CREATE OR REPLACE VIEW google.landing_page_stats AS SELECT * FROM google.stats W
 CREATE OR REPLACE VIEW meta_stats AS SELECT report,day,data->>'campaign_name' campaign_name,data->>'ad_id' ad_id,
   (data->>'spend')::numeric spend,(data->>'impressions')::numeric impressions,(data->>'reach')::numeric reach,
   (data->>'inline_link_clicks')::numeric clicks,data->'actions' actions, (now() AT TIME ZONE zone)::date today,
-  data->>'ad_name' ad_name FROM synced WHERE source='meta' AND report IN ('campaignDays','adDays');
+  data->>'ad_name' ad_name,data->>'campaign_id' campaign_id FROM synced WHERE source='meta' AND report IN ('campaignDays','adDays');

@@ -9,6 +9,11 @@ Express and `bin/` use CommonJS. The Google Ads agent is TypeScript. The image r
 - Use the shared client. Edit its source separately, never `packages/client`. Put HubSpot reads in `src/hubspot_source.js`.
 - Reports read the selected account's synced rows. Keep the date, natural key, watched settings and failure state
   together when adding a report. Use SQL parameters. Treat account copy, model answers and HTML as untrusted.
+- Change launch state only through `db.transition`. Compare the card hash in the claim. Use the returned package,
+  including stored media hashes and Google clone content. Keep Reddit writes in this queue. Track each action
+  against its launch and target. Never retry an unknown result.
+- Use the first covered day for both spend and deals. Preserve Meta history for retired objects. Use the ad
+  account currency for spend and caps. Use US dollars for paid API calls.
 - Keep `src/actions.js` on every platform write. Enforce both locks, account selection, freshness, approval and caps.
   Record the attempt before sending. If the answer was lost, record unknown and stop. A person checks the platform.
 - Use the same Postgres lease for a job and its HTTP entry point. Keep migrations safe to repeat. Use `src/paid.js`

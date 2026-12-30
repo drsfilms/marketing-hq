@@ -59,7 +59,7 @@ function promptTokens(body) {
     if (typeof v === "string" && v.startsWith("data:")) { images++; return; }
     return v;
   });
-  return Math.ceil(text.length/3) + 3000*images;
+  return text.length/3 + 3000*images;
 }
 
 async function chat(body) {
@@ -69,10 +69,14 @@ async function chat(body) {
   const start = b.usd;
   for (const model of models) {
     const request = {...body,model};
+    if (model.startsWith("openai/") && request.max_tokens) {
+      request.max_completion_tokens=request.max_tokens;
+      delete request.max_tokens;
+    }
     const tokens = promptTokens(request);
     // The client may send three times and charge for each lost answer.
     const reserve = 3 * ai.priceOf(model,{
-      prompt_tokens:tokens + 4, // OpenAI renames max_tokens to max_completion_tokens.
+      prompt_tokens:tokens,
       completion_tokens:body.max_tokens ?? body.max_completion_tokens ?? 4000,
     });
     if (!b.fits(reserve)) throw new Error("Run spending limit reached");

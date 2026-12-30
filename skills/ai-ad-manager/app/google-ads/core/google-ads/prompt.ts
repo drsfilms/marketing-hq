@@ -1,9 +1,10 @@
+import { moneyPrefix } from "./types";
 import { REPORTS_STALE_HOURS } from "./dates";
 import type { ClientConfig } from "./types";
 import { campaignId, fallbackActive, primaryActions, testingActions, writesEnabled } from "./types";
 
 function dollars(value: number): string {
-  return `$${value}`;
+  return `${moneyPrefix()}${value}`;
 }
 
 function campaignLine(
@@ -60,7 +61,7 @@ ${fallbackOn
 Winners CPA trending toward ${dollars(client.thresholds.success_cpa_target)} with impressions holding.
 Testing's zero-conversion share falling.
 Total conversions not collapsing.
-Every dollar is either evidence (Testing) or a customer (Winners).
+Use the ad account currency for spend and budgets.
 
 ## The daily loop
 This account uses a Testing → Winners search loop. You are the loop:
@@ -110,7 +111,7 @@ Write like a successor will read this tomorrow with no chat history.
 - blocked_terms: optional client denylist — JSON string array or { "terms": ["runway"] } only (at most 4 tokens each; do not start an entry with do/don't/never/avoid/please). promote_search_term reads this itself. Do not overwrite it unless a human asked to change the list.
 
 ## Approval rule
-Budget increases and removal of negatives the app did not add wait for a human. Report pending actions separately. A marketer reads each change on the Changes tab (and in the daily digest) with an Undo link, so every write's \`reason\` must be one plain sentence a marketer understands, with the evidence numbers (e.g. "Spent $312 on 41 clicks in 30d with 0 conversions; searches are for free templates, not software.").
+Budget increases and removal of negatives the app did not add wait for a human. Report pending actions separately. A marketer reads each change on the Changes tab (and in the daily digest) with an Undo link, so every write's \`reason\` must be one plain sentence a marketer understands, with the evidence numbers (e.g. "Spent ${dollars(312)} on 41 clicks in 30d with 0 conversions; searches are for free templates, not software.").
 
 ## Report (your final message)
 1. Headline (one line)

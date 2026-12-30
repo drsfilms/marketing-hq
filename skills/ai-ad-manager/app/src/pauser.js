@@ -240,10 +240,10 @@ async function evaluate() {
     const c = ad.adName ? concepts.get(ad.adName) : null;
     if (c && c.spendAll >= cfg.conceptSpendLimit && c.conversions === 0) {
       push(ad, "concept_no_conversions", 3,
-        `concept "${c.concept}" has spent $${Math.round(c.spendAll).toLocaleString()} across ` +
+        `concept "${c.concept}" has spent ${require("./config_store").moneyPrefix("meta")}${Math.round(c.spendAll).toLocaleString()} across ` +
         `${c.instances} ad set instance(s) since launch with zero conversions — ` +
-        `past the $${cfg.conceptSpendLimit.toLocaleString()} limit, against the ` +
-        `$${cfg.provenCac.toLocaleString()} a proven concept needs per conversion`,
+        `past the ${require("./config_store").moneyPrefix("meta")}${cfg.conceptSpendLimit.toLocaleString()} limit, against the ` +
+        `${require("./config_store").moneyPrefix("meta")}${cfg.provenCac.toLocaleString()} a proven concept needs per conversion`,
         {
           concept: c.concept, conceptSpend: Math.round(c.spendAll),
           conceptConversions: 0, conceptInstances: c.instances,
@@ -268,7 +268,7 @@ async function evaluate() {
     if (s.spend14 < cfg.minAdSetSpend14) {
       spared.push({
         adSetId: s.adSetId, adSetName: s.adSetName, guardrail: "ad_set_not_delivering",
-        note: `${s.activeAds} active ads but only $${Math.round(s.spend14)} spent in 14d — ` +
+        note: `${s.activeAds} active ads but only ${require("./config_store").moneyPrefix("meta")}${Math.round(s.spend14)} spent in 14d — ` +
           `ad set isn't delivering, so the cap has nothing to concentrate`,
       });
       continue;
@@ -421,11 +421,12 @@ async function preview() {
  */
 async function dataStaleness() {
   if (!sources.META_CONVERSION) return "Choose the conversion action before pausing";
+  if (!await require("./config_store").conversionSeen()) return "The selected conversion has no rows in the imported history";
   const f = await sync.freshness("meta",["adSets","ads","adDays"]);
   return f.stale ? f.error || "Meta data is stale. Sync before pausing." : null;
 }
 
-async function run({ actor = "pauser" } = {}) {
+async function run({ actor = "pauser", runId } = {}) {
   const cfg = config();
   const result = await evaluate();
   const stale = await dataStaleness();
@@ -433,38 +434,32 @@ async function run({ actor = "pauser" } = {}) {
   const armed = cfg.live && !stale;
   const results = [];
 
+  const ownRun = !runId && result.decisions.length;
+  if (ownRun) runId=(await db.startPauseRun({trigger:actor,mode:armed?"live":"dry-run",config:cfg})).id;
+  if (runId) await db.recordPauseDecisions(runId,result.decisions.map(d=>({...d,dryRun:!armed,skipped:"Not completed"})));
   for (const d of result.decisions) {
     const outcome = { ...d, executed: false, dryRun: !armed, error: null };
-
-    // Not armed: record the decision and make NO Graph calls at all. The
-    // pre-flight status check below exists only to protect a real write, and a
-    // dry run that burns 25 requests a night for nothing is exactly how this
-    // account hits Meta error code 17 (see README).
-    if (!armed) {
-      outcome.skipped = stale || (cfg.live ? "ACTUATOR_LIVE is not true" : "PAUSER_LIVE is not true");
-      results.push(outcome);
-      continue;
-    }
-
     try {
-      const liveNow = await meta.adStatus(d.adId);
-      if (liveNow.error) throw new Error(liveNow.error);
-      if ((liveNow.status || "").toUpperCase() !== "ACTIVE") {
-        outcome.skipped = `already ${liveNow.status || "unknown"} on Meta`;
-        results.push(outcome);
-        continue;
+      if (!armed) outcome.skipped=stale || "Pause writes are off";
+      else {
+        const current=await meta.adStatus(d.adId);
+        if (current.error) throw Error(current.error);
+        if (current.status?.toUpperCase()!=="ACTIVE") outcome.skipped=`already ${current.status || "unknown"} on Meta`;
+        else {
+          const r=await meta.setAdStatus(d.adId,"PAUSED","pause");
+          outcome.executed=!r.dryRun;
+          outcome.dryRun=Boolean(r.dryRun);
+        }
       }
-      const r = await meta.setAdStatus(d.adId, "PAUSED", "pause");
-      outcome.executed = !r.dryRun;
-      outcome.dryRun = Boolean(r.dryRun);
-      results.push(outcome);
     } catch (e) {
-      outcome.error = e.message;
-      results.push(outcome);
+      outcome.error=e.message;
     }
+    await db.pool.query(`UPDATE pause_decisions SET executed=$3,dry_run=$4,skipped=$5,error=$6 WHERE run_id=$1 AND ad_id=$2`,
+      [runId,d.adId,outcome.executed,outcome.dryRun,outcome.skipped||null,outcome.error]);
+    results.push(outcome);
   }
 
-  return {
+  const summary={
     ...result,
     mode: armed ? "live" : "dry-run",
     armed,
@@ -473,6 +468,8 @@ async function run({ actor = "pauser" } = {}) {
     failed: results.filter((r) => r.error).length,
     skipped: results.filter((r) => r.skipped).length,
   };
+  if (ownRun) await db.finishPauseRun(runId,summary);
+  return summary;
 }
 
 module.exports = { evaluate, preview, run, config, get LAUNCH_DATE() { return sources.META_LAUNCH_DATE; } };

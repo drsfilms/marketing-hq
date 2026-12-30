@@ -1,3 +1,4 @@
+import { moneyPrefix } from "./types";
 import { getDb } from "../db/index";
 import { snapshot, createAdsClient, type AdsClient } from "./client";
 import { dashboardConfig, loadClientConfig } from "./config";
@@ -49,7 +50,7 @@ function res(row: ActionRow): Result {
   return rec(row.result) as Result;
 }
 function money(n: unknown): string {
-  return `$${Number(n ?? 0).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  return `${moneyPrefix()}${Number(n ?? 0).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 }
 function campaignLabel(client: ClientConfig, role: unknown): string {
   return role === "winners" ? client.campaigns.winners_campaign_name : client.campaigns.testing_campaign_name;
@@ -193,10 +194,11 @@ function undoOperations(client: ClientConfig, row: ActionRow): unknown[] {
         },
       ];
     case "pause_ad_group":
+      if (d.previousStatus!=="ENABLED") throw Error("No confirmed enabled status to restore");
       return [
         {
           adGroupOperation: {
-            update: { resourceName: `customers/${customer}/adGroups/${i.adGroupId}`, status: "ENABLED" },
+            update: { resourceName: `customers/${customer}/adGroups/${i.adGroupId}`, status: d.previousStatus },
             updateMask: "status",
           },
         },

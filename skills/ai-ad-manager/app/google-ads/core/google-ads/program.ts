@@ -1,3 +1,4 @@
+import { moneyPrefix } from "./types";
 import {createRequire} from "node:module";
 const settings = createRequire(import.meta.url)("../../../src/config_store.js");
 import { adGroupWriteOffVerdict, adPauseVerdict, getAdTests, type AdGroupTest } from "./adtests";
@@ -73,17 +74,17 @@ export function termVerdict(
   if (t.conversions >= th.min_conversions) {
     const cpa = t.cost / t.conversions;
     return cpa <= th.target_cpa
-      ? { kind: "promote", label: `Meets the promotion bar (CPA $${cpa.toFixed(0)})` }
-      : { kind: "watch", label: `Converts, but CPA $${cpa.toFixed(0)} > $${th.target_cpa}`, progress: 1 };
+      ? { kind: "promote", label: `Meets the promotion bar (CPA ${moneyPrefix()}${cpa.toFixed(0)})` }
+      : { kind: "watch", label: `Converts, but CPA ${moneyPrefix()}${cpa.toFixed(0)} > ${moneyPrefix()}${th.target_cpa}`, progress: 1 };
   }
   if (t.plg > 0) {
     const need = client.signals.fallback_min_conversions;
     return { kind: "plg", label: `${t.plg} PLG signup${t.plg === 1 ? "" : "s"}${t.plg < need ? ` (fallback needs ${need})` : ""}` };
   }
-  if (t.cost >= th.waste_min_spend) return { kind: "waste", label: `$${t.cost.toFixed(0)}, 0 conv: over the $${th.waste_min_spend} negative floor` };
+  if (t.cost >= th.waste_min_spend) return { kind: "waste", label: `${moneyPrefix()}${t.cost.toFixed(0)}, 0 conv: over the ${moneyPrefix()}${th.waste_min_spend} negative floor` };
   return {
     kind: "watch",
-    label: `$${t.cost.toFixed(0)} of $${th.waste_min_spend} before a negative is considered`,
+    label: `${moneyPrefix()}${t.cost.toFixed(0)} of ${moneyPrefix()}${th.waste_min_spend} before a negative is considered`,
     progress: Math.min(1, t.cost / th.waste_min_spend),
   };
 }

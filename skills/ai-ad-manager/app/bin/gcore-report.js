@@ -20,7 +20,8 @@ const val = (f) => { const i = args.indexOf(f); return i >= 0 ? args[i + 1] : nu
 
 const {get:appGet,post:appPost,appUrl}=require("./_app");
 
-const usd = (n) => `$${Math.round(Number(n) || 0).toLocaleString("en-US")}`;
+let currency;
+const usd = (n) => `${currency} ${Math.round(Number(n) || 0).toLocaleString("en-US")}`;
 const SEV = { high: 0, warn: 1, med: 1, info: 2, low: 2 };
 const TYPE_LABEL = {
   network_leak: "Non-Search spend in a Search campaign",
@@ -100,7 +101,7 @@ function renderWeekly({ run }, base) {
   out.push(`**Google Ads core · weekly recommendations · ${whenET(run.started_at)}**`);
   out.push(`_Recommend-only. Nothing below is changed automatically. Window ${wk.window.start} → ${wk.window.end} (28 days); pipeline is HubSpot qualified, 90 days._`);
   out.push("");
-  out.push("| Campaign | Spend (28d) | Conv | Cost/conv | vs prior 28d | Pipeline per $1 (90d) |");
+  out.push("| Campaign | Spend (28d) | Conv | Cost/conv | vs prior 28d | Pipeline / spend (90d) |");
   out.push("|---|---|---|---|---|---|");
   for (const r of wk.rows) {
     const trend = r.cpa28 && r.cpaPrev ? `${r.cpa28 > r.cpaPrev ? "+" : ""}${Math.round((r.cpa28 / r.cpaPrev - 1) * 100)}%` : "—";
@@ -120,6 +121,7 @@ function main() {
   const base=appUrl();
   let data;
   try {
+    currency=appGet("/api/config").currencies.google || "";
     if (has("--trigger")) appPost("/api/gcore/run", { weekly: has("--weekly") });
     const id = val("--run-id");
     data = appGet(id ? `/api/gcore/run/${id}` : "/api/gcore/latest");

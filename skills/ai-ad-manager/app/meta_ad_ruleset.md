@@ -26,7 +26,7 @@ meant before acting.
 | C4 | Bid strategy | **Cost per result** or **Maximize conversions** | [DEFAULT] | Matches the conversion objective; pick per instruction. |
 | C5 | Reference budget | A standing figure for suggestions when none is given (set per account) | [DEFAULT] | |
 | C6 | Standing campaigns | **Select an existing campaign** (prospecting, retargeting, …) | [DEFAULT] | The tool does not invent new campaigns without instruction. |
-| C7 | New-campaign starting budget | **Capped** (default $100/day; tune per account) | [GUARD] | Protects against overspend on an unproven campaign. |
+| C7 | New-campaign starting budget | **Capped** (agree on a limit in the account currency) | [GUARD] | Protects against overspend on an unproven campaign. |
 | C8 | Budget at launch | **Always confirm the budget** — never assume | [GUARD] | Budget is a launch-time decision, not a default. |
 | C9 | Budget changes | The tool **never sets or changes budgets** on its own; it **suggests** | [GUARD] | Budget control stays with a person. |
 | C10 | Advantage+ recommendations | **Off** | [GUARD] | Only on when a person asks for it. |
@@ -160,4 +160,4 @@ Full rules: `docs/utm_naming_convention.md`.
 - **A12** → `link`. **A13** → `caption`.
 - **A15** → pixel + offline event set in `tracking_specs`; UTMs in `url_tags`.
 - **A16** → no ad-delete capability in the actuator.
-- **Status** → an approved ad ships with `LAUNCH_AD_STATUS` (default `ACTIVE`, set `PAUSED` for a manual second step); a cloned ad set always lands paused.
+- **Status** → a new Meta ad starts active after live approval. A cloned ad set starts paused.

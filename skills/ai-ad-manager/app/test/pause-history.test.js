@@ -31,6 +31,7 @@ const insights = [
 ];
 let windows=[], failDay=null, writes=0;
 Object.assign(meta,{
+  all:async()=>[],
   connected:()=>true,
   accounts:async()=>[{id:"11"},{id:"22"}],
   accountInfo:async()=>({timezone_name:zone}),
@@ -38,7 +39,7 @@ Object.assign(meta,{
   insights:async(id,range)=>{
     windows.push(range);
     const contains = day=>day>=range.start && day<=range.end;
-    if(range.level!=="ad") return [];
+    if(range.level!=="ad") return [{campaign_id:"9",date:range.start,actions:{lead:1}}];
     if(failDay && contains(failDay)) throw Error("Missing period");
     return insights.filter(i=>contains(i.date));
   },
@@ -113,6 +114,31 @@ test("Lifetime conversion and concept history",async t=>{
     const result=await pauser.preview();
     assert.equal(result.spared.find(s=>s.adId==="1").guardrail,"has_conversions");
     assert.equal(result.decisions[0].rule,"concept_no_conversions");
+  });
+
+  await t.test("An unknown conversion disarms the engine. Record before pausing and resume with manual writes",async t=>{
+    await save({meta:{conversion_action:"misspelled"}});
+    const blocked=await pauser.run();
+    assert.equal(blocked.armed,false);
+    assert.match(blocked.totals.dataStale,/no rows/);
+    await save({meta:{conversion_action:"lead"}});
+    let seen=false;
+    t.mock.method(meta,"post",async(id,body)=>{
+      if (body.status==="PAUSED") {
+        const {rows}=await pool.query("SELECT * FROM pause_decisions WHERE ad_id=$1 ORDER BY id DESC LIMIT 1",[id]);
+        seen=rows[0]?.skipped==="Not completed" && !rows[0].dry_run;
+      }
+      return {success:true};
+    });
+    const run=await pauser.run();
+    assert.equal(run.executed,1);
+    assert.equal(seen,true);
+    await save({pauser:{enabled:false},writes_enabled:false});
+    const request=require("./request");
+    const resume=()=>request("POST","/api/pauser/resume/2",{});
+    assert.equal((await resume()).dryRun,true);
+    await save({writes_enabled:true});
+    assert.equal((await resume()).decisionsStamped,1);
   });
 
   await t.test("The 37 month limit protects older ads even with a launch date",async()=>{

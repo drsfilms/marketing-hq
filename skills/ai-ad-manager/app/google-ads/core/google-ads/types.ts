@@ -224,6 +224,7 @@ export function campaignRole(
   return "other";
 }
 
+export const moneyPrefix = ():string => createRequire(import.meta.url)("../../../src/config_store.js").moneyPrefix("google");
 export const wordKey: (value:string)=>string = createRequire(import.meta.url)("../../../src/words.js");
 
 export function normKey(value: string): string {

@@ -89,12 +89,14 @@ function group(title,name,obj,fields){
 async function load(){
   const [d,actions]=await Promise.all([api("config"),api("actions")]);
   main.replaceChildren();
+  for(const [name,warning] of Object.entries(d.warnings||{}))add(main,"p",name+" · "+warning+" Writes are locked.");
   const locks=add(main,"section");
   add(locks,"h2","Write locks");
   const l=d.locks,on=v=>v?"on":"off";
   add(locks,"p","Deploy settings · ACTUATOR_LIVE "+on(l.actuatorLive)+" · PAUSER_LIVE "+on(l.pauser.pauserLive));
   add(locks,"p","Manual changes "+on(l.manual)+" · Pause engine "+on(l.pauser.armed)+" · Google Ads agent "+on(l.agent)+" · Core negatives "+on(l.core));
-  add(locks,"small","Writes also require a successful sync in the last 12 hours.");
+  add(locks,"small","Ad writes require fresh data. The pause engine also needs a conversion in the imported history.");
+  add(locks,"p","Budget and spend units · Meta "+(d.currencies.meta||"sync first")+" · Google "+(d.currencies.google||"sync first"));
   for(const row of actions.filter(a=>a.status==="unknown"||a.status==="sending")){
     const box=add(locks,"details");
     add(box,"summary",row.source+" · "+row.path+" · "+row.status);
@@ -103,7 +105,8 @@ async function load(){
     add(box,"p","Check the account first. Mark the outcome only when you know what happened.");
     for(const status of ["applied","failed"])button(box,"Mark "+status,async()=>{
       if(!confirm("Confirmed in the account that this "+status+"?"))return false;
-      if(!(await api("actions/"+row.id+"/review","POST",{status})).length)throw Error("Still in progress or already reviewed");
+      const adId=status==="applied" && row.launch_id && row.source!=="reddit" ? prompt("Ad id if known") : null;
+      if(!(await api("actions/"+row.id+"/review","POST",{status,adId})).length)throw Error("Still in progress or already reviewed");
     });
   }
   const sync=add(main,"section");
@@ -132,6 +135,12 @@ async function load(){
     ["signals.primary_action","Primary conversion",d.googleActions.map(a=>[a.name,a.name+" ("+a.volume+")"])],
     ...fields(d.client,"thresholds"),["budget.max_total_daily_budget","Total daily budget cap"],["budget.max_daily_shift_pct","Daily shift limit (fraction)"]]);
   group("Core negatives","core_automation",d.core_automation,[["apply_enabled","Allow approved negatives"],["negatives.min_spend"],["negatives.max_per_run"]]);
+  const blocked=add(main,"section");
+  add(blocked,"h2","Blocked promotion terms");
+  add(blocked,"small","Enter a JSON list of names. Only people can edit this list.");
+  const terms=add(blocked,"textarea");
+  terms.value=(await api("blocked-terms")).value;
+  button(blocked,"Save blocked terms",()=>api("blocked-terms","PUT",{value:terms.value}));
   const core=add(main,"section");
   add(core,"h2","Core campaigns");
   add(core,"small","Choose which campaigns to monitor. Negative keywords require separate approval.");
@@ -155,7 +164,7 @@ async function load(){
   });
   const advanced=add(main,"details");
   add(advanced,"summary","Advanced settings");
-  add(advanced,"p","Send changed fields only. Objects merge and arrays replace. Existing ad set slugs stay fixed.");
+  add(advanced,"p","Send changed fields only. Objects merge and arrays replace. Set a mapping entry to null to remove it. Existing ad set slugs stay fixed.");
   for(const name of ["sources","utm_registry","client","core_automation","testers_build","adjustments"]){
     if(!(name in d))continue;
     add(advanced,"h3",human(name));

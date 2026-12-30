@@ -82,15 +82,19 @@ schemas.client = schemas.client.extend({
   landing_pages: schemas.client.shape.landing_pages.extend({ price_intent: text.optional() }),
   seed: schemas.client.shape.seed.extend({ match_type: z.enum(["PHRASE","BROAD"]) }),
 });
-function merge(old, patch) {
+function merge(old, patch,shape) {
   if (!patch || typeof patch !== "object" || Array.isArray(patch)) return patch;
   const out = { ...old };
   for (const [k,v] of Object.entries(patch)) {
     if (["__proto__","constructor","prototype"].includes(k)) throw new Error("Invalid key " + k);
-    out[k] = merge(old?.[k], v);
+    if (shape instanceof z.ZodRecord && v===null) {
+      if (!shape.keySchema.safeParse(k).success) throw Error("Invalid record key "+k);
+      delete out[k];
+    } else out[k] = merge(old?.[k],v,shape instanceof z.ZodRecord ? shape.valueSchema : shape?.shape?.[k]);
   }
   return out;
 }
+let warnings = {}, hasConversion=false;
 let current = defaults, accounts = {}, loaded = 0;
 const get = name => current[name];
 function account(name) {
@@ -100,12 +104,20 @@ function account(name) {
 }
 async function refresh(force = false) {
   if (!force && loaded > Date.now() - 60000) return;
-  const next = { ...defaults };
+  const next = { ...defaults }, errors = {};
   for (const {name,value} of (await pool.query("SELECT name,value FROM app_config")).rows) {
-    if (Object.hasOwn(schemas,name)) next[name] = schemas[name].parse(merge(defaults[name],normalize(name,value)));
+    if (!Object.hasOwn(schemas,name)) continue;
+    try {
+      next[name] = schemas[name].parse(merge(defaults[name],normalize(name,value)));
+    } catch(e) {
+      next[name] = current[name];
+      errors[name] = "Stored setting invalid. Using the last good value. Check "+(e.issues?.map(i=>i.path.join(".")).join(", ") || name);
+    }
   }
   accounts = Object.fromEntries((await pool.query("SELECT * FROM ad_accounts")).rows.map(a => [a.source,a]));
+  hasConversion = await conversionSeen(next.sources.meta.conversion_action);
   current = next;
+  warnings = errors;
   loaded = Date.now();
 }
 // Keep one stored value for the API and the Meta settings form.
@@ -124,7 +136,8 @@ async function update(name, patch, by) {
   await transaction(async db => {
     await db.query("SELECT pg_advisory_xact_lock(88013)");
     const old = (await db.query("SELECT value FROM app_config WHERE name=$1", [name])).rows[0]?.value;
-    const next = schemas[name].safeParse(merge(merge(defaults[name],normalize(name,old || {})),patch));
+    const base=warnings[name] ? current[name] : merge(defaults[name],normalize(name,old || {}));
+    const next = schemas[name].safeParse(merge(base,patch,schemas[name]));
     if (!next.success) throw new Error(next.error.issues.map(e => e.path.join(".") + " " + e.message).join(", "));
     if (name === "utm_registry") for (const [key,row] of Object.entries(old?.adSets || {})) {
       if (row.slug !== next.data.adSets[key]?.slug) throw new Error("An existing slug cannot change");
@@ -147,11 +160,19 @@ async function update(name, patch, by) {
   await refresh(true);
   return get(name);
 }
+async function conversionSeen(action=get("sources").meta.conversion_action) {
+  if (!action) return false;
+  const {rows}=await pool.query(`SELECT EXISTS (SELECT FROM synced WHERE source='meta'
+    AND report IN ('adDays','campaignDays') AND data->'actions' ? $1) seen`,[action]);
+  return rows[0].seen;
+}
 function clientConfig() {
   const c = structuredClone(current.client);
   c.google_ads.customer_id ||= account("google").replace(/\D/g,"");
   c.google_ads.login_customer_id ||= process.env.GOOGLE_ADS_LOGIN_CUSTOMER_ID || "";
   return c;
 }
-module.exports = { refresh, get, all: () => current, update, account, clientConfig,
+module.exports = { conversionSeen,hasConversion:()=>hasConversion,warnings:()=>warnings, refresh, get, all: () => current, update, account, clientConfig,
+  currency: name => /^[A-Z]{3}$/.test(accounts[name]?.currency) ? accounts[name].currency : null,
+  moneyPrefix: name => module.exports.currency(name) ? module.exports.currency(name)+" " : "",
   zone: name => accounts[name]?.zone || "UTC" };

@@ -1,3 +1,4 @@
+import { moneyPrefix } from "./types";
 import {snapshot} from "./client";
 import { bestVariant, getAdTests } from "./adtests";
 import type { AdsClient } from "./client";
@@ -149,7 +150,7 @@ export function fallbackQualifies(
   const cpa = signal.cost / signal.fallback;
   const rate = signal.clicks > 0 ? signal.fallback / signal.clicks : 0;
   if (snap.avgCostPerFallback != null && cpa > snap.avgCostPerFallback / m) {
-    return { ok: false, signal, reason: `cost per ${cfg.fallback_action} $${cpa.toFixed(0)} is not ${m}× better than the Testers average $${snap.avgCostPerFallback.toFixed(0)}` };
+    return { ok: false, signal, reason: `cost per ${cfg.fallback_action} ${moneyPrefix()}${cpa.toFixed(0)} is not ${m}× better than the Testers average ${moneyPrefix()}${snap.avgCostPerFallback.toFixed(0)}` };
   }
   if (snap.avgFallbackRate != null && rate < snap.avgFallbackRate * m) {
     return { ok: false, signal, reason: `${cfg.fallback_action} rate ${(rate * 100).toFixed(1)}% is not ${m}× the Testers average ${(snap.avgFallbackRate * 100).toFixed(1)}%` };
@@ -157,7 +158,7 @@ export function fallbackQualifies(
   return {
     ok: true,
     signal,
-    reason: `${signal.fallback} ${cfg.fallback_action} at $${cpa.toFixed(0)} each (${(rate * 100).toFixed(1)}% of clicks) vs Testers average $${snap.avgCostPerFallback?.toFixed(0) ?? "—"} / ${((snap.avgFallbackRate ?? 0) * 100).toFixed(1)}%`,
+    reason: `${signal.fallback} ${cfg.fallback_action} at ${moneyPrefix()}${cpa.toFixed(0)} each (${(rate * 100).toFixed(1)}% of clicks) vs Testers average ${moneyPrefix()}${snap.avgCostPerFallback?.toFixed(0) ?? "—"} / ${((snap.avgFallbackRate ?? 0) * 100).toFixed(1)}%`,
   };
 }
 

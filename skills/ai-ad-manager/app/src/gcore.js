@@ -506,9 +506,11 @@ async function proposeNegatives(c, meta, prior) {
 // ===========================================================================
 async function weekly(c, meta) {
   const ids = idList(c.campaignIds);
-  const end = dayET(-2), start = dayET(-29), pEnd = dayET(-30), pStart = dayET(-57), s90 = dayET(-91);
+  const end = dayET(-2), start = dayET(-29), pEnd = dayET(-30), pStart = dayET(-57);
+  const s90 = await require("./channels").rangeStart("google",92);
   const hi = num(c.weekly.high_cpc) || 100;
 
+  const qualified = await require("./hubspot").qualifiedAvailable();
   const [perf, cpcBand, lp, bidHist] = await Promise.all([
     q`SELECT id,
           coalesce(sum(cost_micros) FILTER (WHERE date BETWEEN ${start} AND ${end}),0)/1e6 AS sp,
@@ -562,20 +564,22 @@ async function weekly(c, meta) {
   // non-additive across campaigns, fine for a per-campaign ratio.
   const hs = {};
   const h = store.get("sources").hubspot;
+  const startAt=s90+" 00:00:00 "+store.zone("google");
+  const endAt=sync.shift(end,1)+" 00:00:00 "+store.zone("google");
   for (const id of c.campaignIds) {
     const pats = c.campaigns[id].hubspot || [];
     if (!pats.length) continue;
     try {
       const [r] = await q`WITH matches AS (SELECT
-        nullif(data->'properties'->>'createdate','')::timestamptz>=${s90} made,
-        nullif(data->'properties'->>${h.qualified_date_field},'')::timestamptz>=${s90} qual,
-        (data->>'won')::boolean AND nullif(data->'properties'->>'closedate','')::timestamptz>=${s90} won,
+        nullif(data->'properties'->>'createdate','')::timestamptz <@ tstzrange(${startAt},${endAt},'[)') made,
+        nullif(data->'properties'->>${h.qualified_date_field},'')::timestamptz <@ tstzrange(${startAt},${endAt},'[)') qual,
+        (data->>'won')::boolean AND nullif(data->'properties'->>'closedate','')::timestamptz <@ tstzrange(${startAt},${endAt},'[)') won,
         coalesce(nullif(data->'properties'->>'amount_in_home_currency',''),nullif(data->'properties'->>'amount',''))::numeric amount
         FROM synced WHERE source='hubspot' AND report='deals' AND EXISTS (SELECT FROM unnest(${pats}::text[]) p
           WHERE strpos(lower(data->'properties'->>${h.display.source_detail_2}),lower(p))>0 OR strpos(lower(data->'properties'->>'utm_campaign'),lower(p))>0))
         SELECT count(*) FILTER(WHERE made) deals,count(*) FILTER(WHERE qual) qual,sum(amount) FILTER(WHERE qual) qamt,
           count(*) FILTER(WHERE won) won,sum(amount) FILTER(WHERE won) wamt FROM matches`;
-      hs[id] = { deals: num(r?.deals), qual: num(r?.qual), qamt: num(r?.qamt), won: num(r?.won), wamt: num(r?.wamt) };
+      hs[id] = { deals: num(r?.deals), qual: qualified?num(r?.qual):null, qamt: qualified?num(r?.qamt):null, won: num(r?.won), wamt: num(r?.wamt) };
     } catch (e) { console.warn(`[gcore] hubspot ${id}: ${e.message}`); }
   }
 
@@ -590,7 +594,7 @@ async function weekly(c, meta) {
     const sp = num(p.sp), cv = num(p.cv), psp = num(p.psp), pcv = num(p.pcv);
     const cpa = cv ? sp / cv : null, pcpa = pcv ? psp / pcv : null;
     const h = hs[id] || null;
-    const ppd = h && num(p.sp90) > 0 ? h.qamt / num(p.sp90) : null;
+    const ppd = qualified && h && num(p.sp90) > 0 ? h.qamt / num(p.sp90) : null;
     const band = cpcBand.find((x) => String(x.cid) === id);
     const hiShare = band && num(band.vis) > 0 ? num(band.hi) / num(band.vis) : 0;
     const mix = lpMix[id];
@@ -608,7 +612,7 @@ async function weekly(c, meta) {
     if (deepShare >= 0.15 && mix.total >= 1000)
       add(id, "med", `${pctd(deepShare)} of spend (${usd(mix.deep)}) landed on blog / guide / tool pages, not an ad page, the homepage or /pricing. Add URL exclusions to final-URL expansion.`);
     if (ppd !== null && num(p.sp90) >= 10000 && ppd < 0.3)
-      add(id, "med", `Weak pipeline return: ${usd(h.qamt)} qualified pipeline on ${usd(p.sp90)} spend in 90 days (${ppd.toFixed(2)} per $1).`);
+      add(id, "med", `Weak pipeline return: ${usd(h.qamt)} qualified pipeline on ${usd(p.sp90)} spend in 90 days (${ppd.toFixed(2)} per unit spent).`);
     if (sp >= 2000 && cv === 0 && h && h.deals === 0)
       add(id, "med", `${usd(sp)} in 28 days with 0 conversions and 0 HubSpot deals in 90 days. Decide what this campaign is for, or move the money.`);
     const lb = lastBidChange[id];
@@ -619,7 +623,7 @@ async function weekly(c, meta) {
     if (m.geo === "PRESENCE_OR_INTEREST" && m.channel === "SEARCH")
       add(id, "low", `Location targeting is "Presence or interest", so people outside the US/CA who search about it can see ads. Switch to "Presence".`);
     if (ppd !== null && ppd >= 2 && cpa && pcpa && cpa <= pcpa)
-      add(id, "low", `Strongest return in the account (${ppd.toFixed(1)} pipeline per $1, CPA steady or better). Candidate for more budget.`);
+      add(id, "low", `Strongest return in the account (${ppd.toFixed(1)} pipeline per unit spent, CPA steady or better). Candidate for more budget.`);
   }
   const order = { high: 0, med: 1, low: 2 };
   recs.sort((a, b) => order[a.severity] - order[b.severity]);
@@ -627,7 +631,7 @@ async function weekly(c, meta) {
 }
 const pctd = (x) => `${Math.round(x * 100)}%`;
 const bidLabel = (b) => ({ MAXIMIZE_CONVERSION_VALUE: "Max Conversion Value", MAXIMIZE_CONVERSIONS: "Max Conversions" }[b] || b);
-function usd(n) { return `$${r0(n).toLocaleString("en-US")}`; }
+function usd(n) { return `${store.currency("google")||""} ${r0(n).toLocaleString("en-US")}`; }
 
 // ===========================================================================
 // Orchestration

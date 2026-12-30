@@ -224,8 +224,8 @@ async function listAdsInAdGroup(adGroupId) {
       status: r.adGroupAd?.status || null,
       link: (ad.finalUrls && ad.finalUrls[0]) || null,
       finalUrlSuffix: ad.finalUrlSuffix || null,
-      headlines: (rsa.headlines || []).map((h) => h.text).filter(Boolean),
-      descriptions: (rsa.descriptions || []).map((d) => d.text).filter(Boolean),
+      headlines: (rsa.headlines || []).filter(h=>h.text),
+      descriptions: (rsa.descriptions || []).filter(d=>d.text),
       path1: rsa.path1 || null,
       path2: rsa.path2 || null,
       clonable: type === "RESPONSIVE_SEARCH_AD",
@@ -484,6 +484,10 @@ function statusFor(pkg) {
 // LAUNCH_AD_STATUS. Returns { dryRun, adId, resourceName, payloads, appliedRules }
 // — the same contract shape server.js expects from meta.createAd (adId feeds
 // external_id).
+async function tracking(pkg) {
+  return inheritedSuffix(pkg.adGroupId,pkg.name,await campaignNameForAdGroup(pkg.adGroupId));
+}
+
 async function createAd(pkg) {
   if (!pkg.adGroupId) throw new Error("adGroupId is required (target an existing Google ad group).");
   const isLive = live();
@@ -493,8 +497,7 @@ async function createAd(pkg) {
     throw new Error(`RSA copy invalid: ${assets.errors.join("; ")}`);
   }
 
-  const campaignName = await campaignNameForAdGroup(pkg.adGroupId);
-  const utm = await inheritedSuffix(pkg.adGroupId, pkg.name, campaignName);
+  const utm = pkg.utm || await tracking(pkg);
   const ctx = { finalUrlSuffix: utm.suffix, status: statusFor(pkg) };
 
   const operation = buildAdOperation(pkg, ctx, assets);
@@ -527,8 +530,7 @@ async function validateAd(pkg) {
   if (!pkg.adGroupId) throw new Error("adGroupId is required.");
   const assets = normalizeAssets(pkg);
   if (assets.errors.length) return { ok: false, stage: "local", errors: assets.errors };
-  const campaignName = await campaignNameForAdGroup(pkg.adGroupId);
-  const utm = await inheritedSuffix(pkg.adGroupId, pkg.name, campaignName);
+  const utm = pkg.utm || await tracking(pkg);
   const operation = buildAdOperation(pkg, { finalUrlSuffix: utm.suffix, status: statusFor(pkg) }, assets);
   try {
     await mutate("adGroupAds", [operation], { validateOnly: true });
@@ -606,7 +608,7 @@ async function createKeywords(adGroupId, keywords) {
         negative: Boolean(k.negative),
         keyword: { text: k.text, matchType: k.matchType || "BROAD" },
       };
-      if (!k.negative) create.status = "ENABLED";
+      if (!k.negative) create.status = k.status==="ENABLED" ? "ENABLED" : "PAUSED";
       return { create };
     });
   if (!ops.length) return { created: 0, resourceNames: [] };
@@ -622,6 +624,34 @@ async function createKeywords(adGroupId, keywords) {
 // writes even when armed live. Clones ALWAYS land PAUSED.
 
 // Clone ONE Responsive Search Ad into an existing (destination) ad group.
+async function snapshot(pkg) {
+  const src = pkg.sourceAdGroupId;
+  const ads = await listAdsInAdGroup(src);
+  if (pkg.type==="clone_ad") {
+    const source = ads.find(a=>String(a.id)===String(pkg.sourceAdId));
+    if (!source?.clonable || !source.link) throw Error("Choose a source RSA with a final URL");
+    const destCampaignName = pkg.destinationCampaignName || await campaignNameForAdGroup(pkg.destinationAdGroupId);
+    const utm = await inheritedSuffix(pkg.destinationAdGroupId,pkg.newName || source.name || "cloned-ad",destCampaignName);
+    return {ads:[source],destCampaignName,utm};
+  }
+  const ctx = await adGroupContext(src);
+  if (ctx.error) throw Error(ctx.error);
+  const destCampaign = (await listCampaigns()).find(c=>String(c.id)===String(pkg.destinationCampaignId));
+  if (destCampaign?.channelType!=="SEARCH") throw Error("Choose a Search campaign");
+  const keywords = pkg.includeKeywords===false ? [] : await listKeywords(src);
+  for (const a of ads) a.utm={suffix:buildSuffix({source:"google-ads",medium:"paid-search",
+    campaign:slug(destCampaign.name),content:slug(a.name || pkg.newName)})};
+  return {ctx,destCampaign,ads,keywords};
+}
+
+async function setGroupStatus(id,status) {
+  const op={updateMask:"status",update:{resourceName:`customers/${customerId()}/adGroups/${digits(id)}`,
+    status:status==="ACTIVE"?"ENABLED":"PAUSED"}};
+  const dryRun=!live();
+  if (!dryRun || configured()) await mutate("adGroups",[op],{validateOnly:dryRun});
+  return {dryRun};
+}
+
 async function duplicateAd(pkg, opts = {}) {
   const isLive = live() && !opts.forceDryRun;
   const src = pkg.sourceAdGroupId;
@@ -631,7 +661,7 @@ async function duplicateAd(pkg, opts = {}) {
   if (!dest) throw new Error("clone_ad needs a destinationAdGroupId");
   if (!srcAdId) throw new Error("clone_ad needs a sourceAdId");
 
-  const ads = await listAdsInAdGroup(src);
+  const ads = pkg.snapshot.ads;
   const source = ads.find((a) => String(a.id) === String(srcAdId));
   if (!source) throw new Error(`source ad ${srcAdId} not found in ad group ${src}`);
   if (!source.clonable) throw new Error(`ad ${srcAdId} is ${source.type || "a non-RSA ad"} — only RESPONSIVE_SEARCH_AD ads can be cloned`);
@@ -650,8 +680,7 @@ async function duplicateAd(pkg, opts = {}) {
   const assets = normalizeAssets(adPkg);
   if (assets.errors.length) throw new Error(`source RSA can't be re-created: ${assets.errors.join("; ")}`);
 
-  const destCampaignName = pkg.destinationCampaignName || (await campaignNameForAdGroup(dest));
-  const utm = await inheritedSuffix(dest, name, destCampaignName);
+  const {destCampaignName,utm} = pkg.snapshot;
   const operation = buildAdOperation(adPkg, { finalUrlSuffix: utm.suffix, status: "PAUSED" }, assets);
 
   const appliedRules = {
@@ -686,10 +715,9 @@ async function duplicateAdGroup(pkg, opts = {}) {
   if (!destCampaignId) throw new Error("clone_adgroup needs a destinationCampaignId");
   if (!pkg.newName) throw new Error("clone_adgroup needs a newName");
 
-  const ctx = await adGroupContext(src);
+  const {ctx,destCampaign,ads:allAds,keywords} = pkg.snapshot;
   if (ctx.error) throw new Error(`can't read source ad group: ${ctx.error}`);
-  const campaigns = await listCampaigns();
-  const destCampaign = campaigns.find((c) => String(c.id) === String(destCampaignId));
+
   if (!destCampaign) throw new Error(`destination campaign ${destCampaignId} not found`);
   // Google nuance: RSAs + keyword ad groups only exist in SEARCH campaigns. Block
   // a non-SEARCH destination up front (PMax uses asset groups, not ad groups).
@@ -697,13 +725,13 @@ async function duplicateAdGroup(pkg, opts = {}) {
     throw new Error(`destination campaign "${destCampaign.name}" is ${destCampaign.channelType}, not SEARCH — ad groups with RSAs/keywords can only be cloned into a SEARCH campaign`);
   }
 
-  const allAds = await listAdsInAdGroup(src);
+
   const clonable = allAds.filter((a) => a.clonable && a.link);
   const wanted = Array.isArray(pkg.adIds) && pkg.adIds.length
     ? clonable.filter((a) => pkg.adIds.map(String).includes(String(a.id)))
     : clonable;
   const skipped = allAds.filter((a) => !a.clonable).map((a) => ({ id: a.id, name: a.name, type: a.type }));
-  const keywords = pkg.includeKeywords === false ? [] : await listKeywords(src);
+
 
   // Ad-group cpc_bid is only valid when the destination campaign uses manual CPC.
   const carryBid = destCampaign.biddingStrategy === "MANUAL_CPC" && ctx.cpcBid != null;
@@ -718,7 +746,7 @@ async function duplicateAdGroup(pkg, opts = {}) {
     destinationCampaign: `${destCampaign.name} (SEARCH)`,
     newAdGroupName: pkg.newName,
     adGroupType: agType,
-    cpcBid: carryBid ? `$${ctx.cpcBid} (manual CPC campaign)` : "inherit campaign bidding (no ad-group bid)",
+    cpcBid: carryBid ? `${require("./config_store").moneyPrefix("google")}${ctx.cpcBid} (manual CPC campaign)` : "inherit campaign bidding (no ad-group bid)",
     adsToCopy: `${wanted.length} RSA${wanted.length === 1 ? "" : "s"}`,
     adsSkipped: skipped.length ? `${skipped.length} non-RSA skipped: ${skipped.map((s) => s.type).join(", ")}` : "none",
     keywords: keywords.length ? `${posKw} positive + ${negKw} negative` : (pkg.includeKeywords === false ? "not copied (toggle off)" : "none found on source"),
@@ -737,7 +765,7 @@ async function duplicateAdGroup(pkg, opts = {}) {
       plan: {
         newAdGroup: { name: pkg.newName, type: agType, cpcBid: carryBid ? ctx.cpcBid : null, campaign: destCampaign.name },
         ads: plannedAds,
-        keywords: keywords.map((k) => ({ text: k.text, matchType: k.matchType, negative: k.negative })),
+        keywords: keywords.map((k) => ({ text: k.text, matchType: k.matchType, negative: k.negative, status:k.status })),
         skipped,
       },
       payloads: {
@@ -762,13 +790,13 @@ async function duplicateAdGroup(pkg, opts = {}) {
       const adPkg = { adGroupId: newAdGroupId, name: a.name || pkg.newName, headlines: a.headlines, descriptions: a.descriptions, link: a.link, path1: a.path1, path2: a.path2 };
       const assets = normalizeAssets(adPkg);
       if (assets.errors.length) throw new Error(assets.errors.join("; "));
-      const utm = await inheritedSuffix(newAdGroupId, adPkg.name, destCampaign.name);
+      const utm = a.utm;
       const op = buildAdOperation(adPkg, { finalUrlSuffix: utm.suffix, status: "PAUSED" }, assets);
       const out = await mutate("adGroupAds", [op]);
       const rn = out.results?.[0]?.resourceName || null;
       createdAdIds.push(rn ? rn.split("~").pop() : null);
     } catch (e) {
-      adErrors.push({ ad: a.name || a.id, error: e.message });
+      adErrors.push({ unknown:e.sent===null, ad: a.name || a.id, error: e.message });
     }
   }
   let createdKeywordCount = 0;
@@ -777,7 +805,7 @@ async function duplicateAdGroup(pkg, opts = {}) {
       const kw = await createKeywords(newAdGroupId, keywords);
       createdKeywordCount = kw.created;
     } catch (e) {
-      adErrors.push({ keywords: true, error: e.message });
+      adErrors.push({ unknown:e.sent===null, keywords: true, error: e.message });
     }
   }
   return {
@@ -812,6 +840,7 @@ module.exports = {
   createAd,
   createAdGroup,
   createKeywords,
+  tracking,snapshot,setGroupStatus,
   duplicateAd,
   duplicateAdGroup,
   validateAd,

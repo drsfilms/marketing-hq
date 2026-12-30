@@ -24,7 +24,7 @@ COPY . .
 # sandbox first and falls back to --no-sandbox only if the container blocks it.
 USER node
 
-ENV PORT=3000
+ENV NODE_ENV=production PORT=3000
 EXPOSE 3000
 
 CMD ["node", "src/server.js"]

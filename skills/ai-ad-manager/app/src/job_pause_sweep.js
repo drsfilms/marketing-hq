@@ -26,7 +26,7 @@ async function main() {
 
   let result;
   try {
-    result = await pauser.run({ actor: `pause-sweep:${trigger}` });
+    result = await pauser.run({ actor: `pause-sweep:${trigger}`,runId:runRow?.id });
   } catch (err) {
     console.error(`[pause-sweep] evaluation failed: ${err.message}`);
     if (runRow) await db.finishPauseRun(runRow.id, { error: err.message });
@@ -38,7 +38,7 @@ async function main() {
   console.log(
     `[pause-sweep] mode=${result.mode} active=${t.activeAds} proposed=${t.proposed} ` +
       `executed=${result.executed} skipped=${result.skipped} failed=${result.failed} ` +
-      `deferred=${t.deferred} spared=${t.sparedByGuardrail} freed14d=$${t.spendFreed14}`
+      `deferred=${t.deferred} spared=${t.sparedByGuardrail} freed14d=${require("./config_store").moneyPrefix("meta")}${t.spendFreed14}`
   );
   if (t.dataStale) console.log(`[pause-sweep] HELD: ${t.dataStale}`);
   for (const d of result.decisions) {
@@ -46,14 +46,6 @@ async function main() {
       `  [${d.rule}] ${d.adName || d.adId} (${d.adSetName}) — ` +
         `${d.executed ? "PAUSED" : d.error ? `ERROR ${d.error}` : d.skipped || "not armed"}`
     );
-  }
-
-  if (runRow) {
-    try {
-      await db.recordPauseDecisions(runRow.id, result.decisions);
-    } catch (e) {
-      console.error(`[pause-sweep] failed to record decisions: ${e.message}`);
-    }
   }
 
   if (runRow) {

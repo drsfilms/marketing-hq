@@ -62,7 +62,7 @@ async function select(source, account, actor="service") {
         }
       }
       await db.query(`INSERT INTO ad_accounts(source,account) VALUES($1,$2) ON CONFLICT(source)
-        DO UPDATE SET account=excluded.account,zone=null WHERE ad_accounts.account<>excluded.account`,[source,account]);
+        DO UPDATE SET account=excluded.account,zone=null,currency=null WHERE ad_accounts.account<>excluded.account`,[source,account]);
     });
     await config.refresh(true);
     return { account };

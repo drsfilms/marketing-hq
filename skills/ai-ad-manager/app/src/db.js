@@ -5,53 +5,62 @@ const { pool } = require("./database");
 const { badStorageKey } = require("./guards");
 const enabled = () => true;
 
-async function createLaunch({ channel, adSetId, package: pkg }) {
-  const { rows } = await pool.query(
-    `INSERT INTO launches (channel, status, ad_set_id, package)
-     VALUES ($1, 'pending_approval', $2, $3)
-     RETURNING *`,
-    [channel, adSetId, { ...pkg, account: require("./config_store").account(channel) }]
-  );
+const digest = "encode(sha256(convert_to(jsonb_build_array(channel,ad_set_id,package)::text,'UTF8')),'hex')";
+const launchColumns = "*, "+digest+" AS hash";
+
+function metaTags(pkg,id) {
+  const meta=require("./meta");
+  const targets=pkg.targets?.length ? pkg.targets : [{adSetId:id}];
+  return Object.fromEntries(targets.map(({adSetId})=>{
+    const entry=require("./config_store").get("utm_registry").adSets[adSetId];
+    return [adSetId,entry ? meta.utmTagsForAdSet(adSetId,pkg.name).tags : null];
+  }));
+}
+
+async function createLaunch({channel,adSetId,package:input,parentId=null,retryOf=null}) {
+  const config = require("./config_store");
+  const pkg = {...input,account:input.account || config.account(channel)};
+  if (pkg.account !== config.account(channel)) throw Error("Switch back to the original account");
+  delete pkg.results;
+  if (channel==="meta") {
+    await require("./storage").stage(pkg);
+    pkg.currency = config.currency(channel);
+    if (!pkg.type) pkg.urlTags=metaTags(pkg,adSetId);
+    if (pkg.type==="clone_adset") require("./meta").spendPatch(pkg);
+    if (pkg.type==="clone_adset" && !pkg.sourceTargeting)
+      pkg.sourceTargeting=await require("./meta").rawTargeting(pkg.sourceAdSetId);
+  }
+  if (channel==="google" && !pkg.type)
+    pkg.utm=await require("./google").tracking(pkg);
+  if (channel==="google" && pkg.type?.startsWith("clone_") && !pkg.snapshot)
+    pkg.snapshot = await require("./google").snapshot(pkg);
+  const {rows} = await pool.query(`INSERT INTO launches(channel,status,ad_set_id,package,parent_id,retry_of)
+    VALUES ($1,'pending_approval',$2,$3,$4,$5) RETURNING ${launchColumns}`,
+    [channel,adSetId,pkg,parentId,retryOf]);
   return rows[0];
 }
 
+const unsent = `status IN ('pending_approval','rejected','approved','failed','draft') AND external_id IS NULL
+  AND NOT EXISTS (SELECT FROM ad_actions WHERE launch_id=launches.id)`;
+
 async function listLaunches(status) {
-  const { rows } = status
-    ? await pool.query(`SELECT * FROM launches WHERE status = $1 ORDER BY created_at DESC LIMIT 100`, [status])
-    : await pool.query(`SELECT * FROM launches ORDER BY created_at DESC LIMIT 100`);
-  return rows;
+  return (await pool.query(`SELECT ${launchColumns}, (${unsent}) AS can_delete FROM launches
+    WHERE ($1::text IS NULL OR status=$1) ORDER BY created_at DESC LIMIT 100`,[status||null])).rows;
 }
 
-async function getLaunch(id) {
-  const { rows } = await pool.query(`SELECT * FROM launches WHERE id = $1`, [id]);
-  return rows[0] || null;
+async function getLaunch(id,db=pool) {
+  return (await db.query(`SELECT ${launchColumns} FROM launches WHERE id=$1`,[id])).rows[0] || null;
 }
 
-async function updateLaunch(id, { status, externalId, error }) {
-  const { rows } = await pool.query(
-    `UPDATE launches
-        SET status      = COALESCE($2, status),
-            external_id = COALESCE($3, external_id),
-            error       = $4,
-            updated_at  = now()
-      WHERE id = $1
-      RETURNING *`,
-    [id, status || null, externalId || null, error || null]
-  );
-  return rows[0] || null;
-}
-
-// Move a launch from one status to another only if it is still in the first
-// one. Returns the row, or null when another request got there first. Two
-// people approving the same launch at once: exactly one claim wins.
-async function claimLaunch(id, fromStatus, toStatus) {
-  const { rows } = await pool.query(
-    `UPDATE launches
-        SET status = $3, error = NULL, updated_at = now()
-      WHERE id = $1 AND status = $2
-      RETURNING *`,
-    [id, fromStatus, toStatus]
-  );
+// The only way to move a launch. A stale card cannot win the claim.
+async function transition(id,allowed,status,{hash,externalId,error,results,metaVideos,supersededBy,container}={},db=pool) {
+  if (status==="pushing" && !hash) return null;
+  const {rows} = await db.query(`UPDATE launches SET status=$3,error=$4,updated_at=now(),
+    external_id=coalesce($5,external_id), package=package || $6::jsonb,
+    superseded_by=coalesce($7,superseded_by),ad_set_id=coalesce($8,ad_set_id)
+    WHERE id=$1 AND status=ANY($2::text[]) AND ($9::text IS NULL OR ${digest}=$9)
+    RETURNING ${launchColumns}`,[id,allowed,status,error||null,externalId??null,
+      JSON.stringify({results,metaVideos}),supersededBy??null,container??null,hash??null]);
   return rows[0] || null;
 }
 
@@ -66,93 +75,51 @@ async function addEvent(launchId, { actor, action, detail }) {
 // Merge a partial patch into a launch's package JSONB (the launch record is the
 // authoritative source for what gets pushed). Only pending launches are editable.
 async function patchPackage(id, patch) {
+  if (patch.name) {
+    const l=await getLaunch(id);
+    if (l?.channel==="meta") patch.urlTags=metaTags({...l.package,...patch},l.ad_set_id);
+    if (l?.channel==="google") patch.utm=await require("./google").tracking({...l.package,...patch});
+  }
   const { rows } = await pool.query(
     `UPDATE launches
         SET package = package || $2::jsonb, updated_at = now()
       WHERE id = $1 AND status = 'pending_approval'
-      RETURNING *`,
+      RETURNING ${launchColumns}`,
     [id, JSON.stringify(patch)]
   );
   return rows[0] || null;
 }
 
-// Hard-delete a launch + its audit events. Used to clear out terminal test rows
-// from the approvals history (there is no soft-archive; these are junk rows).
 async function deleteLaunch(id) {
-  await pool.query(`DELETE FROM launch_events WHERE launch_id = $1`, [id]);
-  const { rowCount } = await pool.query(`DELETE FROM launches WHERE id = $1`, [id]);
-  return rowCount > 0;
+  return require("./database").transaction(async db=>{
+    const {rows}=await db.query(`SELECT id FROM launches WHERE id=$1 AND ${unsent} FOR UPDATE`,[id]);
+    if (!rows.length) return false;
+    await db.query("DELETE FROM launch_events WHERE launch_id=$1",[id]);
+    return (await db.query("DELETE FROM launches WHERE id=$1 RETURNING id",[id])).rows.length>0;
+  });
 }
-
-// Currently-live launched ads: pushed and not yet replaced by a newer version.
-// Feeds the "Launched ads" management table (both channels).
 async function listLaunched() {
-  const { rows } = await pool.query(
-    `SELECT * FROM launches
-      WHERE status = 'pushed' AND superseded_by IS NULL
-      ORDER BY created_at DESC LIMIT 200`
-  );
-  return rows;
+  return (await pool.query(`SELECT * FROM launches WHERE channel<>'reddit'
+    AND (status='pushed' OR (status='unknown' AND external_id IS NOT NULL))
+    AND superseded_by IS NULL ORDER BY created_at DESC LIMIT 200`)).rows;
 }
 
-// Versioned replace: create a new pending launch from a parent's package + a copy
-// patch, linked back to the parent. Approving+pushing it supersedes the parent.
-async function createRevision(parentId, patch) {
+async function createRevision(parentId,patch) {
   const parent = await getLaunch(parentId);
-  if (!parent) return null;
-  const pkg = { ...parent.package, ...patch };
-  const { rows } = await pool.query(
-    `INSERT INTO launches (channel, status, ad_set_id, package, parent_id)
-     VALUES ($1, 'pending_approval', $2, $3, $4)
-     RETURNING *`,
-    [parent.channel, parent.ad_set_id, pkg, parentId]
-  );
-  return rows[0];
+  if (parent?.status!=="pushed" || parent.package.type?.startsWith("clone_") || parent.channel==="reddit") return null;
+  return createLaunch({channel:parent.channel,adSetId:parent.ad_set_id,package:{...parent.package,...patch},parentId});
 }
 
-// Re-queue a terminal launch: clone its package into a NEW pending_approval launch
-// so it goes back through the same approve gate, leaving the original row in history
-// as the record of what happened. `targets` (optional) narrows the fan-out to a
-// subset — normally just the ad sets that failed. Linked via retry_of, NOT
-// parent_id: parent_id means "this replaces a live ad" and pauses it on push.
-async function createRetry(sourceId, { targets, patch } = {}) {
+async function createRetry(sourceId,{targets,patch}={}) {
   const src = await getLaunch(sourceId);
-  if (!src) return null;
-  const pkg = { ...(src.package || {}), ...(patch || {}) };
-  delete pkg.results; // per-target outcomes of the previous attempt
-  pkg.retryOf = Number(sourceId);
-  if (Array.isArray(targets) && targets.length) {
-    pkg.targets = targets;
-    pkg.adSetId = targets[0].adSetId;
-    pkg.adSetName = targets[0].adSetName;
-  }
-  const adSetId = (pkg.targets && pkg.targets[0] && pkg.targets[0].adSetId) || src.ad_set_id;
-  const { rows } = await pool.query(
-    `INSERT INTO launches (channel, status, ad_set_id, package, retry_of)
-     VALUES ($1, 'pending_approval', $2, $3, $4)
-     RETURNING *`,
-    [src.channel, adSetId, pkg, Number(sourceId)]
-  );
-  return rows[0];
-}
-
-// Store per-target push outcomes on a launch's package (multi-target fan-out).
-// Merges regardless of status (unlike patchPackage, which only edits pending rows).
-async function setResults(id, results) {
-  await pool.query(
-    `UPDATE launches SET package = package || $2::jsonb, updated_at = now() WHERE id = $1`,
-    [id, JSON.stringify({ results })]
-  );
-}
-
-// Mark an old launch replaced by a newer one (called after the new one pushes).
-async function markSuperseded(oldId, newId) {
-  const { rows } = await pool.query(
-    `UPDATE launches SET superseded_by = $2, status = 'superseded', updated_at = now()
-      WHERE id = $1 RETURNING *`,
-    [oldId, newId]
-  );
-  return rows[0] || null;
+  if (!src || !["failed","rejected"].includes(src.status) || src.external_id) return null;
+  const pkg = {...src.package,...patch,retryOf:Number(sourceId)};
+  delete pkg.videoCheck;
+  if (pkg.metaVideos) pkg.metaVideos = Object.fromEntries(Object.entries(pkg.metaVideos)
+    .filter(([size,v])=>v?.key && v.key===pkg.videoKeys?.[size] && v.state!=="error"));
+  if (targets?.length) Object.assign(pkg,{targets,...targets[0]});
+  return createLaunch({channel:src.channel,adSetId:targets?.[0]?.adSetId || src.ad_set_id,
+    package:pkg,parentId:src.parent_id,retryOf:sourceId});
 }
 
 // --- Creative library --------------------------------------------------------
@@ -846,7 +813,7 @@ async function markPauseResumed(adId, actor) {
   const { rowCount } = await pool.query(
     `UPDATE pause_decisions
         SET resumed_at = now(), resumed_by = $2
-      WHERE ad_id = $1 AND action = 'pause' AND resumed_at IS NULL`,
+      WHERE ad_id = $1 AND action = 'pause' AND executed = true AND resumed_at IS NULL`,
     [String(adId), actor || "web"]
   );
   return rowCount;
@@ -893,11 +860,8 @@ module.exports = {
   listLaunched,
   createRevision,
   createRetry,
-  setResults,
-  markSuperseded,
+  transition,
   getLaunch,
-  updateLaunch,
-  claimLaunch,
   addEvent,
   patchPackage,
   deleteLaunch,

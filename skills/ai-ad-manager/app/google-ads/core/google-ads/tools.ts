@@ -65,6 +65,7 @@ export function createAdsTools(ctx: AgentRunContext) {
         updatedAt: z.string(),
       }),
       execute: async (input) => {
+        if (input.key==="blocked_terms") throw Error("Only a person can edit blocked_terms in Settings");
         const saved = await memorySet(
           ctx.client.client_key,
           input.key,
@@ -385,7 +386,7 @@ export function createAdsTools(ctx: AgentRunContext) {
     rebalance_budgets: createTool({
       id: "rebalance_budgets",
       description:
-        "Set Testing and Winners daily budgets in dollars. Cuts apply immediately. Any INCREASE (to either campaign) is not applied: it returns pendingApproval and waits for a human on the Changes tab — say so in the report, and do not re-propose the same increase while one is pending. Will not move a campaign more than max_daily_shift_pct.",
+        "Set Testing and Winners daily budgets in the account currency. Cuts apply immediately. Any INCREASE (to either campaign) is not applied: it returns pendingApproval and waits for a human on the Changes tab — say so in the report, and do not re-propose the same increase while one is pending. Will not move a campaign more than max_daily_shift_pct.",
       inputSchema: z.object({
         testingDaily: z.number().nonnegative(),
         winnersDaily: z.number().nonnegative(),

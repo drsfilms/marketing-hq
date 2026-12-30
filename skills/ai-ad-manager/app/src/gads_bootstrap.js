@@ -32,7 +32,7 @@ const norm = (s) => String(s || "").toLowerCase().replace(/\s+/g, " ").trim();
 async function liveState(ids) {
   const list = ids.join(",");
   const [camps, groups, kws, ads, negs, links, sets, agNegs] = await Promise.all([
-    google.search(`SELECT campaign.id, campaign.name, campaign.status, campaign.campaign_budget,
+    google.search(`SELECT campaign.id, campaign.name, campaign.status, campaign.campaign_budget, campaign_budget.explicitly_shared, campaign_budget.reference_count,
         campaign.ai_max_setting.enable_ai_max FROM campaign WHERE campaign.id IN (${list})`),
     google.search(`SELECT campaign.id, ad_group.id, ad_group.name, ad_group.status FROM ad_group
         WHERE campaign.id IN (${list}) AND ad_group.status != 'REMOVED'`),
@@ -77,6 +77,11 @@ async function buildPlan() {
     const id = ids[role];
     const live = st.camps.find((r) => r.campaign.id === id);
     if (!live) { problems.push(`${role} campaign ${id} not found`); continue; }
+    if (!live.campaign.campaignBudget || live.campaignBudget?.explicitlyShared || Number(live.campaignBudget?.referenceCount)>1 ||
+        st.camps.some(c=>c!==live && c.campaign.campaignBudget===live.campaign.campaignBudget)) {
+      problems.push(role+" needs its own budget");
+      continue;
+    }
     const spec = build.campaigns[role];
     const tis = spec.target_impression_share;
     const mask = [
@@ -99,9 +104,9 @@ async function buildPlan() {
       update.aiMaxSetting = { enableAiMax: false };
       mask.push("ai_max_setting.enable_ai_max");
     }
-    add(`${live.campaign.name}: Search only, fixed tracking template, ${tis.location} ${tis.fraction * 100}% @ max $${tis.cpc_ceiling} CPC${update.aiMaxSetting ? ", AI Max OFF" : ""}`,
+    add(`${live.campaign.name}: Search only, fixed tracking template, ${tis.location} ${tis.fraction * 100}% @ max ${require("./config_store").moneyPrefix("google")}${tis.cpc_ceiling} CPC${update.aiMaxSetting ? ", AI Max OFF" : ""}`,
       { campaignOperation: { update, updateMask: mask.join(",") } });
-    add(`${live.campaign.name}: daily budget $${spec.daily_budget}`, {
+    add(`${live.campaign.name}: daily budget ${require("./config_store").moneyPrefix("google")}${spec.daily_budget}`, {
       campaignBudgetOperation: {
         update: { resourceName: live.campaign.campaignBudget, amountMicros: String(Math.round(spec.daily_budget * 1e6)) },
         updateMask: "amount_micros",
@@ -236,6 +241,7 @@ function partialErrors(json) {
 async function run(mode) {
   const plan = await buildPlan();
   const base = { summary: plan.summary, operations: plan.ops.length, problems: plan.problems, statuses: plan.statuses };
+  if (mode==="apply" && plan.problems.length) return {mode,...base,refused:plan.problems.join(". ")};
   if (mode === "plan" || plan.ops.length === 0) return { mode, ...base };
   if (mode === "apply") {
     const locked = gadsLocks.applyRefusal();

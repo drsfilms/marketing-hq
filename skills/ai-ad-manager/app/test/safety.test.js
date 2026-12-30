@@ -102,6 +102,72 @@ test("Google account safeguards",async t=>{
   const action=async tool=>one("SELECT * FROM google_ads_actions WHERE tool=$1 ORDER BY created_at DESC LIMIT 1",[tool]);
   const budget=(n,testingDaily,winnersDaily)=>tools(n).then(x=>x.rebalance_budgets.execute({testingDaily,winnersDaily,reason:"test"}));
 
+  await t.test("The agent cannot clear a person's blocked terms",async()=>{
+    const editor=(await tools("memory")).memory_set;
+    await assert.rejects(editor.execute({key:"blocked_terms",value:"[]"}),/person/);
+  });
+
+  await t.test("Winners pauses require spend, poor CPA and an enabled group at both reads",async()=>{
+    const {pauseAdGroup}=await load("writes");
+    const client=structuredClone(cfg);
+    client.winners_guardrails={...cfg.winners_guardrails,target_cpa:200,demote_min_spend:200,demote_cpa_multiple:2};
+    let status="ENABLED",live="ENABLED",cost=300,conversions=12,sends=0;
+    const rows=s=>["71","72"].map(id=>({adGroup:{id,status:id==="71"?s:"ENABLED"},adGroupAd:{status:"ENABLED",ad:{id}}}));
+    const ads={
+      report:async report=>report==="ads"?rows(status):report==="adDays"?
+        [{adGroupAd:{ad:{id:"71"}},metrics:{costMicros:cost*1e6,conversions}}]:[],
+      search:async()=>rows(live),
+      mutate:async()=>{sends++;return {};},
+    };
+    const pause=()=>pauseAdGroup(ads,client,{adGroupId:"71",campaign:"winners",dryRun:false});
+    assert.equal((await pause()).applied,false);
+    cost=100;conversions=0;
+    assert.equal((await pause()).applied,false);
+    cost=600;conversions=1;status="PAUSED";
+    assert.equal((await pause()).applied,false);
+    status="ENABLED";live="PAUSED";
+    assert.equal((await pause()).applied,false);
+    assert.equal(sends,0);
+    live="ENABLED";
+    const result=await pause();
+    assert.equal(result.detail.previousStatus,"ENABLED");
+    assert.equal(sends,1);
+  });
+
+  await t.test("Shared and reused budgets stop both the agent and bootstrap",async t=>{
+    const {liveBudgets}=await load("writes");
+    const get=config.get;
+    t.mock.method(config,"get",name=>name==="testers_build"?{campaigns:{testing:{daily_budget:50},winners:{daily_budget:50}},ad_groups:[]}:get(name));
+    const api=require("../src/google");
+    let rows;
+    t.mock.method(api,"search",async query=>query.includes("campaign_budget.reference_count")?rows:[]);
+    t.mock.method(api,"post",async()=>assert.fail("Unexpected write"));
+    for (const fields of [{explicitlyShared:true},{referenceCount:"2"},{}]) {
+      rows=["4","5"].map(id=>{
+        const resourceName=Object.keys(fields).length?id:"1";
+        return {campaign:{id,campaignBudget:resourceName,status:"PAUSED"},campaignBudget:{resourceName,...fields}};
+      });
+      await assert.rejects(liveBudgets({search:api.search},["4","5"]),/Shared/);
+      assert.match((await require("../src/gads_bootstrap").run("apply")).refused,/own budget/);
+    }
+  });
+
+  await t.test("HTML edits omit photo bytes and retry ambiguous edits with guidance",async t=>{
+    const editor=require("../src/editor");
+    const photo="data:image/png;base64,"+"A".repeat(350000);
+    let attempts=0;
+    t.mock.method(ai,"llm",async({messages})=>{
+      assert.ok(!JSON.stringify(messages).includes("data:image/png"));
+      if(attempts++) assert.match(messages.at(-1).content,/exactly one match/);
+      const edits=[attempts===1?{find:"old",replace:"new"}:{find:"<b>old",replace:"<b>new"}];
+      return {choices:[{message:{content:JSON.stringify({edits})}}]};
+    });
+    const html='<img src="'+photo+'"><b>old</b>old';
+    const out=await editor.aiEdit({html,instruction:"Change bold text"});
+    assert.equal(attempts,2);
+    assert.ok(out.html===html.replace("<b>old","<b>new"));
+  });
+
   await t.test("Keyword Planner receives numeric IDs and returns volume and bids",async()=>{
     const r=await require("../src/research").lookup("keywords_for_site/live",{target:"example.org",limit:7});
     assert.deepEqual(idea.urlSeed,{url:"https://example.org"});
@@ -204,6 +270,30 @@ test("Google account safeguards",async t=>{
   await t.test("Lost validation never becomes an unknown write",async()=>{
     await assert.rejects(require("../src/google").post("googleAds:mutate",{mutateOperations:[],validateOnly:true}),e=>e.sent===false && e.validateOnly);
     assert.equal(await one("SELECT * FROM ad_actions"),undefined);
+  });
+
+  await t.test("Google clone sends the approved pins and URL to the destination group",async t=>{
+    const request=require("./request");
+    await config.update("sources",{writes_enabled:true},"test");
+    const ad={id:"91",type:"RESPONSIVE_SEARCH_AD",finalUrls:["https://example.org/seen"],
+      responsiveSearchAd:{headlines:[{text:"First",pinnedField:"HEADLINE_1"},{text:"Second"},{text:"Third"}],
+        descriptions:[{text:"Body"},{text:"More"}]}};
+    t.mock.method(google,"search",async(id,q)=>q.includes("FROM ad_group_ad")?[{adGroupAd:{ad}}]:[]);
+    const calls=[];
+    t.mock.method(google,"mutateResource",async(id,resource,ops)=>{
+      calls.push(ops[0]);
+      return {results:[{resourceName:"customers/"+id+"/adGroupAds/62~92"}]};
+    });
+    const {launch:l}=await request("POST","/api/launch",{channel:"google",type:"clone_ad",sourceAdGroupId:"61",
+      sourceAdId:"91",destinationAdGroupId:"62"},{},201);
+    ad.finalUrls[0]="https://example.org/changed";
+    const url="/api/launch/"+l.id;
+    await request("POST",url+"/approve",{hash:l.hash});
+    assert.deepEqual(calls[0].create.ad.responsiveSearchAd.headlines[0],{text:"First",pinnedField:"HEADLINE_1"});
+    assert.deepEqual(calls[0].create.ad.finalUrls,["https://example.org/seen"]);
+    await request("POST",url+"/resume",{});
+    assert.match(calls[1].update.resourceName,/62~92$/);
+    await config.update("sources",{writes_enabled:false},"test");
   });
 
   await t.test("Approval waits through read failure, stale data, cap and lock",async()=>{
@@ -342,7 +432,7 @@ test("Google account safeguards",async t=>{
 
   await t.test("Resume bypasses serving health but still needs fresh reports",async()=>{
     const {id}=await one(`INSERT INTO google_ads_actions(client_key,customer_id,run_id,tool,input,result,dry_run)
-      VALUES('default',$1,'test','pause_ad_group','{"adGroupId":"61"}','{"applied":true}',false) RETURNING id`,[account]);
+      VALUES('default',$1,'test','pause_ad_group','{"adGroupId":"61"}','{"applied":true,"detail":{"previousStatus":"ENABLED"}}',false) RETURNING id`,[account]);
     await pool.query("UPDATE sync_state SET last_error='Read failed' WHERE report='campaignDays'");
     await assert.rejects(undoChange(id),/stale/);
     await sync.prepare("google");

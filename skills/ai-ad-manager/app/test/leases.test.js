@@ -15,8 +15,9 @@ const sync = require("../src/sync");
 const empty = async () => [];
 const posts = [];
 Object.assign(meta,{
+  all:async()=>[],
   connected:()=>true, accountInfo:async()=>({timezone_name:"America/New_York"}),
-  campaigns:empty, adSets:empty, ads:empty, insights:empty,
+  campaigns:empty, adSets:empty, ads:empty, insights:async(id,r)=>r.level==="campaign"?[{campaign_id:"9",date:r.start,actions:{lead:1}}]:[],
   post:async path=>{ posts.push(path); return {success:true}; },
 });
 const pause = id => require("../src/meta").setAdStatus(id,"PAUSED","pause");

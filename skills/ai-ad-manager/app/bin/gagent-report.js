@@ -16,7 +16,8 @@ const has = (f) => args.includes(f);
 
 const {get:appGet,post:appPost,appUrl}=require("./_app");
 
-const usd = (n) => `$${Math.round(Number(n) || 0).toLocaleString("en-US")}`;
+let currency;
+const usd = (n) => `${currency} ${Math.round(Number(n) || 0).toLocaleString("en-US")}`;
 const num = (n) => (Number(n) || 0).toLocaleString("en-US", { maximumFractionDigits: 1 });
 function whenET(iso) {
   return new Date(iso).toLocaleString("en-US", { timeZone: "America/New_York", weekday: "short", month: "short", day: "numeric" });
@@ -31,8 +32,8 @@ function vsLine(b) {
   const y = b.yesterday, p = b.prior7;
   const avgClk = p.clk / 7, avgImpr = p.impr / 7;
   const dc = pct(y.clk, avgClk), di = pct(y.impr, avgImpr);
-  const cpc = y.cpc == null ? "—" : `$${y.cpc.toFixed(0)}`;
-  const pcpc = p.cpc == null ? "—" : `$${p.cpc.toFixed(0)}`;
+  const cpc = y.cpc == null ? "—" : `${currency} ${y.cpc.toFixed(0)}`;
+  const pcpc = p.cpc == null ? "—" : `${currency} ${p.cpc.toFixed(0)}`;
   return { dc, di, text: `${num(y.impr)} impr (${di == null ? "—" : `${di > 0 ? "+" : ""}${di}%`}), ${num(y.clk)} clicks (${dc == null ? "—" : `${dc > 0 ? "+" : ""}${dc}%`}), CPC ${cpc} vs ${pcpc}` };
 }
 
@@ -115,6 +116,7 @@ function main() {
   const base=appUrl();
   let data;
   try {
+    currency=appGet("/api/config").currencies.google || "";
     data = appGet("/api/gads-agent/digest");
   } catch (e) {
     console.error(`app request failed: ${e.message}`);

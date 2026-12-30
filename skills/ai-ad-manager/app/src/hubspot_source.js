@@ -20,4 +20,4 @@ async function missingFields() {
   return missing;
 }
 
-module.exports = { connected:api.connected, deals:api.deals, contacts:api.contacts, properties, missingFields };
+module.exports = { connected:api.connected, fields:api.fields, deals:api.deals, contacts:api.contacts, properties, missingFields };

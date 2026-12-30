@@ -279,7 +279,7 @@ async function setupStatus() {
       `channel ${c.channel} · display ${c.display ? "ON" : "off"} · search partners ${c.searchPartners ? "ON" : "off"}`,
       "Search network only: turn off Display and Search Partners."));
     checks.push(check(`${role}_budget_own`, `${name}: own (unshared) budget`, c.sharedBudget ? "fail" : "pass",
-      c.dailyBudget != null ? `$${c.dailyBudget.toFixed(0)}/day${c.sharedBudget ? " (SHARED)" : ""}` : null,
+      c.dailyBudget != null ? `${require("./config_store").moneyPrefix("google")}${c.dailyBudget.toFixed(0)}/day${c.sharedBudget ? " (SHARED)" : ""}` : null,
       "Give it its own budget — the agent rebalances Testers/Winners budgets and must never move a shared one."));
     checks.push(check(`${role}_tracking`, `${name}: tracking template / URL suffix`,
       c.trackingTemplate || c.finalUrlSuffix ? "pass" : "warn",
@@ -289,8 +289,8 @@ async function setupStatus() {
   const t = found.value.testing, w = found.value.winners;
   const combined = (t?.dailyBudget || 0) + (w?.dailyBudget || 0);
   if (t || w) {
-    checks.push(check("budget_cap", `Testers + Winners budgets ≤ $${cfg.budget.max_total_daily_budget}/day`,
-      combined <= cfg.budget.max_total_daily_budget + 1e-6 ? "pass" : "fail", `$${combined.toFixed(0)}/day combined`,
+    checks.push(check("budget_cap", `Testers + Winners budgets ≤ ${require("./config_store").moneyPrefix("google")}${cfg.budget.max_total_daily_budget}/day`,
+      combined <= cfg.budget.max_total_daily_budget + 1e-6 ? "pass" : "fail", `${require("./config_store").moneyPrefix("google")}${combined.toFixed(0)}/day combined`,
       "Lower the budgets — the agent can rebalance under the cap but never raise it."));
   }
 

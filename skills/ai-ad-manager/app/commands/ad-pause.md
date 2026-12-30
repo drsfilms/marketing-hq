@@ -20,6 +20,9 @@ With no argument, read the latest sweep. Use `--preview` for the current synced 
 `--run-id` for a past sweep. Use `--run` only when the user asks for a new sweep. It syncs Meta and can pause
 ads if both deploy switches and the pause setting are on.
 
+Check the selected conversion exists in imported history. Resume uses the manual write switch. Report a dry run
+as a preview and leave the decision open.
+
 Report how many ads were proposed, paused, skipped and failed. Include ads skipped for incomplete history.
 If the launch date is too recent, set it to the actual launch date and sync again before previewing. Meta only
 allows 37 months of history. Include the reason for any stale data and a link

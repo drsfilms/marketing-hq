@@ -171,7 +171,7 @@ function makeRoom(adSetId, label, incoming = 1) {
   const paused = ads.filter((a) => a.status === "PAUSED");
   if (!paused.length) die(`${label} is at ${ads.length}/${AD_CAP} with no paused ads to archive — make room by hand`);
   const perf=Object.fromEntries(appPost("/api/meta/ads/performance",{adIds:paused.map(a=>a.id)}).map(r=>[r.ad_id,r]));
-  const ranked = paused
+  const ranked = paused.filter(a=>perf[a.id])
     .map((a) => ({ ...a, im: Number((perf[a.id] || {}).im || 0), cl: Number((perf[a.id] || {}).cl || 0), cv: Number((perf[a.id] || {}).cv || 0) }))
     .filter((a) => a.cv === 0)
     .sort((x, y) => (x.im ? x.cl / x.im : 0) - (y.im ? y.cl / y.im : 0) || y.im - x.im);

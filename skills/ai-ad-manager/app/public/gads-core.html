@@ -82,7 +82,8 @@ const key = qs.get("k");
 const auto = qs.get("auto") === "1";
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;" }[c]));
-const usd = (n) => "$" + Math.round(Number(n) || 0).toLocaleString("en-US");
+let currency="";
+const usd = (n) => currency+" " + Math.round(Number(n) || 0).toLocaleString("en-US");
 let data = null;
 
 async function api(path, opts) {
@@ -93,6 +94,7 @@ async function api(path, opts) {
 }
 
 async function load() {
+  currency=(await api("/api/config")).currencies.google||"";
   data = await api(runId ? `/api/gcore/run/${encodeURIComponent(runId)}` : "/api/gcore/latest");
   render();
 }
@@ -136,9 +138,9 @@ function checkedIds() { return [...document.querySelectorAll("#negs input[type=c
 function summarize(out, verb) {
   const r = out.results || [];
   const ok = r.filter((x) => x.status === "applied").length;
-  const failed = r.filter((x) => x.status === "failed");
+  const failed = r.filter((x) => x.status !== "applied");
   let html = `<b>${ok} negative${ok === 1 ? "" : "s"} ${verb} in Google Ads.</b>`;
-  if (failed.length) html += ` ${failed.length} failed: ${failed.map((f) => esc(f.term)).join(", ")}.`;
+  if (failed.length) html += ` ${failed.length} failed: ${failed.map(f=>esc(f.term+" ("+f.status+") "+(f.error||""))).join(", ")}.`;
   if (out.skipped) html += ` ${out.skipped} were already handled.`;
   if (out.note) html = esc(out.note) + ".";
   banner(failed.length ? "err" : "ok", html);

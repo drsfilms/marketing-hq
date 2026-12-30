@@ -1,3 +1,4 @@
+import { moneyPrefix } from "./types";
 import { listEnabledAdGroups } from "./account-state";
 import {
   assessPromoteBrandGuard,
@@ -380,7 +381,7 @@ export async function promoteSearchTerm(
   // primary action. Needs the Ads API — per-action counts are not in the reports.
   let basis: "primary" | "plg_fallback" = "primary";
   let basisReason = match
-    ? `${match.conversions} ${testingActions(client).join(" + ")} at ${match.cpa != null ? `$${match.cpa.toFixed(0)}` : "—"} CPA`
+    ? `${match.conversions} ${testingActions(client).join(" + ")} at ${match.cpa != null ? `${moneyPrefix()}${match.cpa.toFixed(0)}` : "—"} CPA`
     : "";
   let sourceAdGroupId: string | null = match?.adGroupId ?? null;
   if (primaryMiss) {
@@ -532,9 +533,15 @@ export async function pauseAdGroup(
   const groups = await getAdTests(ads, client, role, client.ad_tests.group_writeoff_days);
   const group = groups.find((g) => g.adGroupId === input.adGroupId);
   if (!group) return refuse("not_in_campaign", input.dryRun, `ad group ${input.adGroupId} is not in ${role}`);
+  if (group.status!=="ENABLED") return refuse("invalid_scope",input.dryRun,"Group is not enabled");
   const enabled = groups.filter((g) => g.status === "ENABLED");
 
   if (role === "winners") {
+    const bar = client.winners_guardrails;
+    const {cost,conversions}=group.totals;
+    if (!(cost>=bar.demote_min_spend && (conversions===0 ||
+        (conversions>0 && cost/conversions>bar.target_cpa*bar.demote_cpa_multiple))))
+      return refuse("insufficient_evidence",input.dryRun,"Winners spend or CPA below the demotion bar");
     const winnersEnabled = await listEnabledAdGroups(client, campaign);
     if (Math.min(enabled.length, winnersEnabled.length || enabled.length) <= 1) {
       return refuse("last_winners_group", input.dryRun);
@@ -544,6 +551,12 @@ export async function pauseAdGroup(
     if (!verdict.ok) return refuse("insufficient_evidence", input.dryRun, verdict.reason);
   }
 
+  if (!/^\d+$/.test(input.adGroupId)) return refuse("invalid_scope",input.dryRun);
+  const current=await ads.search<{adGroup:{id:string;status:string}}>(
+    `SELECT ad_group.id, ad_group.status FROM ad_group WHERE campaign.id = ${campaign} AND ad_group.status = 'ENABLED'`);
+  const prior=current.find(row=>String(row.adGroup.id)===input.adGroupId)?.adGroup.status;
+  if (prior!=="ENABLED") return refuse("invalid_scope",input.dryRun,"Group is no longer enabled");
+  if (role==="winners" && current.length<=1) return refuse("last_winners_group",input.dryRun);
   const customer = cid(client);
   const result = await ads.mutate(
     [
@@ -564,7 +577,7 @@ export async function pauseAdGroup(
     applied: !input.dryRun,
     dryRun: input.dryRun,
     resourceNames: result.resourceNames,
-    detail: { campaign: role, adGroupName: group.adGroupName, totals: group.totals },
+    detail: { previousStatus:prior,campaign: role, adGroupName: group.adGroupName, totals: group.totals },
   };
 }
 
@@ -613,7 +626,7 @@ export async function pauseAd(
 
 type LiveBudgetRow = {
   campaign?: { id?: string | number };
-  campaignBudget?: { resourceName?: string; amountMicros?: string | number };
+  campaignBudget?: { resourceName?: string; amountMicros?: string | number; explicitlyShared?: boolean; referenceCount?: string | number };
 };
 
 /**
@@ -627,9 +640,12 @@ export async function liveBudgets(
   ids: string[],
 ): Promise<{ campaignId: string; daily: number; resourceName: string }[]> {
   const rows = await ads.search<LiveBudgetRow>(`
-    SELECT campaign.id, campaign_budget.resource_name, campaign_budget.amount_micros
+    SELECT campaign.id, campaign_budget.resource_name, campaign_budget.explicitly_shared, campaign_budget.reference_count, campaign_budget.amount_micros
     FROM campaign
     WHERE campaign.id IN (${ids.map((id) => id.replace(/\D/g, "")).join(", ")})`);
+  if (rows.some(r=>r.campaignBudget?.explicitlyShared || Number(r.campaignBudget?.referenceCount)>1) ||
+      new Set(rows.map(r=>r.campaignBudget?.resourceName)).size!==rows.length)
+    throw Error("Shared budgets cannot be changed");
   return rows.map((row) => ({
     campaignId: String(row.campaign?.id ?? ""),
     daily: Number(row.campaignBudget?.amountMicros ?? 0) / 1_000_000,

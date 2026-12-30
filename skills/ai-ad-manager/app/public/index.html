@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>AI Ad Manager</title>
-  <script src="https://cdn.jsdelivr.net/npm/chart.js@4/dist/chart.umd.min.js"></script>
+  <script src="/chart.js"></script>
   <style>
     :root {
       /*  registry house style (tam-map, enrichment-tables): zinc neutrals, orange #ff7700, ink #131316. */
@@ -399,7 +399,7 @@
     .modal { box-shadow:var(--shadow-lg); }
     .ed { background:#fff; border-radius:12px; }
     .err { color:#e7000b; }
-    @media (max-width:760px) { aside { padding:8px; } aside .brand { padding:0; } main { padding:0 12px 40px; } .head { margin:0 -12px 14px; } }
+    @media (max-width:760px) { aside { width:100%; padding:8px; overflow-x:auto; } aside .brand { flex:none; } nav { flex-wrap:nowrap; white-space:nowrap; } main { width:100%; min-width:0; } aside .brand { padding:0; } main { padding:0 12px 40px; } .head { margin:0 -12px 14px; } }
   </style>
 </head>
 <body>
@@ -522,7 +522,7 @@
               <label>Budget</label>
               <div class="guard">
                 <label class="opt"><input type="radio" name="clbudget" value="cbo" checked/><span><span class="oname">Use campaign budget (CBO)</span><br/><span class="ometa">Inherits the campaign's shared budget — no ad-set budget. Default.</span></span></label>
-                <label class="opt"><input type="radio" name="clbudget" value="cap"/><span><span class="oname">Set an ad-set daily spend cap</span> <input id="clCap" style="width:110px;display:inline-block" placeholder="$/day"/></span></label>
+                <label class="opt"><input type="radio" name="clbudget" value="cap"/><span><span class="oname">Set an ad-set daily spend cap</span> <input id="clCap" style="width:110px;display:inline-block" type="number" min="0" step="any" placeholder="Per day"/></span></label>
               </div>
             </div>
 
@@ -556,7 +556,7 @@
       <section id="gcloneView" hidden>
         <div class="head">
           <div><h1>Clone Google Ads <span id="gclMode" class="mode">—</span></h1>
-            <div class="sub">Google has no copy API — this reads the source and re-creates it. Clone a single ad, or a whole ad group with its ads + keywords, into wherever you pick. Lands <strong>PAUSED</strong> for review — always. Reads live from Google — campaigns you build there appear here.</div></div>
+            <div class="sub">Google has no copy API — this reads the source and re-creates it. Clone a single ad, or a whole ad group with its ads + keywords, into wherever you pick. Lands <strong>PAUSED</strong> for review — always. Sync in Settings to refresh the campaign list.</div></div>
           <button class="btn" onclick="loadGClone()" title="Refresh synced campaigns">↻ Refresh</button>
         </div>
         <div id="gclError" class="err" hidden></div>
@@ -666,7 +666,7 @@
       <section id="pauserView" hidden>
         <div class="head">
           <div><h1>Pause engine <span id="pzMode" class="mode">—</span></h1>
-            <div class="sub">Retires underperforming ads daily (9am ET) so winners get delivery and new ads get a fair test. <b>CTR selects candidates; conversions veto.</b></div></div>
+            <div class="sub">Preview the daily pause sweep. Ads with conversions stay on.</div></div>
           <div style="display:flex;gap:8px;align-items:center">
             <button id="pzRefresh" class="btn">Refresh dry run</button>
             <button id="pzRun" class="btn primary">Run sweep now</button>
@@ -687,7 +687,7 @@
 
         <div class="card">
           <h2>Would pause now <span class="pill" id="pzCountPill">—</span></h2>
-          <p class="cardsub">Worst-first. Rules in precedence order: <b>dead_clicks</b> (spend, no clicks) · <b>peer_ctr</b> (below half the ad set's CTR on both 7d and 14d) · <b>concept_no_conversions</b> (concept over 3&times; the $335 proven CAC with nothing to show) · <b>active_cap</b> (over the per-ad-set ceiling).</p>
+          <p class="cardsub">Worst-first. Rules in precedence order: <b>dead_clicks</b> (spend, no clicks) · <b>peer_ctr</b> (below the configured share of the ad set's CTR on both 7d and 14d) · <b>concept_no_conversions</b> (above the configured spend limit without a conversion) · <b>active_cap</b> (over the per-ad-set ceiling).</p>
           <div id="pzEmpty" class="muted" style="font-size:13px;">Nothing meets the pause criteria.</div>
           <div class="tblwrap"><table id="pzTable" hidden>
             <thead><tr><th class="l">Ad</th><th class="l">Ad set</th><th class="l">Rule</th><th>Spend 14d</th><th class="l">Why</th></tr></thead>
@@ -719,7 +719,7 @@
       <section id="gagentView" hidden>
         <div class="head">
           <div><h1>Google Ads agent <span id="gaMode" class="mode">—</span></h1>
-            <div class="sub">Only the two automated campaigns: <b id="gaTestName">Testers</b> tests phrase keywords, and a search term that earns a goal conversion under the CPA bar moves to <b id="gaWinName"> - Winners</b> as its own exact-match keyword. The agent runs daily at 8am ET and never writes to any other campaign.</div></div>
+            <div class="sub">Only the two automated campaigns: <b id="gaTestName">Testers</b> tests phrase keywords, and a search term that earns a goal conversion under the CPA bar moves to <b id="gaWinName"> - Winners</b> as its own exact-match keyword. Enable the daily run in Settings.</div></div>
           <div class="ranges" id="gaTabs">
             <button data-tab="overview" aria-pressed="true">Overview</button>
             <button data-tab="changes" aria-pressed="false">Changes <span id="gaPendingCount"></span></button>
@@ -950,7 +950,9 @@
 
   <script>
   //// ---- helpers ----
-  const usd = n => "$" + Math.round(Number(n)||0).toLocaleString();
+  const currencies={};
+  const usd = (n,source=["google","gagent","gclone"].includes(state.view)?"google":"meta") =>
+    (currencies[source]?currencies[source]+" ":"")+Number(n||0).toLocaleString(undefined,{maximumFractionDigits:2});
   const int = n => (Math.round(Number(n)||0)).toLocaleString();
   const ratio = n => (Number(n)||0).toFixed(2);
   const esc = s => (s ?? "").toString().replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
@@ -1021,6 +1023,8 @@
       const d = await (await fetch(`/api/overview?channel=${state.channel}&range=${state.range}`)).json();
       if (d.error) throw new Error(d.error);
       lastOverview = d;
+      currencies[d.channelKey]=d.currency;
+      document.getElementById("chTitle").textContent=d.channel+" · From "+d.start;
       renderFreshness(d.freshness);
       renderTiles(d); renderChart(d); renderCampaigns(d);
       loadRoi(d.totals.spend || 0);
@@ -1065,7 +1069,7 @@
         backgroundColor:"rgba(255,119,0,0.10)", fill:true, tension:0.3, pointRadius:0 }] },
       options:{ plugins:{ legend:{display:false},
         tooltip:{ callbacks:{ label: c => " " + fmt(c.parsed.y, m.fmt) } } },
-        scales:{ y:{ ticks:{ callback: v => m.fmt==="usd" ? "$"+int(v) : m.fmt==="ratio" ? ratio(v) : int(v) } } } },
+        scales:{ y:{ ticks:{ callback: v => m.fmt==="usd" ? usd(v) : m.fmt==="ratio" ? ratio(v) : int(v) } } } },
     });
   }
 
@@ -1095,13 +1099,13 @@
       const cpq = roi.qualifiedDeals>0 ? spend/roi.qualifiedDeals : null;
       const tiles = [
         ["Pipeline created", usd(roi.pipeline), `${int(roi.pipelineDeals)} deals`],
-        ["Qualified pipeline", usd(roi.qualifiedPipeline), `${int(roi.qualifiedDeals)} deals`],
+        ["Qualified pipeline", roi.qualifiedDeals==null?"not set":usd(roi.qualifiedPipeline), roi.qualifiedDeals==null?"Check the HubSpot field":`${int(roi.qualifiedDeals)} deals`],
         ["Revenue (won)", usd(roi.revenue), `${int(roi.wonDeals)} won`],
         ["Win rate", roi.winRate==null?"—":Math.round(roi.winRate*100)+"%", `${int(roi.wonDeals)}W / ${int(roi.lostDeals)}L`],
         ["ROAS", roas==null?"—":roas.toFixed(1)+"x", "revenue ÷ spend"],
         ["Cost / qualified", cpq==null?"—":usd(cpq), "spend ÷ qual deals"],
       ];
-      box.innerHTML = tiles.map(([l,v,s]) =>
+      box.innerHTML = (roi.freshness?.stale ? '<p class="err">HubSpot data is stale. Sync in Settings.</p>' : "")+tiles.map(([l,v,s]) =>
         `<div class="tile"><div class="label">${l}</div><div class="value">${v}</div><div class="spark">${s}</div></div>`).join("");
     } catch (e) { box.innerHTML = `<div class="err">ROI unavailable: ${esc(e.message)}</div>`; }
   }
@@ -1109,7 +1113,7 @@
   async function loadDeals() {
     const body = document.getElementById("dealRows");
     try {
-      const { deals } = await (await fetch(`/api/deals?channel=${state.channel}&range=${state.range}`)).json();
+      const { deals,qualifiedAvailable } = await (await fetch(`/api/deals?channel=${state.channel}&range=${state.range}`)).json();
       const rows = deals || [];
       if (!rows.length) { body.innerHTML = `<tr><td class="l" colspan="9">No deals sourced in this timeframe.</td></tr>`;
         document.getElementById("dealsFoot").textContent = ""; return; }
@@ -1126,19 +1130,19 @@
       // Totals per tile, each on its own date basis — reconciles with the ROI tiles.
       const sum = (f) => { const r = rows.filter(f); return `${usd(r.reduce((s,d)=>s+(d.amount||0),0))} (${int(r.length)})`; };
       document.getElementById("dealsFoot").textContent =
-        `${rows.length} deals · created ${sum(d=>d.inCreated)} · qualified ${sum(d=>d.inQualified)} · won ${sum(d=>d.inWon)}`;
+        `${rows.length} deals · created ${sum(d=>d.inCreated)} · qualified ${qualifiedAvailable?sum(d=>d.inQualified):"not set"} · won ${sum(d=>d.inWon)}`;
     } catch (e) { body.innerHTML = `<tr><td class="l" colspan="9" style="color:#b23">Deals unavailable: ${esc(e.message)}</td></tr>`; }
   }
 
   //// ---- clone builder ----
   async function loadClone() {
+    document.getElementById("clCap").placeholder=(currencies.meta||"Amount")+" / day";
     const err = document.getElementById("clError"); err.hidden = true;
     document.getElementById("clGuards").innerHTML = GUARDRAILS.map(g => `<span class="pill">✓ ${esc(g)}</span>`).join("");
     try {
       const launches = await (await fetch("/api/launches")).json();
       setMode(document.getElementById("clMode"), launches.actuatorLive);
-      // Always read LIVE from Meta so ad sets/campaigns built directly in Ads
-      // Manager show up without a page reload (no cross-navigation caching).
+      // The lists come from the last sync.
       const [as, au] = await Promise.all([
         fetch("/api/meta/adsets").then(r => r.json()),
         fetch("/api/meta/audiences").then(r => r.json()),
@@ -1209,8 +1213,8 @@
     if (!include.length) return failClone("Pick at least one include audience.");
     const campSel = document.getElementById("clCampaign");
     const budgetMode = document.querySelector('input[name="clbudget"]:checked').value;
-    const cap = budgetMode === "cap" ? Number(document.getElementById("clCap").value.replace(/[^0-9.]/g, "")) || null : null;
-    if (budgetMode === "cap" && !cap) return failClone("Enter a daily spend cap or choose campaign budget (CBO).");
+    const cap = budgetMode === "cap" ? document.getElementById("clCap").valueAsNumber : null;
+    if (budgetMode === "cap" && !(cap>0 && Number.isFinite(cap))) return failClone("Enter a daily spend cap or choose campaign budget (CBO).");
     const body = {
       type: "clone_adset", sourceAdSetId, sourceAdSetName: opt.textContent,
       targetCampaignId: campSel.value || null,
@@ -1237,8 +1241,7 @@
     try {
       const launches = await (await fetch("/api/launches")).json();
       setMode(document.getElementById("gclMode"), launches.actuatorLive);
-      // Always read LIVE from Google so campaigns/ad groups built directly in
-      // Google Ads show up without a page reload (no cross-navigation caching).
+      // The lists come from the last sync.
       const c = await (await fetch("/api/google/campaigns")).json();
       if (c.error) throw new Error(c.error);
       const camps = c.campaigns || [];
@@ -1386,9 +1389,18 @@
     document.getElementById("apCards").innerHTML =
       pushing.map(l => `<div class="card" data-id="${l.id}">
         <div class="cardhead"><h3>⏳ Pushing launch #${l.id}${(l.package||{}).newName?` · ${esc((l.package||{}).newName)}`:""}</h3></div>
-        <div class="modal-note">Talking to ${l.channel==="google"?"Google Ads":"Meta"} now — one call per ad, so a 16-ad clone takes a minute.
+        <div class="modal-note">Sending the approved request to ${esc(l.channel)}.
         Leaving or refreshing this page does <b>not</b> cancel it; the result lands in history either way. Approve is locked while this runs.</div>
       </div>`).join("") + details.map(apCard).join("");
+    for(const {launch:l} of details) {
+      const card=document.querySelector(`.card[data-id="${l.id}"]`);
+      card.dataset.hash=l.hash;
+      card.dataset.channel=l.channel;
+      card.dataset.saved=JSON.stringify(fields(l.id));
+      const full=document.createElement("details");
+      full.innerHTML="<summary>Complete package</summary><pre>"+esc(JSON.stringify(l.package,null,2))+"</pre>";
+      card.append(full);
+    }
     if (pushing.length) setTimeout(loadApprovals, 4000);
 
     histCache = history;
@@ -1396,14 +1408,14 @@
     document.getElementById("histTable").hidden = history.length===0;
     document.getElementById("histRows").innerHTML = history.map(l => `<tr>
       <td>${l.id}${l.retry_of?`<div class="sub">retry of #${l.retry_of}</div>`:""}</td><td class="l">${esc((l.package||{}).name||(l.package||{}).newName)||"—"}</td>
-      <td class="l"><span class="pill">${esc(l.channel==="google"?"Google":"Meta")}</span></td>
+      <td class="l"><span class="pill">${esc(l.channel==="google"?"Google":l.channel==="reddit"?"Reddit":"Meta")}</span></td>
       <td class="l">${l.status==="pushed" && histFailed(l).length
-            ? `<span class="pill" style="background:#f5c26b;color:#3a2a00" title="Some ad sets rejected this ad — see the error, then Retry">partial · ${histFailed(l).length} of ${histTargets(l).length} failed</span>`
+            ? `<span class="pill" style="background:#f5c26b;color:#3a2a00" title="Some items failed. Check the errors.">partial · ${histFailed(l).length} of ${histTargets(l).length} failed</span>`
             : `<span class="pill">${esc(l.status)}</span>`}</td>
       <td class="l">${l.external_id?`<span class="pill">${esc(l.external_id)}</span>`:"—"}${l.error?`<div class="sub err" style="max-width:520px" title="${esc(l.error)}">${esc(l.error.slice(0,120))}${l.error.length>120?"…":""}</div>`:""}</td>
-      <td style="white-space:nowrap">${((l.package||{}).type==="clone_adset" && l.external_id && /^partial:/.test(l.error||""))
+      <td style="white-space:nowrap">${((l.package||{}).type==="clone_adset" && l.status==="pushed" && l.external_id && /^partial:/.test(l.error||""))
             ? `<button class="btn" onclick="copyMissing(${l.id})">Copy missing ads</button> `:""}${canRetry(l)
-            ? `<button class="btn primary" onclick="retryLaunch(${l.id})">Retry</button> `:""}<button class="btn danger" onclick="del(${l.id})">Delete</button></td></tr>`).join("");
+            ? `<button class="btn primary" onclick="retryLaunch(${l.id})">Retry</button> `:""}${l.can_delete?`<button class="btn danger" onclick="del(${l.id})">Delete</button>`:""}</td></tr>`).join("");
 
     loadLaunched();
   }
@@ -1423,14 +1435,7 @@
     return r.filter(x => x.ok===false && x.adSetId);
   }
   function canRetry(l){
-    const p = l.package||{};
-    // A clone that already created its ad set is REPAIRED (copy missing ads), not
-    // retried — a retry would build a second ad set.
-    if (/^clone_/.test(p.type||"")) return l.status==="failed" && !l.external_id;
-    if (l.status==="failed" || l.status==="rejected") return true;
-    if (l.status==="approved") return true;                  // dry-run only — re-queue to push for real
-    if (l.status==="pushed") return histFailed(l).length>0;   // partial fan-out: some ad sets failed
-    return false;
+    return !l.external_id && ["failed","rejected"].includes(l.status);
   }
   async function retryLaunch(id){
     const l = histCache.find(x => String(x.id)===String(id));
@@ -1465,8 +1470,6 @@
       why = `<div class="modal-note warn"><b>Last attempt failed:</b> ${esc(String(l.error).slice(0,240))}${String(l.error).length>240?"…":""}</div>`;
     } else if (l.status==="rejected") {
       why = `<div class="modal-note">This launch was rejected. Retrying puts it back in the queue for approval.</div>`;
-    } else if (l.status==="approved") {
-      why = `<div class="modal-note">This one only ran as a DRY-RUN. Retrying queues it again so it can push for real.</div>`;
     }
     const ok = await modalSelect({
       title: `Retry launch #${l.id}${p.name?` · ${esc(p.name)}`:""}`,
@@ -2219,7 +2222,7 @@
       empty.innerHTML = external
         ? (swCache.references.length
             ? "No external references match this filter."
-            : "No external ads harvested yet. The Friday 08:00 run fills this — or run <code>/swipe-file harvest</code> now. You can also paste a screenshot or drop a link above at any time.")
+            : "No external ads yet. Paste a screenshot or drop a link above at any time.")
         : (f === "queue"
             ? "Every one of our creatives has been rated. Nice."
             : "None of our creatives match this filter.");
@@ -2534,7 +2537,7 @@
           <td class="l">${esc(a.target)||"—"}${breakdown}</td>
           <td class="l">${st}</td>
           <td class="l">${idCell}</td>
-          <td>${toggle} <button class="btn" onclick="openRevise(${a.id})">Edit copy</button></td>
+          <td>${toggle} ${a.clone?"":`<button class="btn" onclick="openRevise(${a.id})">Edit copy</button>`}</td>
         </tr>`;
       }).join("");
     } catch(e) { empty.hidden=false; table.hidden=true; empty.textContent = "Could not load launched ads: "+e.message; }
@@ -2682,7 +2685,7 @@
       <div class="k">Campaign</div><div>${esc(a.campaign?.name)} <span class="pill">${esc(a.campaign?.channelType)}</span></div>
       <div class="k">Ad group</div><div>${esc(a.name)} <span class="pill">${esc(a.status)}</span></div>
       <div class="k">Bidding</div><div>${esc(a.campaign?.biddingStrategy)||"—"}</div>
-      <div class="k">Daily budget</div><div>${a.dailyBudget==null?"—":usd(a.dailyBudget)} <span class="pill">${esc(a.budgetLevel)}</span></div>
+      <div class="k">Daily budget</div><div>${a.dailyBudget==null?"—":usd(a.dailyBudget,"google")} <span class="pill">${esc(a.budgetLevel)}</span></div>
       <div class="k">Final URL suffix</div><div style="font-size:12px;word-break:break-all">${esc(a.finalUrlSuffix)||"—"}</div></div>`;
   }
   // Pending-card badge: this launch was re-queued from an earlier failed one.
@@ -2693,6 +2696,9 @@
   }
   function apCard(d) {
     const l = d.launch, p = l.package||{};
+    if (l.channel==="reddit") return `<div class="card" data-id="${l.id}"><h3>Reddit · ${esc(p.method)} ${esc(p.path)}</h3>
+      <pre>${esc(JSON.stringify(p.body,null,2))}</pre><button onclick="act(${l.id},'approve')">Approve request</button>
+      <button onclick="act(${l.id},'reject')">Reject</button></div>`;
     if (p.type === "clone_adset") return apCardClone(d, l, p);
     if (p.type === "clone_ad" || p.type === "clone_adgroup") return apCardGClone(d, l, p);
     return l.channel === "google" ? apCardGoogle(d, l, p) : apCardMeta(d, l, p);
@@ -2738,7 +2744,7 @@
   function apCardClone(d, l, p) {
     const inc = (p.includeAudiences||[]).map(a => `<div class="aud"><span class="inc">✓ include</span> ${esc(a.name)}</div>`).join("") || '<div class="foot">none</div>';
     const exc = (p.excludeAudiences||[]).map(a => `<div class="aud"><span class="exc">⊘ exclude</span> ${esc(a.name)}</div>`).join("") || '<div class="foot">none</div>';
-    const budget = p.dailySpendCap ? `$${esc(p.dailySpendCap)}/day cap` : (p.dailyMinSpend ? `$${esc(p.dailyMinSpend)}/day min` : "campaign budget (CBO)");
+    const budget = p.dailySpendCap ? `${usd(p.dailySpendCap)}/day cap` : (p.dailyMinSpend ? `${usd(p.dailyMinSpend)}/day min` : "campaign budget (CBO)");
     return `<div class="card" data-id="${l.id}">
       <div class="arow"><div style="flex:0 0 auto"><span style="font-size:16px;font-weight:600">${esc(p.newName)}</span>
         <span class="pill">Clone Meta ad set</span> <span class="pill">#${l.id}</span> <span class="pill">${esc(l.status)}</span>
@@ -2908,7 +2914,12 @@
     if(r.ok){msg.className="ok";msg.textContent="Saved ✓";loadApprovals();} else {msg.className="err";msg.textContent="Save failed: "+((await r.json()).error||r.statusText);}
   }
   async function act(id,kind,paused){
-    const confirmMsg = paused
+    const shown=document.querySelector(`.card[data-id="${id}"]`)?.dataset;
+    if(kind==="approve" && (!shown?.hash || shown.saved!==JSON.stringify(fields(id)))) {
+      alert("Save edits before approving. Check the saved card and approve again.");
+      return;
+    }
+    const confirmMsg = shown?.channel==="reddit" ? "Send this Reddit request as shown?" : paused
       ? "Approve and create this ad PAUSED?\n\nIt will NOT serve or spend until you activate it in the ad platform."
       : "⚠️ Approve and push this ad LIVE?\n\nIt will start delivering and spending immediately — there's no separate activate step.";
     if(kind==="approve"){
@@ -2929,7 +2940,7 @@
     }
     let r,d;
     try{
-      r=await fetch(`/api/launch/${id}/${kind}`,{method:"POST"}); d=await r.json();
+      r=await fetch(`/api/launch/${id}/${kind}`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({hash:shown.hash})}); d=await r.json();
     }catch(e){
       restore.forEach(({b,html,dis})=>{b.innerHTML=html;b.disabled=dis;});
       alert("The connection dropped before the result came back.\n\nThe push may still be running — Approvals will show it as 'pushing' and resolve on its own. Don't re-approve until it does.");
@@ -2938,8 +2949,10 @@
     restore.forEach(({b,html,dis})=>{b.innerHTML=html;b.disabled=dis;});
     if(!r.ok) alert(kind+" failed: "+(d.error||r.statusText)+(d.detail?"\n\n"+JSON.stringify(d.detail):""));
     else if(kind==="approve"){
+      if(d.warning) alert(d.warning);
       const rr=d.result||{};
       if(rr.dryRun) alert("Approved (dry-run) — nothing pushed.");
+      else if(shown.channel==="reddit") alert("Reddit accepted the request.");
       else if(rr.newAdGroupId!==undefined) alert(`Created PAUSED ad group ${rr.newAdGroupId} with ${(rr.createdAdIds||[]).length} ad(s)${rr.createdKeywordCount?` + ${rr.createdKeywordCount} keyword(s)`:""} copied.\n\nActivate it in Google Ads after you review it.`+(rr.adErrors?`\n\n⚠️ ${rr.adErrors.length} item(s) failed — check the history detail.`:""));
       else if(rr.createdAdIds!==undefined) alert(`Created PAUSED ad set ${rr.adId} with ${rr.createdAdIds.length} ad(s) copied.\n\nActivate it in Ads Manager after you review it.`+(rr.adErrors?`\n\n⚠️ ${rr.adErrors.length} ad(s) failed to copy:\n\n`+rr.adErrors.map(e=>`• ${e.sourceAdId}: ${e.userTitle||e.error}${e.subcode?` (subcode ${e.subcode})`:""}`).join("\n")+`\n\nThis is saved on the launch — use "Copy missing ads" in history to retry just those.`:""));
       else alert(rr.adId ? ((paused?"Created PAUSED! Ad id ":"Pushed LIVE! Ad id ")+rr.adId+(paused?" — activate it in the platform when ready.":" — now delivering.")) : "Approved.");
@@ -2974,7 +2987,7 @@
   const PZ_RULES = {
     dead_clicks: "spend, no clicks",
     peer_ctr: "CTR below peers",
-    concept_no_conversions: "concept over 3× CAC",
+    concept_no_conversions: "concept over spend limit",
     active_cap: "over active-ad cap",
   };
   const PZ_GUARDS = {
@@ -3015,7 +3028,7 @@
     const chip = document.getElementById("pzMode");
     chip.textContent = t.dataStale ? "BLOCKED" : armed ? "ARMED" : "DRY-RUN";
     chip.className = "mode " + (armed ? "live" : "dry");
-    document.getElementById("pzCapPill").textContent = `cap ${c.activeCap} · floor $${c.minAdSetSpend14}/14d`;
+    document.getElementById("pzCapPill").textContent = `cap ${c.activeCap} · floor ${usd(c.minAdSetSpend14)}/14d · concept limit ${usd(c.conceptSpendLimit)} · proven CAC ${usd(c.provenCac)}`;
     document.getElementById("pzCountPill").textContent =
       `${d.decisions.length}${t.deferred ? ` of ${d.decisions.length + t.deferred}` : ""}`;
     document.getElementById("pzSparedPill").textContent = String(d.spared.length);
@@ -3089,6 +3102,7 @@
     const r = await fetch(`/api/pauser/resume/${encodeURIComponent(adId)}`, { method: "POST" });
     const j = await r.json().catch(() => ({}));
     if (!r.ok) return alert("Resume failed: " + (j.error || r.statusText));
+    if (j.dryRun) alert("Dry run. Nothing changed. Check the manual write switches.");
     loadPauser();
   }
 
@@ -3277,7 +3291,7 @@
     const day = days.find(x => x.runs.length);
     const run = day?.runs[0];
     const box = document.getElementById("gaToday");
-    if (!run) { box.innerHTML = `<h2>Latest run</h2><p class="cardsub">No runs yet. The agent runs daily at 8:00 AM ET.</p>`; return; }
+    if (!run) { box.innerHTML = `<h2>Latest run</h2><p class="cardsub">No runs yet. Check the daily job in Settings.</p>`; return; }
     const made = day.changes.filter(c => c.runId===run.id && c.state!=="preview");
     const pending = days.flatMap(x => x.changes).filter(c => c.canApprove);
     const mode = run.dryRun ? `<span class="entpill warn">writes off</span>` : `<span class="entpill good">live</span>`;
@@ -3428,7 +3442,7 @@
     const next = d.terms.filter(t => t.verdict && (t.verdict.kind==="promote" || t.verdict.kind==="plg" || t.stats.conversions > 0)).slice(0, 8);
     box.innerHTML = `<div class="modal-note" style="margin:0">
         <b>No keywords promoted yet.</b> A Testers search term moves here once it earns ≥ ${th.min_conversions} ${esc((d.client.testingActions || d.client.primaryActions).join(" or "))} conversion at a CPA of ${usd(th.target_cpa)} or less${d.client.fallbackActive === false ? "" : `
-        (or, while Testers is thin on those, enough ${esc(d.client.fallbackAction)} signups at a better-than-average rate)`}. In Winners it then has to earn ${esc(d.client.primaryActions.join(" + "))}. Promotion happens on the next 8am run.</div>
+        (or, while Testers is thin on those, enough ${esc(d.client.fallbackAction)} signups at a better-than-average rate)`}. In Winners it then has to earn ${esc(d.client.primaryActions.join(" + "))}. The agent checks for promotions on its next run.</div>
       ${next.length ? `<h3 style="margin-top:14px">Next in line</h3><div class="tblwrap"><table>${termHead(true)}<tbody>${termRows(next, { group: true })}</tbody></table></div>`
         : `<p class="cardsub" style="margin:10px 0 0">Nothing is in line: no Testers search term has a conversion or a signup in this window.</p>`}`;
   }
@@ -3511,7 +3525,7 @@
         { type:"line", label:"Conversions", data:d.daily.map(r => r.testing.conversions + r.winners.conversions || null), borderColor:"#16a34a", backgroundColor:"#16a34a", showLine:false, pointRadius:5, yAxisID:"y1" } ] },
       options: { plugins:{ legend:{ display:true, labels:{ boxWidth:10 } },
         tooltip:{ callbacks:{ label: x => ` ${x.dataset.label}: ${/spend/.test(x.dataset.label) ? usd(x.parsed.y) : num1(x.parsed.y)}` } } },
-        scales:{ x:{ stacked:true }, y:{ stacked:true, position:"left", ticks:{ callback: v => "$"+int(v) } }, y1:{ position:"right", beginAtZero:true, grid:{ drawOnChartArea:false } } } },
+        scales:{ x:{ stacked:true }, y:{ stacked:true, position:"left", ticks:{ callback: v => usd(v) } }, y1:{ position:"right", beginAtZero:true, grid:{ drawOnChartArea:false } } } },
     });
   }
 
@@ -3584,7 +3598,6 @@
     try {
       const d = await (await fetch("/api/gads-agent/setup")).json();
       if (d.error) throw new Error(d.error);
-      document.getElementById("gaConvName").textContent = d.qualifiedAction;
       const icon = { pass:"✅", fail:"❌", warn:"⚠️", todo:"◻️" };
       const open = d.checks.filter(c => c.status!=="pass").length;
       document.getElementById("gaSetupPill").textContent = open ? `${open} open` : "all clear";
@@ -3614,7 +3627,7 @@
           <span class="entpill ${r.status==="succeeded"?"good":r.status==="failed"?"warn":""}">${esc(r.status)}</span></div>
           <div class="muted" style="font-size:12px;margin-top:4px">${esc(head.slice(0,140))}</div>
           ${r.dry_run?`<div style="font-size:10px;letter-spacing:.06em;color:#7a4f10;margin-top:4px">WRITES OFF</div>`:""}</a>`;
-      }).join("") : `<div class="muted" style="font-size:13px;padding:8px">${esc(d.error || "No sessions yet. The agent runs daily at 8:00 AM ET.")}</div>`;
+      }).join("") : `<div class="muted" style="font-size:13px;padding:8px">${esc(d.error || "No sessions yet. Check the daily job in Settings.")}</div>`;
       if (!sel) { document.getElementById("gaRunBody").innerHTML = ""; return; }
       document.getElementById("gaRunTitle").textContent = `Session · ${when(sel.startedAt)}`;
       document.getElementById("gaRunSub").textContent = `${sel.status} · ${sel.dryRun ? "writes off (validate-only)" : "LIVE writes"} · ${d.actions.length} write attempt${d.actions.length===1?"":"s"}${sel.trace.model ? " · " + sel.trace.model : ""}`;
@@ -3622,7 +3635,7 @@
       const actions = d.actions.length ? `<div class="tblwrap"><table><thead><tr><th class="l">Tool</th><th class="l">Target</th><th class="l">Outcome</th><th class="l">Reason</th></tr></thead><tbody>${
         d.actions.map(a => { const r=a.result||{}, i=a.input||{};
           const outcome = r.applied ? "applied" : r.blocked ? `blocked: ${r.blocked}` : r.error ? `error: ${r.error}` : r.ok ? "validated (dry run)" : "not applied";
-          return `<tr><td class="l">${esc(a.tool)}</td><td class="l" style="white-space:normal">${esc(i.term || i.adGroupId || (i.testingDaily!=null?`$${i.testingDaily} / $${i.winnersDaily}`:"") || "")}</td>
+          return `<tr><td class="l">${esc(a.tool)}</td><td class="l" style="white-space:normal">${esc(i.term || i.adGroupId || (i.testingDaily!=null?`${usd(i.testingDaily)} / ${usd(i.winnersDaily)}`:"") || "")}</td>
             <td class="l"><span class="entpill ${r.applied?"good":r.blocked||r.error?"warn":""}">${esc(outcome)}</span></td><td class="l" style="white-space:normal;font-size:12px">${esc(a.reason||"")}</td></tr>`; }).join("")
       }</tbody></table></div>` : `<div class="muted" style="font-size:13px">No write tools were called.</div>`;
       const events = sel.trace.events.map(ev => ev.type==="tool"
@@ -3702,7 +3715,7 @@
   }
 
   loadStatus();
-  route();
+  fetch("/api/config").then(r=>r.json()).then(d=>Object.assign(currencies,d.currencies)).catch(()=>{}).finally(route);
   </script>
 </body>
 </html>

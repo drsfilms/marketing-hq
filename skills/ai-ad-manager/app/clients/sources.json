@@ -38,7 +38,7 @@
     },
     "first_source_field": "hs_analytics_source",
     "source_field": "hs_analytics_source",
-    "qualified_date_field": "hs_v_2_date_entered_qualifiedtobuy",
+    "qualified_date_field": "hs_v2_date_entered_qualifiedtobuy",
     "display": {
       "source_detail_1": "hs_analytics_source_data_1",
       "first_source_detail_1": "hs_analytics_source",

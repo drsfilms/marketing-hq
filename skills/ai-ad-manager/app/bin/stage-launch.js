@@ -19,7 +19,6 @@
 
 const fs = require("fs");
 const path = require("path");
-const { execFileSync } = require("child_process");
 
 const APP_URL = require("./_app").appUrl();
 const DEFAULT_LINK = require("./_app").brandSite();
@@ -52,16 +51,14 @@ function die(msg) {
 }
 
 // --- image discovery ---------------------------------------------------------
-// Classify a PNG by aspect ratio (portrait=vertical, landscape=horizontal,
-// square=square) using macOS `sips`. Robust to naming differences between
-// common output layouts (all_sizes/<slug>_9x16_..png, 1080x1920/ad.png).
+// PNG stores the dimensions in the first chunk.
 function dims(file) {
   try {
-    const out = execFileSync("sips", ["-g", "pixelWidth", "-g", "pixelHeight", file], {
-      encoding: "utf8",
-    });
-    const w = Number((out.match(/pixelWidth:\s*(\d+)/) || [])[1]);
-    const h = Number((out.match(/pixelHeight:\s*(\d+)/) || [])[1]);
+    const header=Buffer.alloc(24);
+    const fd=fs.openSync(file,"r");
+    try { fs.readSync(fd,header,0,24,0); } finally { fs.closeSync(fd); }
+    if (header.toString("ascii",12,16)!=="IHDR") return null;
+    const w=header.readUInt32BE(16), h=header.readUInt32BE(20);
     return w && h ? { w, h } : null;
   } catch {
     return null;

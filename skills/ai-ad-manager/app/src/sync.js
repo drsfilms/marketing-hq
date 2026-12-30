@@ -79,6 +79,18 @@ async function replace(source,account,report,start,end,rows,kind) {
     }
     if (kind !== "delta") await db.query(`WITH incoming AS MATERIALIZED (SELECT day,key FROM ${input})
       DELETE FROM report_rows r WHERE source=$1 AND account=$2 AND report=$3
+      AND (r.source<>'meta' OR r.report NOT IN ('campaignDays','adDays') OR EXISTS (
+        SELECT FROM report_rows live WHERE live.source=r.source AND live.account=r.account
+        AND live.report=CASE r.report WHEN 'campaignDays' THEN 'campaigns' ELSE 'ads' END
+        AND live.data->>'id'=coalesce(r.data->>'ad_id',r.data->>'campaign_id')
+        AND coalesce(live.data->>'effective_status',live.data->>'status','') NOT IN ('ARCHIVED','DELETED','ADSET_ARCHIVED','CAMPAIGN_ARCHIVED')
+        AND (r.report='campaignDays' OR r.data->>'campaign_id' IS NULL OR EXISTS (
+          SELECT FROM report_rows c WHERE c.source=r.source AND c.account=r.account AND c.report='campaigns'
+            AND c.data->>'id'=r.data->>'campaign_id' AND coalesce(c.data->>'effective_status',c.data->>'status','') NOT IN ('ARCHIVED','DELETED')))
+        AND (r.data->>'adset_id' IS NULL OR EXISTS (SELECT FROM report_rows sets
+          WHERE sets.source=r.source AND sets.account=r.account AND sets.report='adSets'
+            AND sets.data->>'id'=r.data->>'adset_id' AND coalesce(sets.data->>'effective_status',sets.data->>'status','') NOT IN ('ARCHIVED','DELETED','CAMPAIGN_ARCHIVED')))
+      ))
       AND day BETWEEN $4 AND $5 AND NOT EXISTS (SELECT FROM incoming i WHERE i.day=r.day AND i.key=r.key)`,args);
     await db.query(`INSERT INTO report_rows SELECT $1,$2,$3,i.day,i.key,i.data FROM ${input}
       WHERE i.day BETWEEN $4 AND $5 ON CONFLICT(source,account,report,day,key)
@@ -121,7 +133,8 @@ async function crm(account,report,last,started) {
     ...(report === "deals" && {won:r.won,lost:r.lost,links:r.links}),
   }));
   await replace("hubspot",account,report,fixed,fixed,records,full ? "full" : "delta");
-  return {full,signature};
+  const available=report==="deals" ? (await hubspot.fields(report)).map(f=>f.name) : [];
+  return {full,signature,available};
 }
 
 // Clamp to the last day of the target month, including leap years.
@@ -154,6 +167,19 @@ function periods(source, report, end, last) {
   return ranges;
 }
 
+async function metaDays(account,level,range,backfill) {
+  const rows=await meta.insights(account,{...range,level});
+  if (!backfill) return rows;
+  const archived=await meta.all(account+"/insights",{
+    level,time_increment:1,time_range:{since:range.start,until:range.end},limit:500,
+    fields:"campaign_id,campaign_name,"+(level==="ad"?"adset_id,ad_id,ad_name,":"")+"date_start,spend,impressions,reach,inline_link_clicks,actions",
+    filtering:[{field:level+".effective_status",operator:"IN",value:["ARCHIVED"]}],
+  });
+  // replace() deduplicates on id and day. Prefer the ordinary response.
+  return [...archived.map(r=>({...r,date:r.date_start,actions:Object.fromEntries(
+    (r.actions||[]).map(a=>[a.action_type,Number(a.value)]))})),...rows];
+}
+
 async function pull(source,account,report,end,last) {
   const api = source === "meta" ? meta : Object.hasOwn(inventory,report) ? inventory : google;
   if (state[source].includes(report)) return replace(source,account,report,fixed,fixed,await api[report](account),"state");
@@ -162,7 +188,7 @@ async function pull(source,account,report,end,last) {
     for (let start=from; start<=until; start=shift(start,14)) {
       const range = { start, end: shift(start,13) < until ? shift(start,13) : until };
       const rows = report.startsWith("keyword") ? await keywordMetrics(account,report,range)
-        : source === "meta" ? await meta.insights(account,{ ...range,level:report === "adDays" ? "ad" : "campaign" })
+        : source === "meta" ? await metaDays(account,report==="adDays"?"ad":"campaign",range,!last?.first_day || start<last.first_day)
         : report.endsWith("Conversions") ? await conversions(account,report,range) : await api[report](account,range);
       await replace(source,account,report,start,range.end,rows,"daily");
     }
@@ -178,22 +204,24 @@ async function syncSource(source,mode) {
   if (!Object.hasOwn(reports,source)) throw new Error("Unknown source");
   await config.refresh(true);
   const errors = [];
-  let account = config.account(source), zone = "UTC";
+  let account = config.account(source), zone = "UTC", currency=null;
   try {
     if (source === "hubspot") {
       account = "default";
       if (!hubspot.connected()) throw new Error("HubSpot is not connected");
     } else if (source === "meta") {
       account = meta.account(account);
-      zone = (await meta.accountInfo(account)).timezone_name;
+      const info=await meta.accountInfo(account);
+      zone=info.timezone_name; currency=info.currency;
     } else {
       account = google.customer(account);
-      zone = (await google.accountInfo(account)).timeZone;
+      const info=await google.accountInfo(account);
+      zone=info.timeZone; currency=info.currencyCode || info.currency;
     }
     if (!zone || !account) throw new Error("Missing account or time zone");
     today(zone);
-    await record(`INSERT INTO ad_accounts VALUES($1,$2,$3) ON CONFLICT(source)
-      DO UPDATE SET zone=excluded.zone,account=excluded.account`,[source,account,zone]);
+    await record(`INSERT INTO ad_accounts(source,account,zone,currency) VALUES($1,$2,$3,$4) ON CONFLICT(source)
+      DO UPDATE SET zone=excluded.zone,account=excluded.account,currency=excluded.currency`,[source,account,zone,currency||null]);
     await config.refresh(true);
   } catch (e) {
     if (e.code === "LEASE_LOST") throw e;
@@ -218,11 +246,11 @@ async function syncSource(source,mode) {
       else firstDay = await pull(source,account,report,end,last);
       const newest = snapshot || state[source]?.includes(report) ? end :
         (await pool.query("SELECT max(day)::text newest FROM report_rows WHERE source=$1 AND account=$2 AND report=$3",ids)).rows[0].newest;
-      await record(`INSERT INTO sync_state(source,account,report,last_success,newest_day,complete_day,last_full,properties,first_day)
-        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT(source,account,report) DO UPDATE SET
+      await record(`INSERT INTO sync_state(source,account,report,last_success,newest_day,complete_day,last_full,properties,first_day,available)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT(source,account,report) DO UPDATE SET
         last_success=excluded.last_success,last_error=null,newest_day=excluded.newest_day,
-        first_day=excluded.first_day,complete_day=excluded.complete_day,last_full=excluded.last_full,properties=excluded.properties`,
-        [...ids,started,newest,shift(end,-1),snapshot?.full ? started : last?.last_full ?? null,snapshot?.signature ?? null,firstDay ?? null]);
+        available=excluded.available,first_day=excluded.first_day,complete_day=excluded.complete_day,last_full=excluded.last_full,properties=excluded.properties`,
+        [...ids,started,newest,shift(end,-1),snapshot?.full ? started : last?.last_full ?? null,snapshot?.signature ?? null,firstDay ?? null,snapshot?.available ?? null]);
     } catch (e) {
       if (e.code === "LEASE_LOST") throw e;
       const message = String(e.message || e).slice(0,300);
@@ -244,6 +272,7 @@ async function run(source,mode="all") {
     try { errors.push(...await exclusive("sync-" + s, () => syncSource(s,mode))); }
     catch(e) { errors.push(e.message); }
   }
+  if (!source || source==="meta") await config.refresh(true);
   return { ok: !errors.length, errors };
 }
 

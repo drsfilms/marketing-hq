@@ -376,6 +376,11 @@ CREATE TABLE IF NOT EXISTS ad_actions (
   created_at timestamptz DEFAULT now(), settled_at timestamptz, result jsonb, reviewed_by text
 );
 ALTER TABLE ad_actions ADD COLUMN IF NOT EXISTS budget_before jsonb;
+ALTER TABLE ad_actions ADD COLUMN IF NOT EXISTS launch_id bigint;
+ALTER TABLE ad_actions ADD COLUMN IF NOT EXISTS target_id text;
+ALTER TABLE ad_actions ADD COLUMN IF NOT EXISTS negative_id bigint;
+ALTER TABLE ad_accounts ADD COLUMN IF NOT EXISTS currency text;
+CREATE INDEX IF NOT EXISTS launch_actions ON ad_actions(launch_id);
 CREATE UNIQUE INDEX IF NOT EXISTS one_send ON ad_actions(source,account) WHERE status IN ('sending','unknown');
 CREATE TABLE IF NOT EXISTS paid_runs (
   id bigserial PRIMARY KEY, kind text NOT NULL, status text DEFAULT 'running', usd float8 NOT NULL DEFAULT 0,
@@ -386,6 +391,7 @@ CREATE TABLE IF NOT EXISTS sync_state (
   source text, account text, report text, last_success timestamptz, last_error text, newest_day date,
   PRIMARY KEY(source,account,report)
 );
+ALTER TABLE sync_state ADD COLUMN IF NOT EXISTS available text[];
 ALTER TABLE sync_state ADD COLUMN IF NOT EXISTS first_day date;
 ALTER TABLE sync_state ADD COLUMN IF NOT EXISTS complete_day date;
 ALTER TABLE sync_state ADD COLUMN IF NOT EXISTS last_full timestamptz;
@@ -398,6 +404,8 @@ CREATE TABLE IF NOT EXISTS setting_changes (
   source text, account text, report text, key text, changed_at timestamptz DEFAULT now(),
   previous jsonb, current_value jsonb
 );
+CREATE INDEX IF NOT EXISTS meta_objects ON report_rows(source,account,report,(data->>'id'))
+  WHERE source='meta' AND report IN ('campaigns','adSets','ads');
 CREATE OR REPLACE VIEW synced AS SELECT r.*,a.zone FROM report_rows r JOIN ad_accounts a USING(source,account);
 `;
 
