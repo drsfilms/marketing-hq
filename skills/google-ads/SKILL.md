@@ -115,7 +115,8 @@ A read failure, old sync, drop in serving or exhausted run limit leaves it waiti
 Undo can remove an added negative, resume a paused group or restore the exact previous budgets. In ask mode approve
 the undo separately. Serving health never blocks undo. The agent skips changes a person declined or undid for 30 days.
 This includes the same negative in the same campaign and group with a different match type, or budget changes in the
-same direction for both campaigns. **Propose again** lets a person request a fresh check. It waits for approval even in auto.
+same direction for both campaigns. If just one campaign repeats a move, the change waits for approval even in auto.
+**Propose again** lets a person request a fresh check. It waits for approval even in auto.
 The page shows who submitted keywords, approved, refused, requested undo or checked a change. Calls without an email show `service`.
 
 | What | Call |
@@ -161,8 +162,9 @@ Set a spending limit at AI Gateway too. Check **Runs** for usage, including fail
   earlier days with spend. A new term only needs the floor and zero conversions.
 - The agent cannot raise the combined daily budget. The cap includes Brand. A cut with no increase is allowed above
   the cap. By default each budget must stay within 10% of both its opening amount for the account day and its live
-  amount. An exact restore skips the step check. A checked change counts toward the opening amounts if both live
-  amounts match the request.
+  amount. The daily step sets no floor across days, so allow for repeated cuts when choosing the step and how often to review.
+  An exact restore skips the step check. A checked change counts if both requested amounts match the live budgets
+  or the amounts just before the next applied change that day.
 - Writes need all reports synced successfully in the last 12 hours. Reports through yesterday or the day before
   count in the account time zone. Gaps in campaign activity only warn. Overview checks the three chosen campaigns
   and other enabled campaigns with spend in the last 90 days.

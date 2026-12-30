@@ -72,15 +72,22 @@ async function openingAmounts(source: string, resources: string[], current: Amou
   const when = sql<Date>`coalesce(applied_at, sent_at)`;
   const actions = await getDb().selectFrom("google_ads_actions").select(["plan", "input", "status"])
     .where("source", "=", source).where("tool", "=", "rebalance_budgets").where("status", "in", ["applied", "undone", "checked"])
-    .where(sql<boolean>`timezone(${zone}, ${when})::date = ${localDay(zone)}::date`).orderBy(when).orderBy("id").execute();
+    .where(sql<boolean>`timezone(${zone}, ${when})::date = ${localDay(zone)}::date`).orderBy(when, "desc").orderBy("id", "desc").execute();
+  // Walk back to the opening amounts. A later write can confirm a lost answer.
   const first = new Map<string, number>();
+  let next: Plan | undefined;
   for (const { plan, input, status } of actions) {
     if (!plan?.previous || !plan.resources) continue;
-    if (status === "checked" && (!same(plan.resources.slice(0, 2), resources.slice(0, 2)) ||
-      input.testingDaily !== current.testingDaily || input.winnersDaily !== current.winnersDaily)) continue;
     const [testing, winners] = plan.resources;
-    if (!first.has(testing)) first.set(testing, plan.previous.testingDaily);
-    if (!first.has(winners)) first.set(winners, plan.previous.winnersDaily);
+    if (status === "checked") {
+      const matches = (ids?: string[], amounts?: Amounts) => ids?.[0] === testing && ids[1] === winners &&
+        amounts?.testingDaily === input.testingDaily && amounts?.winnersDaily === input.winnersDaily;
+      if (!matches(resources, current) && !matches(next?.resources, next?.previous)) continue;
+    } else {
+      next = plan;
+    }
+    first.set(testing, plan.previous.testingDaily);
+    first.set(winners, plan.previous.winnersDaily);
   }
   return { testingDaily: first.get(resources[0]) ?? current.testingDaily, winnersDaily: first.get(resources[1]) ?? current.winnersDaily };
 }
@@ -192,16 +199,19 @@ async function prepare(run: Run, s: LoadedClientConfig, tool: Tool, input: Recor
 function decisionKey(input: Action["input"], plan: Plan | null) {
   const { reason, term, ...rest } = input;
   const campaigns = plan?.campaigns;
-  if (plan?.previous) {
-    return [campaigns, Math.sign(Number(input.testingDaily) - plan.previous.testingDaily),
-      Math.sign(Number(input.winnersDaily) - plan.previous.winnersDaily)];
+  const previous = plan?.previous;
+  if (previous) {
+    const budget = (["testingDaily", "winnersDaily"] as const).map((side, i) => ({
+      campaign: campaigns?.[i], direction: Math.sign(Number(input[side]) - previous[side]),
+    }));
+    return { budget };
   }
   if (input.scope || plan?.negative) {
     const campaign = campaigns?.[input.campaign === "testing" ? 0 : 1];
     const group = input.scope === "ad_group" ? input.adGroupId : String(input.resourceName).match(/adGroupCriteria\/(\d+)~/)?.[1];
-    return [campaign, group, words(String(term ?? plan?.negative?.term))];
+    return { campaign, group, term: words(String(term ?? plan?.negative?.term)) };
   }
-  return [campaigns, rest, typeof term === "string" ? words(term) : term];
+  return { campaigns, rest, term: typeof term === "string" ? words(term) : term };
 }
 
 async function checkDeclined(row: Action, plan: Plan) {
@@ -211,8 +221,13 @@ async function checkDeclined(row: Action, plan: Plan) {
       (refused_by is not null or result->>'reason' = 'Declined by a person.')))`)
     .where("updated_at", ">", sql<Date>`now() - interval '30 days'`).orderBy("updated_at", "desc").execute();
   const key = decisionKey(row.input, plan);
-  const found = recent.find((r) => same(decisionKey(r.input, r.plan), key));
-  if (found) throw new Refusal("A person declined this on " + localDay(await accountZone(row.source), found.updated_at) + ".");
+  let needsReview = false;
+  for (const r of recent) {
+    const prior = decisionKey(r.input, r.plan);
+    if (same(prior, key)) throw new Refusal("A person declined this on " + localDay(await accountZone(row.source), r.updated_at) + ".");
+    if (key.budget?.some((side, i) => side.direction && same(side, prior.budget?.[i]))) needsReview = true;
+  }
+  return needsReview;
 }
 
 async function addedHere(row: Action, plan: Plan) {
@@ -266,8 +281,7 @@ async function execute(run: Run, s: LoadedClientConfig, row: Action, approver?: 
       if (!same(row.plan, row.plan?.brand ? plan : request)) throw new Refusal("The live state or the proposed change has changed.");
     }
     const agent = run.kind === "agent" || run.kind === "daily";
-    if (agent) await checkDeclined(row, plan);
-    const needsReview = agent && tool === "remove_negative" && !await addedHere(row, plan);
+    const needsReview = agent && (await checkDeclined(row, plan) || (tool === "remove_negative" && !await addedHere(row, plan)));
     const waiting = await getDb().selectFrom("google_ads_actions").select(["id", "plan", "undo_of"]).where("status", "=", "waiting")
       .where("id", "!=", row.id).execute();
     if (waiting.some((w) => same(w.plan?.operations, plan.operations) || (row.undo_of && w.undo_of === row.undo_of))) throw new Error("Already waiting for review.");

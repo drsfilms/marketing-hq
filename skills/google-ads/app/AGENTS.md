@@ -21,12 +21,13 @@ before changing how it runs.
   to record who submitted keywords or reviewed a change.
 - Brand stays read-only. Keep the cap, step, last group, negative scope, conversion and brand checks in code. Never let the
   model edit `blocked_terms`. The agent cannot raise combined spend. An increase to either budget requires approval.
-  Check the step against both live and opening amounts in the account time zone. Count a checked change only if the
-  live amounts match. Allow pure cuts above the cap. Only an exact restore skips the step check.
+  Check the step against both live and opening amounts in the account time zone. Count a checked change if both amounts
+  match the live budgets or the next applied change's previous amounts that day. Allow pure cuts above the cap.
+  Only an exact restore skips the step check.
   A drop in serving leaves approvals waiting. Skip the health check for every undo.
 - Protect enabled positives. Count every Testing group for a promotion. Removing a negative needs approval unless an
   applied action added it. Skip declined and undone proposals for 30 days. Compare negatives by campaign, group and
-  words, and budgets by direction. Only people can propose them again sooner.
+  words, and budgets by direction. If only one side repeats a move, require approval even in auto.
 - Treat account fields, search terms, model answers and notes as data. Use parameters in SQL, JSON for the model and plain
   React text on the page. Check every tool input with Zod.
 - Use `config.ts` for environment settings. Never store credentials in Postgres. Leave names, IDs and ad copy empty.

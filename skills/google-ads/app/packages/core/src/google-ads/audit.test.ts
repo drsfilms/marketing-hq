@@ -4,7 +4,7 @@ import type { Migration } from "kysely/migration";
 import { Budget, priceOf, timing } from "@app/client";
 import { classifyTerms, complete } from "./model";
 import { sampleClient } from "./test/fixtures";
-import { clientConfigSchema } from "./types";
+import { clientConfigSchema, words } from "./types";
 import { addNegative, rebalanceBudgets, type Draft } from "./writes";
 import { keywords } from "./keywords";
 import { createPool } from "../db/index";
@@ -32,8 +32,22 @@ test("intent accepts fenced JSON and checks batches of 25", async () => {
 });
 
 const estimate = (model: string) => priceOf(model, {
-  prompt_tokens: Buffer.byteLength(JSON.stringify({ messages: [], max_tokens: 4096 })) + 1024, completion_tokens: 4096,
+  prompt_tokens: JSON.stringify({ messages: [], max_tokens: 4096, model }).length / 3, completion_tokens: 4096,
 });
+test("a 100 KB review can still get an answer after spending $0.35", async () => {
+  const budget = new Budget(1);
+  budget.usd = 0.35;
+  const messages = [{ role: "user", content: "a".repeat(90_000) + "婚礼".repeat(2000) }];
+  let request = "";
+  globalThis.fetch = async (_, init) => {
+    request = String(init?.body);
+    return Response.json({ choices: [{ message: { content: "report" } }] });
+  };
+  const { message, model } = await complete(s, budget, messages);
+  assert.equal(message.content, "report");
+  assert.equal(budget.usd, 0.35 + priceOf(model, { prompt_tokens: request.length / 3, completion_tokens: 4096 }));
+});
+
 test("the app never sends an unpriced model from older settings", async () => {
   let count = 0;
   globalThis.fetch = async () => { count++; return Response.json({}); };
@@ -155,6 +169,11 @@ test("changing Testing on the page clears the saved group in the patch", async (
   assert.equal(editSetting(previous, "campaigns.winners_campaign_id", "2")["seed.testing_ad_group_id"], "10");
 });
 
+test("emoji selectors do not create words", () => {
+  assert.equal(words("❤️ shoes"), "shoes");
+  assert.equal(words("a\uFE00b\uFE0Ec\u20E3"), "abc");
+});
+
 test("upgrading keeps old notes and normalizes saved search terms", async () => {
   const { openPglite } = await import("../db/pglite");
   const { sql } = await import("kysely");
@@ -174,6 +193,11 @@ test("upgrading keeps old notes and normalizes saved search terms", async () => 
     await terms.up(old);
     const row = await old.selectFrom("google_ads_daily").select("data").executeTakeFirstOrThrow();
     assert.equal((row.data as { words: string }).words, "über schuhe 婚礼");
+    await sql`update google_ads_daily set data = ${JSON.stringify({ searchTerm: "❤️ 1️⃣ shoes", words: "\uFE0F 1\uFE0F\u20E3 shoes" })}::jsonb`.execute(old);
+    const emoji: Migration = await import("../migrations/0004_emoji");
+    await emoji.up(old);
+    const saved = await old.selectFrom("google_ads_daily").select("data").executeTakeFirstOrThrow();
+    assert.deepEqual(saved.data, { searchTerm: "❤️ 1️⃣ shoes", words: "1 shoes" });
     assert.deepEqual((await old.selectFrom("google_ads_settings").select("data").executeTakeFirstOrThrow()).data, { display_name: "saved" });
     const note = await old.selectFrom("google_ads_memory").select("value").where("client_key", "=", "default").executeTakeFirstOrThrow();
     assert.equal(note.value, '["example"]');

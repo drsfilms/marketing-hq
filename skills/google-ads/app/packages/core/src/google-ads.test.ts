@@ -629,7 +629,8 @@ test("Google Ads, offline", async (t) => {
     await t.test("daily budget step, exact undo and cap during a serving drop", async () => {
       assert.match((await move(90, 300)).result.error, /A person declined this on/);
       const full = await move(90, 295);
-      assert.equal(full.status, "applied");
+      assert.equal(full.status, "waiting");
+      assert.equal((await decide(full.id, "approve")).status, "applied");
       assert.match((await move(85, 294)).result.error, /budget_step/);
       // Yesterday's moves no longer set the baseline. Undo still uses the original amounts.
       await sql`update google_ads_actions set applied_at = (${day}::date + time '23:59') at time zone ${zone}
@@ -648,9 +649,17 @@ test("Google Ads, offline", async (t) => {
     });
     await t.test("budget refusals follow direction, not exact amounts", async () => {
       await sql`update google_ads_actions set applied_at = now() - interval '2 days' where applied_at is not null`.execute(getDb());
-      const declined = await move(98, 302);
+      await sql`update google_ads_actions set updated_at = now() - interval '31 days'
+        where tool = 'rebalance_budgets' and status = 'undone'`.execute(getDb());
+      const declined = await move(90, 310);
       assert.equal(declined.status, "waiting");
       await decide(declined.id, "refuse");
+      const before = mutations.length;
+      assert.equal((await move(90, 299.99)).status, "waiting");
+      const repeat = await move(97, 303);
+      assert.equal(repeat.status, "refused");
+      assert.match(repeat.result.error, /A person declined this on/);
+      assert.equal(mutations.length, before);
       await setMode("off");
       try {
         assert.match((await move(97, 303)).result.error, /A person declined this on/);
@@ -659,7 +668,7 @@ test("Google Ads, offline", async (t) => {
         await setMode("auto");
       }
     });
-    await t.test("a checked budget counts on the sending day only when both live amounts match", async () => {
+    await t.test("a checked budget counts when live amounts or the next applied change confirm it that day", async () => {
       lose = true;
       const uncertain = await move(100, 270);
       lose = false;
@@ -671,8 +680,15 @@ test("Google Ads, offline", async (t) => {
         assert.equal((await move(101, 260)).status, "validated");
         amounts = [100, 270, 50];
         assert.match((await move(100, 260)).result.error, /budget_step/);
+        await setMode("auto");
+        const next = await move(99, 270);
+        assert.equal(next.status, "waiting");
+        assert.equal((await decide(next.id, "approve")).status, "applied");
+        assert.deepEqual(amounts, [99, 270, 50]);
+        await setMode("off");
+        assert.match((await move(99, 260)).result.error, /budget_step/);
         await sql`update google_ads_actions set sent_at = now() - interval '2 days' where id = ${uncertain.id}`.execute(getDb());
-        assert.equal((await move(100, 260)).status, "validated");
+        assert.equal((await move(99, 260)).status, "validated");
       } finally {
         amounts = [100, 300, 50];
         await setMode("auto");

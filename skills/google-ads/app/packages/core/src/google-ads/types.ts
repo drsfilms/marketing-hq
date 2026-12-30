@@ -144,7 +144,7 @@ export function campaignRole(
 }
 
 export function words(value: string): string {
-  return value.toLowerCase().normalize("NFC").replace(/[^\p{L}\p{M}\p{N}]+/gu, " ").trim();
+  return value.replace(/[\uFE00-\uFE0F\u20E3]/g, "").toLowerCase().normalize("NFC").replace(/[^\p{L}\p{M}\p{N}]+/gu, " ").trim();
 }
 
 export function normKey(value: string): string {
