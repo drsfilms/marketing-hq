@@ -83,9 +83,8 @@ async function openingAmounts(source: string, resources: string[], current: Amou
       const matches = (ids?: string[], amounts?: Amounts) => ids?.[0] === testing && ids[1] === winners &&
         amounts?.testingDaily === input.testingDaily && amounts?.winnersDaily === input.winnersDaily;
       if (!matches(resources, current) && !matches(next?.resources, next?.previous)) continue;
-    } else {
-      next = plan;
     }
+    next = plan;
     first.set(testing, plan.previous.testingDaily);
     first.set(winners, plan.previous.winnersDaily);
   }

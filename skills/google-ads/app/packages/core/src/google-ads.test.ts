@@ -694,6 +694,28 @@ test("Google Ads, offline", async (t) => {
         await setMode("auto");
       }
     });
+    await t.test("two checked budgets in one day both count toward the opening amounts", async () => {
+      await sql`update google_ads_actions set applied_at = now() - interval '2 days' where applied_at is not null`.execute(getDb());
+      const ids: number[] = [];
+      try {
+        for (const winners of [285, 270]) {
+          lose = true;
+          const lost = await move(100, winners);
+          lose = false;
+          assert.equal(lost.status, "unknown");
+          await decide(lost.id, "checked");
+          ids.push(lost.id);
+          amounts = [100, winners, 50];
+        }
+        await setMode("off");
+        assert.match((await move(100, 257)).result.error, /budget_step/);
+      } finally {
+        lose = false;
+        for (const id of ids) await sql`update google_ads_actions set sent_at = now() - interval '2 days' where id = ${id}`.execute(getDb());
+        amounts = [100, 300, 50];
+        await setMode("auto");
+      }
+    });
     const checks = mutations.length;
     await api("settings", { safeguard: { recent_days: 7, baseline_days: 1, min_baseline_impressions: 1 } });
     assert.match((await change("add_negative", add)).result.error, /safeguard/);
