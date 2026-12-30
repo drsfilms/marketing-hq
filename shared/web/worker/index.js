@@ -2,7 +2,7 @@
 // `shared/web/app.mjs` copies it next to an app's app.json. Edit it here, never in the copy.
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import app from "./app.json";
-import { APP_HOST, FILES_HOST, SANDBOX_HOST, due, fileRequest, fromElsewhere, inTime, isPublic, withKey } from "./lib.js";
+import { APP_HOST, FILES_HOST, SANDBOX_HOST, due, fileRequest, fromElsewhere, inTime, isPublic, ready, withKey } from "./lib.js";
 import { Runner } from "./runner.js";
 import { SandboxRunner } from "./sandbox.js";
 
@@ -29,7 +29,7 @@ export default {
   },
 
   async scheduled(event, env) {
-    const names = (app.jobs || []).filter((job) => due(job, event.scheduledTime)).map((job) => job.name);
+    const names = (app.jobs || []).filter((job) => due(job, event.scheduledTime) && ready(job, env)).map((job) => job.name);
     if (names.length) await container(env).schedule(names);
   },
 };
