@@ -5,13 +5,13 @@ import * as s from "./steps.js";
 
 const samples = {
   webSearch: [s.webSearch({ q: "x" }), [
-    [{ items: [{ type: "paid", url: "https://ad.com" }, { type: "organic", title: "T", url: "https://www.a.com/p", description: "d", domain: "www.a.com", rank_group: 1 }] }],
     { rows: [{ position: 1, title: "T", url: "https://a.com/p", snippet: "d" }] },
+    [{ items: [{ type: "paid", url: "https://ad.com" }, { type: "organic", title: "T", url: "https://www.a.com/p", description: "d", domain: "www.a.com", rank_group: 1 }] }],
   ], (r) => r.length === 1 && r[0].title === "T" && r[0].domain === "a.com" && r[0].snippet === "d" && r[0].position === 1],
   news: [s.news({ q: "x" }), [
-    [{ items: [{ type: "news_search", title: "T", url: "https://a.com", source: "A", time: "2 days ago" }] }],
     { rows: [{ title: "T", url: "https://a.com", source: "A", published: "2026-12-01" }] },
     { articles: [{ title: "T", link: "https://a.com", source: "A", published_at: "2026-12-01" }] },
+    [{ items: [{ type: "news_search", title: "T", url: "https://a.com", source: "A", time: "2 days ago" }] }],
   ], (r) => r[0].title === "T" && r[0].url === "https://a.com" && r[0].source === "A" && r[0].date],
   page: [s.page("a.com"), [
     { url: "https://a.com", title: "T", content: "hello", target_status: 200 }, { url: "https://a.com", title: "T", content: "hello" },
@@ -73,6 +73,14 @@ const samples = {
     { organizations: [{ id: "o1", name: "A", primary_domain: "a.com", organization_city: "Austin", organization_headcount_twelve_month_growth: 0.22 }, { id: "o2", name: "No site" }], accounts: [], pagination: { total_entries: 150, total_pages: 2 } },
     { results: [{ name: "A", domain: "a.com", headquarters: { city: "Austin" } }], next_cursor: null },
   ], (r) => r.companies.length === 1 && r.companies[0].city === "Austin" && (r.total ? r.next.page === 2 && r.companies[0].growth12 === 22 && r.companies[0].apolloId === "o1" : r.next === null)],
+  fundedCompanies: [s.fundedCompanies({ since: "2026-12-01" }), [
+    { organizations: [{ id: "o1", name: "A", primary_domain: "a.com", latest_funding_stage: "Seed", latest_funding_round_date: "2026-12-03T00:00:00.000+00:00" }], accounts: [], pagination: { total_pages: 1 } },
+    { data: [{ title: "A raises", url: "https://n.com", published_date: "2026-12-03T00:00:00", company_mentions: [{ name: "A", website: "https://www.a.com", is_primary: true }, { website: "https://b.com", is_primary: false }] }] },
+  ], (r) => r.companies.length === 1 && r.companies[0].domain === "a.com" && r.companies[0].date === "2026-12-03" && !r.more],
+  siteVisits: [s.siteVisits("a.com"), [{ results: { domain: "a.com", monthly_visit_count: 100 } }, [{ items: [{ metrics: { organic: { count: 10, etv: 100 } } }] }]], (r) => r.visits === 100],
+  instagramProfile: [s.instagramProfile("a"), [
+    { results: { username: "a", display_name: "A", follower_count: 1200, is_verified: true } }, { success: true, data: { user: { username: "a", full_name: "A", edge_followed_by: { count: 1200 }, is_verified: true } } },
+  ], (r) => r.followers === 1200 && r.username === "a" && r.verified === true],
   newlyFunded: [s.newlyFunded({ domains: ["a.com", "b.com"], since: "2026-12-01" }), [
     { organizations: [{ id: "o1", name: "A", primary_domain: "a.com" }] },
     { data: [{ title: "A raises", url: "https://n.com", published_date: "2026-12-03T00:00:00", company_mentions: [{ website: "https://www.a.com", is_primary: true }, { website: "https://b.com", is_primary: false }] }] },
@@ -112,10 +120,20 @@ for (const [name, [routes, outputs, right]] of Object.entries(samples)) {
   });
 }
 
+test("a sweep for new hires asks only for them, and reads the month they started in any spelling", () => {
+  const routes = s.findPeople({ domains: ["a.com"], titles: ["CFO"], startedWithin: 12 });
+  assert.equal(routes[0].body.filters.job_start_date, 12);
+  assert.match(routes[2].body.query, /started this job in the last 12 months/);
+  assert.deepEqual([routes.length, routes[1].body.filters.job_start_date], [3, 12]); // the source without that filter is left out
+  const started = (extra) => routes[0].pick({ profiles: [{ full_name: "Ann Lee", ...extra }] })[0].started;
+  assert.deepEqual([{ job_start_date: "2026-03-01" }, { current_job: { start_date: "2026-03" } }, { experience: [{ startDate: { month: "Mar", year: 2026 } }] }, { experience: [{ startDate: { text: "Mar 2026" } }] }].map(started), Array(4).fill("2026-03"));
+  assert.equal(started({ job_start_date: "2026" }), undefined);
+});
+
 test("nothing found is not an error", () => {
   const at = (routes, i) => routes[i].pick;
-  assert.deepEqual(at(s.webSearch({ q: "x" }), 0)([{ items_count: 0, items: null }]), []);
-  assert.deepEqual(at(s.webSearch({ q: "x" }), 1)({ rows: [] }), []);
+  assert.deepEqual(at(s.webSearch({ q: "x" }), 1)([{ items_count: 0, items: null }]), []);
+  assert.deepEqual(at(s.webSearch({ q: "x" }), 0)({ rows: [] }), []);
   assert.equal(at(s.company("a.com"), 0)({ matches: [] }), null);
   assert.equal(at(s.company("a.com"), 1)({ organization: null }), null);
   assert.equal(at(s.funding("a.com"), 0)({ found: false, data: null }), null);
@@ -157,7 +175,7 @@ test("an empty first page of the company search is not trusted, a later one is",
 
 test("a search answer with Google's redirect links only goes to the backup", () => {
   const goto = (u) => ({ type: "organic", title: "T", url: u });
-  const pick = s.webSearch({ q: "x" })[0].pick;
+  const pick = s.webSearch({ q: "x" })[1].pick;
   assert.equal(pick([{ items: [goto("https://www.google.com/goto?url=a"), goto("https://a.com/")] }]).length, 1);
   assert.throws(() => pick([{ items: [goto("https://www.google.com/goto?url=a")] }]), /redirect/);
 });
@@ -177,4 +195,22 @@ test("transcription: who is asked first, what it may cost, long answers and quie
   const real = globalThis.fetch;
   globalThis.fetch = async () => new Response(JSON.stringify({ words: [{ text: "Hi", start: 1, end: 2 }] }));
   try { assert.equal((await opus.pick({ download_link: "https://f.com/r.json" })).words[0].word, "Hi"); } finally { globalThis.fetch = real; }
+});
+
+test("people by title: the exact title first, then the words inside titles", async () => {
+  const [exact, inside, words] = s.findPeople({ domains: ["a.com"], titles: ["Head of Marketing"] });
+  assert.deepEqual(exact.body.filters.job_title, ["Head of Marketing"]);
+  assert.equal(exact.weakMiss, true);
+  assert.throws(() => exact.pick({ profiles: [], total: 0 }), (e) => e.providerStatus === 404);
+  assert.deepEqual([inside.body.filters.keywords, inside.body.filters.job_title, inside.body.filters.job_company_website.length], [["Head of Marketing"], undefined, 1]);
+  assert.deepEqual(inside.pick({ profiles: [] }), []);
+  assert.equal(words.body.query, "Head of Marketing working at a.com");
+});
+
+test("answers seen in a trial: DataLegion's small letters, the list of a site scan", () => {
+  const c = s.company("a.com")[0].pick({ matches: [{ company: { name: { cleaned: "bank of acme" }, description: { cleaned: "we make things. in 3 cities." }, domain: "a.com", size: "1001-5000", locations: [{ city: "new york", state: "new york", country: "united kingdom" }] } }] });
+  assert.deepEqual([c.name, c.description, c.city, c.country, c.size, c.domain], ["Bank of Acme", "We make things. In 3 cities.", "New York", "United Kingdom", "1001-5000", "a.com"]);
+  const scan = s.techStack("a.com")[0];
+  assert.deepEqual(scan.pick({ domain: "a.com", detected: [{ slug: "shopify", name: "Shopify" }] }), ["Shopify"]);
+  assert.deepEqual(scan.pick({ domain: "a.com", detected: [] }), []);
 });

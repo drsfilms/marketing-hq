@@ -1,49 +1,30 @@
-// Offline test: in-memory database, fake mail / calendar / model. No network, no credits.
+// Offline test: an in-memory database, and offline.mjs in the place of the internet (mail, calendar, notes, lookups,
+// models). No network, no key, no cost.
 //   node test.mjs            KEEP=1 node test.mjs leaves the server up on :4391
 process.env.PGLITE_DIR = "memory";
 process.env.PORT = "4391";
 process.env.CRM_WORKER = "off";
 process.env.APP_TIMEZONE = "America/Chicago";
-const { setFakeLlm, setFakeTool, setFakeConnections } = await import("./lib/tools.mjs");
+const { world, install } = await import("./offline.mjs");
+install();
 const db = await import("./lib/db.mjs");
 
 let pass = 0, fail = 0;
 const ok = (cond, name, extra = "") => { if (cond) { pass++; console.log(`  ok  ${name}`); } else { fail++; console.log(`FAIL  ${name} ${extra}`); } };
+const throws = async (fn, code) => { try { await fn(); return false; } catch (e) { return code ? e.code === code : true; } };
 const iso = (daysAgo, h = 10) => new Date(Date.now() - daysAgo * 864e5 + h * 60e3).toISOString();
 
 // ---------- the fake world: one rep at acme.test, one buyer at buyer.test ----------
-const mail = (id, thread, from, to, subject, text, daysAgo, extra = {}) => ({ messageId: id, threadId: thread, sender: from, to, subject, messageText: text, messageTimestamp: iso(daysAgo), labelIds: from.includes("acme.test") ? ["SENT"] : ["INBOX"], ...extra });
-let INBOX = [
+const mail = (id, thread, from, to, subject, text, daysAgo, extra = {}) => ({ id, thread, from, to, subject, text, at: iso(daysAgo), sent: from.includes("acme.test"), ...extra });
+world.mail = [
   mail("m1", "t1", "Dana Reyes <dana@buyer.test>", "rep@acme.test", "Pricing for 3 sites", "Hi, we run 3 warehouses and want a quote. Budget is around $25k. Can you send a proposal?", 5),
   mail("m2", "t1", "Rep <rep@acme.test>", "Dana Reyes <dana@buyer.test>", "Re: Pricing for 3 sites", "Dana, attached is the proposal at $24,000 for three sites. I will send the security answers by Friday.", 4),
   mail("m3", "t2", "Boss <boss@acme.test>", "rep@acme.test", "Internal forecast", "Internal only. Do not store.", 3),
   mail("m4", "t3", "Deals <noreply@saas-news.test>", "rep@acme.test", "50% off", "A newsletter.", 3),
-  mail("m5", "t4", "Lists <hello@vendorlist.test>", "rep@acme.test", "Weekly digest", "A list mail.", 2, { payload: { headers: [{ name: "List-Unsubscribe", value: "<mailto:x@vendorlist.test>" }] } }),
+  mail("m5", "t4", "Lists <hello@vendorlist.test>", "rep@acme.test", "Weekly digest", "A list mail.", 2, { headers: { "List-Unsubscribe": "<mailto:x@vendorlist.test>" } }),
   mail("m6", "t5", "Pat Law <pat@lawfirm.test>", "rep@acme.test", "Contract dispute", "Privileged.", 2),
 ];
-const EVENTS = [{ id: "e1", status: "confirmed", summary: "Buyer + Acme: proposal review", start: { dateTime: new Date(Date.now() + 20 * 3600e3).toISOString() }, end: { dateTime: new Date(Date.now() + 21 * 3600e3).toISOString() }, attendees: [{ email: "rep@acme.test" }, { email: "dana@buyer.test", displayName: "Dana Reyes" }] }];
-const calls = [];
-let BUSY = null, NOTES = [];
-const draftInputs = [];
-setFakeTool(async (id, input) => {
-  calls.push(id);
-  if (id === "gmail:GMAIL_GET_PROFILE") return { successful: true, data: { emailAddress: "rep@acme.test" } };
-  if (id === "gmail:GMAIL_FETCH_EMAILS" && BUSY) {
-    // A busy mailbox: newest first, 50 a page, the search window is honoured.
-    const after = Number(/after:(\d+)/.exec(input.query)?.[1] || 0) * 1000, before = Number(/before:(\d+)/.exec(input.query)?.[1] || 0) * 1000 || Infinity;
-    const all = BUSY.filter((m) => +new Date(m.messageTimestamp) >= after && +new Date(m.messageTimestamp) < before).sort((a, b) => new Date(b.messageTimestamp) - new Date(a.messageTimestamp));
-    const from = Number(input.page_token || 0);
-    return { successful: true, data: { messages: all.slice(from, from + 50), nextPageToken: from + 50 < all.length ? String(from + 50) : null } };
-  }
-  if (id === "gmail:GMAIL_FETCH_EMAILS") return { successful: true, data: { messages: INBOX, nextPageToken: null } };
-  if (id === "fireflies:FIREFLIES_GET_TRANSCRIPTS") return { successful: true, data: { transcripts: NOTES.slice(Number(input.skip) || 0, (Number(input.skip) || 0) + input.limit) } };
-  if (id === "googlecalendar:GOOGLECALENDAR_EVENTS_LIST") return { successful: true, data: { items: EVENTS } };
-  if (id === "gmail:GMAIL_CREATE_EMAIL_DRAFT") draftInputs.push(input);
-  if (id === "gmail:GMAIL_CREATE_EMAIL_DRAFT") return { successful: true, data: { id: "draft-1", message: { id: "dm1" } } };
-  if (id === "describe") return { inputSchema: String(input.id).startsWith("fireflies:") ? { properties: { from_date: {}, limit: {}, skip: {} } } : {} };
-  if (id.startsWith("oldcrm:")) return { successful: true, data: { data: OLD[id.split("_").pop().toLowerCase()] } };
-  throw new Error(`404 not found (${id})`);
-});
+const EVENTS = world.events = [{ id: "e1", status: "confirmed", summary: "Buyer + Acme: proposal review", start: { dateTime: new Date(Date.now() + 20 * 3600e3).toISOString() }, end: { dateTime: new Date(Date.now() + 21 * 3600e3).toISOString() }, attendees: [{ email: "rep@acme.test" }, { email: "dana@buyer.test", displayName: "Dana Reyes" }] }];
 const v = (x) => [{ active_from: "2026-01-01", value: x }];
 const OLD = {
   companies: [{ id: { record_id: "c1" }, values: { name: v("Globex"), domains: [{ domain: "https://www.globex.test/" }], categories: [{ option: { title: "Logistics" } }] } },
@@ -61,56 +42,52 @@ const OLD_PATHS = {
   people: { id: "id.record_id", name: "values.name.0.full_name", email: "values.email_addresses", title: "values.job_title", company_id: "values.company" },
   deals: { id: "id.record_id", name: "values.name", stage: "values.stage.0.status.title", amount: "values.value", close_date: "values.close_date", company_id: "values.associated_company", person_id: "values.associated_people", created_at: "created_at", closed_at: "closed_at" },
 };
-let importCalls = 0;
+let modelCalls = 0;
 let organizeCalls = 0, badHeadline = false;
-setFakeLlm(async ({ tag, prompt, system = "" }) => {
+world.llm = async ({ tag, prompt, system }) => {
   if (tag === "organize") {
     organizeCalls++;
-    if (!prompt.includes("buyer.test")) return { data: { relationship: "other", summary: "Not a sales thread.", confidence: 0.9 }, credits: 0.4 };
+    if (!prompt.includes("buyer.test")) return { relationship: "other", summary: "Not a sales thread.", confidence: 0.9 };
     const second = prompt.includes("$30,000");
-    return { credits: 0.6, data: { relationship: "prospect", summary: second ? "Buyer asked to add a fourth site." : "Proposal out at $24k; security answers promised.", confidence: 0.85,
+    return { relationship: "prospect", summary: second ? "Buyer asked to add a fourth site." : "Proposal out at $24k; security answers promised.", confidence: 0.85,
       deal: { name: "Buyer: 3 sites", stage: "Proposal", status: "open", amount: second ? 30000 : 24000, next_step: "Send the security answers", why: "They asked for a quote and we sent a proposal.", health: "good", needs_reply: false,
         proof: { stage: { item: second ? 0 : 1, quote: "attached is the proposal at $24,000 for three sites" }, amount: { item: second ? 0 : 1, quote: second ? "that would be $30,000" : "$24,000 for three sites" }, next_step: { item: 0, quote: "I will send the security answers by Friday" } } },
       people: [{ email: "dana@buyer.test", title: "VP Operations", role: "champion", proof: "we run 3 warehouses" }],
       promises: second ? [] : [{ text: "Send the security answers", due: null, item: 1, proof: "I will send the security answers by Friday" }],
-      signals: second ? [] : [{ type: "budget", text: "Budget is around $25k", item: 0, proof: "Budget is around $25k" }] } };
+      signals: second ? [] : [{ type: "budget", text: "Budget is around $25k", item: 0, proof: "Budget is around $25k" }] };
   }
-  if (tag === "brief") return { data: { headline: badHeadline ? "Won $79,000 today; Buyer has the proposal." : "Buyer has the proposal; you meet them tomorrow." }, credits: 0.1 };
-  if (tag === "meeting_prep") return { data: { headline: "Proposal review with Dana", where_we_are: "Proposal out at $24k.", people: [{ name: "Dana Reyes", note: "Champion" }], open_objections: [], ask_them: ["Who signs?"], news: [], watch_out: "" }, credits: 1.2 };
-  if (tag === "rescue" || tag === "lead_response") return { data: { subject: "Re: Pricing for 3 sites", body: "Dana, the security answers are attached.", why: "We promised them.", skip: false }, credits: 1.1 };
-  if (tag === "outcomes") return { data: { outcomes: [{ key: "meetings", label: "10 meetings a month", target: 10, unit: "meetings/month" }, { key: "bogus", label: "x" }], monthly_usd: null, instructions: ["Never contact Globex"] }, credits: 0.5 };
-  if (tag === "ask_sql") return { data: { sql: "SELECT st.name AS stage, COUNT(*)::int AS deals FROM deals d JOIN stages st ON st.id = d.stage_id GROUP BY 1", chart: { type: "bar", x: "stage", y: "deals" }, title: "Deals by stage" }, credits: 1 };
-  if (tag === "ask_answer") return { data: { answer: "One deal is at Proposal." }, credits: 0.2 };
+  if (tag === "brief") return { headline: badHeadline ? "Won $79,000 today; Buyer has the proposal." : "Buyer has the proposal; you meet them tomorrow." };
+  if (tag === "meeting_prep") return { headline: "Proposal review with Dana", where_we_are: "Proposal out at $24k.", people: [{ name: "Dana Reyes", note: "Champion" }], open_objections: [], ask_them: ["Who signs?"], news: [], watch_out: "" };
+  if (tag === "rescue" || tag === "lead_response") return { subject: "Re: Pricing for 3 sites", body: "Dana, the security answers are attached.", why: "We promised them.", skip: false };
+  if (tag === "outcomes") return { outcomes: [{ key: "meetings", label: "10 meetings a month", target: 10, unit: "meetings/month" }, { key: "bogus", label: "x" }], monthly_usd: null, instructions: ["Never contact Globex"] };
+  if (tag === "ask_sql") return { sql: "SELECT st.name AS stage, COUNT(*)::int AS deals FROM deals d JOIN stages st ON st.id = d.stage_id GROUP BY 1", chart: { type: "bar", x: "stage", y: "deals" }, title: "Deals by stage" };
+  if (tag === "ask_answer") return { answer: "One deal is at Proposal." };
   if (tag === "import") {
-    importCalls++;
-    if (system.includes("Pick the ONE tool")) return { data: { companies: "oldcrm:LIST_COMPANIES", people: "oldcrm:LIST_PEOPLE", deals: "oldcrm:LIST_DEALS" }, credits: 0.5 };
-    if (system.includes("Write the input")) return { data: { input: { limit: 50 }, next: null }, credits: 0.3 };
+    modelCalls++;
     const kind = ["companies", "people", "deals"].find((k) => system.includes(`sample ${k} records`));
-    return { data: { paths: OLD_PATHS[kind], ...(kind === "deals" ? { stages: { "Demo done": "Meeting held" } } : {}) }, credits: 1 };
+    return { paths: OLD_PATHS[kind], ...(kind === "deals" ? { stages: { "Demo done": "Meeting held" } } : {}) };
   }
-  if (tag === "import_stages") return { data: { stages: { Paying: "Won", Signup: "New" } }, credits: 0.05 };
-  return { data: {}, credits: 0.1 };
-});
-setFakeConnections({
-  start: async ({ slug }) => ({ connectionId: `con_${slug}`, status: "active" }), get: async (id) => ({ id, status: "ACTIVE", toolkit: id.replace("con_", "") }),
-  list: async () => ({ connections: [{ id: "con_other", toolkit: "slack", name: "Slack", status: "ACTIVE" }] }), catalog: async () => ({ toolkits: [] }), tools: async ({ toolkit }) => ({ tools: toolkit === "oldcrm" ? ["LIST_COMPANIES", "LIST_PEOPLE", "LIST_DEALS", "GET_NOTE"].map((n) => ({ id: `oldcrm:${n}`, description: n, sideEffect: "read" })) : [] }), disconnect: async () => ({}),
-});
+  if (tag === "import_stages") return { stages: { Paying: "Won", Signup: "New" } };
+  return {};
+};
+const addOld = async () => { for (const kind of Object.keys(OLD)) await act("import_file", { kind, name: `${kind}.json`, text: JSON.stringify(OLD[kind]) }, ctx); };
 
 await db.open();
 const { act, toCsv } = await import("./lib/actions.mjs");
-const { member } = await import("./lib/connect.mjs");
+const { member, finishGoogle } = await import("./lib/connect.mjs");
 const { enqueue, runInline } = await import("./lib/runner.mjs");
 const me = await member("rep@acme.test", "Rep");
-const ctx = { by: me.email, member: me, token: null };
+const origin = "https://crm.example";
+const ctx = { by: me.email, member: me, token: null, origin };
+const google = async (as = me, more = {}) => { const { url } = await act("connect", { toolkit: "google" }, { ...ctx, member: as }); return finishGoogle({ member_id: as.id, query: { state: new URL(url).searchParams.get("state"), code: "c1", ...more }, origin }); };
 const job = async (kind, payload = {}) => runInline(await enqueue({ kind, payload: { trigger: me.email, ...payload } }));
 const n = (sql, ...a) => db.count(sql, ...a);
 
 console.log("\n# setup");
 await act("save_settings", { company: { name: "Acme", domain: "https://www.acme.test/", pitch: "Warehouse software" } }, ctx);
 ok((await db.settings()).company.domain === "acme.test", "company domain is cleaned");
-const g1 = await act("connect", { toolkit: "gmail" }, ctx), c1 = await act("connect", { toolkit: "googlecalendar" }, ctx);
-ok(g1.active && c1.active, "mail and calendar connect");
-ok((await act("list_connections", {}, ctx)).connections.find((c) => c.toolkit === "gmail").account_email === "rep@acme.test", "the mailbox address is read from the profile");
+ok((await google()).join() === "gmail,googlecalendar", "one Google sign-in connects mail and calendar");
+ok((await act("list_connections", {}, ctx)).connections.find((c) => c.toolkit === "gmail").account_email === "rep@acme.test", "the mailbox address comes with the sign-in");
 const pr = await act("add_privacy_rule", { kind: "domain", value: "lawfirm.test" }, ctx);
 ok(pr.people === 0, "privacy rule saved");
 
@@ -151,7 +128,7 @@ ok(organizeCalls === before, "nothing new → no model call");
 console.log("\n# a person's edit wins");
 const up = await act("update_record", { type: "deals", id: deal.id, fields: { amount: 27500 } }, ctx);
 ok(up.changed.amount.changed && (await act("get_record", { type: "deals", id: deal.id }, ctx)).locks.includes("amount"), "a person's edit locks the field");
-INBOX = [...INBOX, mail("m7", "t1", "Dana Reyes <dana@buyer.test>", "rep@acme.test", "Re: Pricing for 3 sites", "Can we add a fourth site? I think that would be $30,000.", 0)];
+world.mail = [...world.mail, mail("m7", "t1", "Dana Reyes <dana@buyer.test>", "rep@acme.test", "Re: Pricing for 3 sites", "Can we add a fourth site? I think that would be $30,000.", 0)];
 await db.run(`UPDATE connections SET last_sync = now() - interval '2 days'`);
 await job("hourly");
 const d2 = await db.byId("deals", deal.id);
@@ -167,7 +144,7 @@ ok((await act("settings", {}, ctx)).instructions.some((i) => /Globex/.test(i.tex
 let refused = false; try { await act("set_budget", { monthly_usd: 1 }, ctx); } catch (e) { refused = /floor/.test(e.message); }
 ok(refused, "a budget under the floor is refused, with the reason");
 const bs = await act("set_budget", { monthly_usd: 300 }, ctx);
-ok(bs.monthly_credits === 30000 && bs.left_today > 0, "budget saved; today has a share");
+ok(bs.monthly_usd === 300 && bs.left_today > 0, "budget saved; today has a share");
 ok((await act("set_budget", { monthly_usd: 0 }, ctx)).monthly_usd === 0, "0 turns ranked work off");
 await act("set_budget", { monthly_usd: 300 }, ctx);
 await job("plan");
@@ -177,10 +154,10 @@ ok(plan.items.every((w, i) => !i || plan.items[i - 1].score >= w.score), "the pl
 j = await job("work");
 ok(j.status === "done", "work job runs", j.error || "");
 plan = await act("get_plan", {}, ctx);
-ok(plan.items.some((w) => w.job === "meeting_prep" && w.status === "done" && w.credits > 0), "meeting prep ran and its cost is on the item");
+ok(plan.items.some((w) => w.job === "meeting_prep" && w.status === "done" && w.usd > 0), "meeting prep ran and its cost is on the item");
 ok((await n(`SELECT COUNT(*)::int AS n FROM activities WHERE kind = 'prep'`)) === 1, "the prep is on the timeline");
 const drafts = await act("list_drafts", {}, ctx);
-ok(drafts.every((d) => ["in_mailbox", "local"].includes(d.status)) && !calls.some((c) => /SEND_EMAIL/.test(c)), "it drafts; it never sends");
+ok(drafts.length > 0 && drafts.every((d) => d.status === "local"), "drafts wait in the CRM; nothing is sent");
 ok((await act("spend", {}, ctx)).by_what.some((w) => w.floor) && (await act("spend", {}, ctx)).by_what.some((w) => !w.floor), "the ledger splits floor and ranked spend");
 
 console.log("\n# brief, ask");
@@ -219,12 +196,12 @@ const post = (path, body, headers = {}) => fetch(base + path, { method: "POST", 
 ok((await fetch(`${base}/health`)).status === 200, "/health");
 ok((await (await fetch(`${base}/`)).text()).includes("AI CRM"), "the page is served");
 ok((await fetch(`${base}/..%2f..%2fpackage.json`)).status === 404 && (await fetch(`${base}/%2e%2e/package.json`)).status === 404, "no file outside public/");
-const boot = await (await fetch(`${base}/api/boot`, { headers: { "x-graphed-user-email": "rep@acme.test" } })).json();
+const boot = await (await fetch(`${base}/api/boot`, { headers: { "x-forwarded-email": "rep@acme.test" } })).json();
 ok(boot.me.email === "rep@acme.test" && boot.stages.length === 7 && boot.status.counts, "/api/boot");
 ok((await post("/api/a/status", {}, { origin: "https://evil.test" })).status === 403, "a cross-site POST is refused");
 ok((await post("/api/a/nope", {})).status === 404, "an unknown action is 404");
-const tok = await (await post("/api/a/create_token", { name: "t-write" }, { "x-graphed-user-email": "rep@acme.test" })).json();
-const ro = await (await post("/api/a/create_token", { name: "t-read", scope: "read" }, { "x-graphed-user-email": "rep@acme.test" })).json();
+const tok = await (await post("/api/a/create_token", { name: "t-write" }, { "x-forwarded-email": "rep@acme.test" })).json();
+const ro = await (await post("/api/a/create_token", { name: "t-read", scope: "read" }, { "x-forwarded-email": "rep@acme.test" })).json();
 ok(/^crm_[a-f0-9]{40}$/.test(tok.token), "a token is made");
 ok((await post("/mcp", { jsonrpc: "2.0", id: 1, method: "initialize" })).status === 401, "MCP without a token = 401");
 const rpc = async (token, method, params) => (await post("/mcp", { jsonrpc: "2.0", id: 1, method, params }, { authorization: `Bearer ${token}` })).json();
@@ -248,19 +225,22 @@ ok((await n(`SELECT COUNT(*)::int AS n FROM activities WHERE kind = 'form'`)) ==
 ok(toCsv([{ a: "=SUM(1)", b: 'x "y"' }]).includes("'=SUM(1)") && toCsv([{ a: 1, b: 'x "y"' }]).includes('"x ""y"""'), "CSV cells are safe");
 
 console.log("\n# move in from an old CRM");
-const old = await act("adopt_connection", { conn_id: "con_oldcrm", kind: "crm" }, ctx);
+ok(await throws(() => job("import", { dry: true }).then((x) => { if (x.status === "error") throw new Error(x.error); })), "an import with no file says so");
+await addOld();
+ok((await act("import_files", {}, ctx)).map((f) => `${f.kind} ${f.n}`).join() === "companies 2,deals 4,people 3", "the added files wait for the import");
 const dealsBefore = await n(`SELECT COUNT(*)::int AS n FROM deals`);
-j = await job("import", { connection_id: old.id, dry: true, limit: 200 });
+j = await job("import", { dry: true, limit: 200 });
 let imp = await act("last_import", {}, ctx);
 ok(j.status === "done" && imp.dry && imp.would.companies === 1 && imp.would.people === 3 && imp.would.deals === 3 && imp.solo === 1, "dry run counts what an import would bring in", j.error || JSON.stringify(imp.would));
 ok((await n(`SELECT COUNT(*)::int AS n FROM deals`)) === dealsBefore && !(await db.one(`SELECT 1 AS x FROM companies WHERE domain = 'globex.test'`)), "a dry run writes nothing");
 ok(imp.skipped["companies with no website"] === 1 && imp.skipped["deals with no company and no person"] === 1, "the dry run says what is left out and why", JSON.stringify(imp.skipped));
 ok(imp.stage_map.Paying === "Won" && imp.stage_map["Demo done"] === "Meeting held" && imp.stage_map.Signup === "New", "every old stage is mapped to one of ours", JSON.stringify(imp.stage_map));
-const callsAfterDry = importCalls;
-j = await job("import", { connection_id: old.id, dry: false, limit: 200 });
+const callsAfterDry = modelCalls;
+j = await job("import", { dry: false, limit: 200 });
 imp = await act("last_import", {}, ctx);
+ok(!(await act("import_files", {}, ctx)).length, "the copies of the files are deleted after the import");
 ok(j.status === "done" && imp.written.companies === 1 && imp.written.people === 3 && imp.written.deals === 3, "the import writes the records", j.error || JSON.stringify(imp.written));
-ok(importCalls === callsAfterDry, "the second run reuses the saved field map (no model call)");
+ok(modelCalls === callsAfterDry, "the second run reuses the saved field map (no model call)");
 const gx = await db.one(`SELECT d.*, st.name AS stage, c.domain, c.industry FROM deals d JOIN stages st ON st.id = d.stage_id JOIN companies c ON c.id = d.company_id WHERE d.name = 'Globex expansion'`);
 ok(gx && gx.stage === "Meeting held" && Number(gx.amount) === 12000 && gx.domain === "globex.test" && gx.industry === "Logistics" && String(gx.close_date).includes("2027"), "nested values are read: stage, amount, close date, company", JSON.stringify(gx));
 const cy = await db.one(`SELECT d.status, c.domain, c.status AS co_status FROM deals d JOIN companies c ON c.id = d.company_id WHERE d.name = 'Cy Solo'`);
@@ -280,9 +260,14 @@ const mid = await act("status", {}, ctx);
 ok(mid.sample && mid.counts.open_deals >= 8, "sample data loads", JSON.stringify(mid.counts));
 const sb = await act("get_brief", {}, ctx);
 ok(sb.live.your3.length === 3 && new Set(sb.live.your3.map((t) => t.kind)).size >= 2, "Your 3 has three items of different kinds", sb.live.your3.map((t) => t.kind).join(","));
-await act("set_budget", { monthly_usd: 20 }, ctx);
-const sp = await act("get_plan", {}, ctx);
-ok(sp.items.some((w) => w.cut) && sp.more.length > 0, "with a small budget the plan shows the cut and what more would buy");
+// A budget that leaves $0.05 for today, whatever the day of the month is.
+{
+  const b = (await db.settings()).budget, now = await act("status", {}, ctx).then((x) => x.budget);
+  await db.saveSettings({ budget: { ...b, monthly_usd: now.spent_month + (now.floor_per_day + now.ranked_today + 0.05) * now.days_left } });
+  const sp = await act("get_plan", {}, ctx);
+  ok(Math.abs(sp.budget.left_today - 0.05) < 1e-6 && sp.items.some((w) => w.cut) && sp.items.some((w) => !w.cut) && sp.more.length > 0, "with a small budget the plan shows the cut and what more would buy", JSON.stringify([sp.budget.left_today, sp.items.map((w) => [w.job, w.est, w.cut])]));
+  await db.saveSettings({ budget: b });
+}
 ok((await act("pipeline", {}, ctx)).weighted > 0, "the pipeline has a weighted value");
 await act("clear_sample", {}, ctx);
 const post2 = await act("status", {}, ctx);
@@ -296,7 +281,6 @@ const { work } = await import("./lib/planner.mjs");
 const { mailDraft } = await import("./lib/work.mjs");
 const { ours } = await import("./lib/connect.mjs");
 const agent = { by: "agent:sales@example.com", token: { name: "sales@example.com", scope: "write" }, member: null };
-const throws = async (fn, code) => { try { await fn(); return false; } catch (e) { return code ? e.code === code : true; } };
 const stageId = async (name) => (await db.one(`SELECT id FROM stages WHERE name = ?`, name)).id;
 
 console.log("\n# read-only SQL is a strict gate");
@@ -313,8 +297,7 @@ ok(txt.length === 1 && txt[0].n >= 1, "a dollar sign, a double quote or a commen
 ok((await refusedSql(`SELECT E'\\'' || (SELECT value::text FROM settings LIMIT 1) || E'\\''`)) && (await refusedSql(`SELECT U&'\\0073' FROM deals`)) && (await refusedSql(`SELECT 'a' FROM "settings"`)) && (await refusedSql(`SELECT 'it''s' || 'x`)), "an escape-style text value (E, U&), a quoted name after a text value, and an open text value are refused");
 
 console.log("\n# Never read holds on every path");
-BUSY = null;
-INBOX = [mail("s1", "ts1", "Vic Private <vic@secretco.test>", "rep@acme.test", "Quote for 9 docks", "We need a quote for 9 docks.", 1),
+world.mail = [mail("s1", "ts1", "Vic Private <vic@secretco.test>", "rep@acme.test", "Quote for 9 docks", "We need a quote for 9 docks.", 1),
   mail("s2", "ts2", "Olga Open <olga@openco.test>", "rep@acme.test", "Intro", "Olga here. Vic told me you price by the dock. We have 4 docks.", 1, { cc: "Vic Private <vic@secretco.test>" })];
 await db.run(`UPDATE connections SET last_sync = now() - interval '2 days'`);
 await job("capture");
@@ -334,7 +317,7 @@ const vic2 = await db.byId("people", vic.id);
 ok(vic2.is_private && vic2.name === null && vic2.title === null && vic2.role === null, "his record keeps the address and nothing else");
 ok(!(await act("list_records", { type: "people", filter: "champions" }, ctx)).some((x) => x.id === vic.id) && !(await act("list_records", { type: "people", q: "secretco" }, ctx)).length, "he is in no people list, whatever the filter");
 ok((await throws(() => act("get_record", { type: "people", id: vic.id }, ctx), 404)) && !(await act("get_record", { type: "companies", id: vic.company_id }, ctx)).people.length && (await throws(() => act("get_context", { email: "vic@secretco.test" }, ctx), 404)), "his record and his company's people list do not show him");
-INBOX = [mail("s3", "ts3", "Vic Private <vic@secretco.test>", "rep@acme.test", "Again", "Still need that quote.", 0),
+world.mail = [mail("s3", "ts3", "Vic Private <vic@secretco.test>", "rep@acme.test", "Again", "Still need that quote.", 0),
   mail("s4", "ts4", "Mail Delivery <mailer-daemon@mx.test>", "rep@acme.test", "Undeliverable: Quote", "Address not found: vic@secretco.test. The user unknown.", 0)];
 await job("capture");
 ok(!(await db.one(`SELECT 1 AS x FROM activities WHERE ext_id = 's3'`)) && (await n(`SELECT COUNT(*)::int AS n FROM signals WHERE person_id = ? OR text LIKE '%vic@secretco.test%'`, vic.id)) === 0, "new mail from him is not stored, and a bounce writes no signal about him");
@@ -373,7 +356,8 @@ ok(marked.private && marked.activities_removed === 1 && (await db.byId("people",
 await act("update_record", { type: "people", id: gil.id, fields: { is_private: false } }, ctx);
 ok(!(await db.byId("people", gil.id)).is_private && !(await db.one(`SELECT 1 AS x FROM privacy_rules WHERE value = 'gil@markco.test'`)), "a person can take the mark off again");
 OLD.people.push({ id: { record_id: "p9" }, values: { name: [{ full_name: "Vic Private" }], email_addresses: [{ email_address: "vic@secretco.test" }], job_title: v("Head of Buying"), company: [] } });
-j = await job("import", { connection_id: old.id, dry: false, limit: 200 });
+await addOld();
+j = await job("import", { dry: false, limit: 200 });
 imp = await act("last_import", {}, ctx);
 ok(j.status === "done" && imp.skipped["people on the Never read list"] === 1 && (await db.byId("people", vic.id)).title === null, "the import leaves him out and says so", j.error || JSON.stringify(imp.skipped));
 OLD.people.pop();
@@ -381,32 +365,33 @@ await act("undo_run", { id: (await db.one(`SELECT id FROM runs WHERE job = 'impo
 
 console.log("\n# a transcript needs a real meeting match");
 const e1 = await db.one(`SELECT * FROM activities WHERE kind = 'meeting' AND ext_id = 'e1'`);
-await act("connect", { toolkit: "fireflies" }, ctx);
+ok(await throws(() => act("connect", { toolkit: "fireflies", key: "bad-key" }, ctx), 400), "a wrong API key is refused at once");
+await act("connect", { toolkit: "fireflies", key: "good-key" }, ctx);
 const t0 = +new Date(e1.at), long = "Rep: thanks for joining. ".repeat(12);
-NOTES = [
-  { id: "n-private", title: "Buyer + Acme: proposal review", date: new Date(t0).toISOString(), sentences: [{ speaker_name: "Vic", text: long }], attendees: [{ email: "vic@secretco.test" }, { email: "rep@acme.test" }] },
-  { id: "n-internal", title: "Team standup", date: new Date(t0 + 60 * 60e3).toISOString(), sentences: [{ speaker_name: "Boss", text: `Internal numbers. ${long}` }] },
-  ...Array.from({ length: 24 }, (_, i) => ({ id: `n-old-${i}`, title: "Hiring loop", date: new Date(t0 - (30 + i) * 864e5).toISOString(), sentences: [{ speaker_name: "Boss", text: long }] })),
-  { id: "n-real", title: "Buyer + Acme proposal review", date: new Date(t0 + 2 * 60e3).toISOString(), sentences: [{ speaker_name: "Dana", text: `We will sign in March. ${long}` }] },
+world.notes.fireflies = [
+  { id: "n-private", title: "Buyer + Acme: proposal review", at: new Date(t0).toISOString(), text: long, people: [{ email: "vic@secretco.test" }, { email: "rep@acme.test" }] },
+  { id: "n-internal", title: "Team standup", at: new Date(t0 + 60 * 60e3).toISOString(), text: `Internal numbers. ${long}` },
+  ...Array.from({ length: 50 }, (_, i) => ({ id: `n-old-${i}`, title: "Hiring loop", at: new Date(t0 - (30 + i) * 864e5).toISOString(), text: long })),
+  { id: "n-real", title: "Buyer + Acme proposal review", at: new Date(t0 + 2 * 60e3).toISOString(), text: `We will sign in March. ${long}` },
 ];
 j = await job("capture");
 const trs = await db.all(`SELECT ext_id, company_id, meta FROM activities WHERE kind = 'transcript'`);
 ok(j.status === "done" && trs.length === 1 && trs[0].ext_id === "fireflies:n-real" && trs[0].company_id === e1.company_id && trs[0].meta.meeting_activity === e1.id, "only the transcript of the real meeting is stored: not the private call, not the internal call an hour later", j.error || JSON.stringify(trs));
-ok(calls.filter((c) => c === "fireflies:FIREFLIES_GET_TRANSCRIPTS").length === 2, "the list is read to its last page (the match was on page 2)");
+ok(world.count("fireflies list") === 2, "the list is read to its last page (the match was on page 2)");
 
 const { notesWindow, context: capCtx } = await import("./lib/capture.mjs");
 const ff = await db.one(`SELECT * FROM connections WHERE toolkit = 'fireflies'`);
-NOTES = [...NOTES, ...Array.from({ length: 30 }, (_, i) => ({ id: `n-more-${i}`, title: "Hiring loop", date: new Date(t0 - (90 + i) * 864e5).toISOString(), sentences: [{ speaker_name: "Boss", text: long }] })),
-  { id: "n-deep", title: "Renewal talk", date: new Date(t0 - 200 * 864e5).toISOString(), sentences: [{ speaker_name: "Dana", text: `We renew in spring. ${long}` }], attendees: [{ email: "dana@buyer.test" }, { email: "rep@acme.test" }] }];
+world.notes.fireflies = [...world.notes.fireflies, ...Array.from({ length: 30 }, (_, i) => ({ id: `n-more-${i}`, title: "Hiring loop", at: new Date(t0 - (90 + i) * 864e5).toISOString(), text: long })),
+  { id: "n-deep", title: "Renewal talk", at: new Date(t0 - 200 * 864e5).toISOString(), text: `We renew in spring. ${long}`, people: [{ email: "dana@buyer.test" }, { email: "rep@acme.test" }] }];
 const cut = await notesWindow(ff, { since: new Date(0), ctx: await capCtx(), maxPages: 1 });
-ok(!cut.complete && cut.next && Number(cut.next.skip) === 25, "a notes pass that stops at its page limit says where to go on", JSON.stringify(cut.next));
+ok(!cut.complete && cut.next && cut.next.cursor === 50, "a notes pass that stops at its page limit says where to go on", JSON.stringify(cut.next));
 await db.update("connections", ff.id, { cursor: { notes_backlog: [cut.next] } });
 await job("capture");
 ok(!!(await db.one(`SELECT 1 AS x FROM activities WHERE ext_id = 'fireflies:n-deep'`)) && (await db.byId("connections", ff.id)).cursor.notes_backlog.length === 0, "the next run goes on from there: the older transcript is in and nothing is left over");
 
 console.log("\n# a busy mailbox is read to the end before the window closes");
-const robot = (i) => mail(`r${i}`, `tr${i}`, "Alerts <noreply@alerts.test>", "rep@acme.test", `Alert ${i}`, "x", 0, { messageTimestamp: new Date(Date.now() - 2 * 3600e3 - i * 5 * 60e3).toISOString() });
-BUSY = [...Array.from({ length: 2200 }, (_, i) => robot(i)), mail("old1", "told1", "Nia Late <nia@lateco.test>", "rep@acme.test", "Docks", "We want 6 docks.", 0, { messageTimestamp: new Date(Date.now() - 12 * 864e5).toISOString() })];
+const robot = (i) => mail(`r${i}`, `tr${i}`, "Alerts <noreply@alerts.test>", "rep@acme.test", `Alert ${i}`, "x", 0, { at: new Date(Date.now() - 2 * 3600e3 - i * 5 * 60e3).toISOString() });
+world.mail = [...Array.from({ length: 2200 }, (_, i) => robot(i)), mail("old1", "told1", "Nia Late <nia@lateco.test>", "rep@acme.test", "Docks", "We want 6 docks.", 0, { at: new Date(Date.now() - 12 * 864e5).toISOString() })];
 await db.run(`UPDATE connections SET last_sync = NULL, cursor = '{}' WHERE toolkit = 'gmail'`);
 await job("capture");
 let box = await db.one(`SELECT cursor, last_sync FROM connections WHERE toolkit = 'gmail'`);
@@ -414,13 +399,12 @@ ok(box.last_sync && box.cursor.mail_backlog?.length === 1 && !(await db.one(`SEL
 await job("capture");
 box = await db.one(`SELECT cursor FROM connections WHERE toolkit = 'gmail'`);
 ok(box.cursor.mail_backlog.length === 0 && !!(await db.one(`SELECT 1 AS x FROM activities WHERE ext_id = 'old1'`)), "the next run goes on with it: the oldest mail of the window is in");
-BUSY = null;
 
 console.log("\n# a personal mailbox does not make its provider internal");
 await member("rep.home@gmail.com", "Rep at home");
 const isUs = await ours();
 ok(isUs("rep.home@gmail.com") && !isUs("gail.buyer@gmail.com") && isUs("anyone@acme.test"), "us = the business domain and the exact personal address, not all of gmail.com");
-INBOX = [mail("g1", "tg1", "Gail Buyer <gail.buyer@gmail.com>", "rep@acme.test", "Two docks", "Hi, I run a small shop with two docks.", 0)];
+world.mail = [mail("g1", "tg1", "Gail Buyer <gail.buyer@gmail.com>", "rep@acme.test", "Two docks", "Hi, I run a small shop with two docks.", 0)];
 await db.run(`UPDATE connections SET last_sync = now() - interval '2 days'`);
 await job("capture");
 ok((await db.one(`SELECT direction FROM activities WHERE ext_id = 'g1'`))?.direction === "in", "a buyer on the same provider is still a buyer");
@@ -461,15 +445,10 @@ const deadRun = await startRun("winloss", "schedule");
 const wi = await db.insert("work_items", { day: new Date().toISOString().slice(0, 10), job: "winloss", title: "Learn from closed deals", est: 1, status: "running", run_id: deadRun, dedupe: "t:dead-work" });
 const wr = await work({ ids: [wi] });
 ok(wr.done === 1 && (await db.byId("work_items", wi)).status === "done" && (await db.byId("runs", deadRun)).status === "error", "an item a crash left running is run again, and its old run is closed", JSON.stringify(wr));
-const draftCalls = () => calls.filter((c) => c === "gmail:GMAIL_CREATE_EMAIL_DRAFT").length, dc = draftCalls();
 const dr1 = await mailDraft({ kind: "rescue", to: "dana@buyer.test", subject: "A", body: "first", work_item_id: wi, run_id: deadRun });
-const dr2 = await mailDraft({ kind: "rescue", to: "dana@buyer.test", subject: "A", body: "second", work_item_id: wi, run_id: deadRun + 1 });
-ok(dr1 === dr2 && draftCalls() === dc + 1 && (await db.byId("drafts", dr1)).body === "first", "the same piece of work done again keeps its one draft, with the text the mailbox has");
-const wi2 = await db.insert("work_items", { day: new Date().toISOString().slice(0, 10), job: "rescue", title: "Half-done draft", est: 1, dedupe: "t:half-draft" });
-const half = await db.insert("drafts", { kind: "rescue", to_email: "dana@buyer.test", subject: "A", body: "saved before the crash", status: "local", work_item_id: wi2 });
-await mailDraft({ kind: "rescue", to: "dana@buyer.test", subject: "B", body: "new text after the crash", work_item_id: wi2, run_id: deadRun });
-const sent = draftInputs[draftInputs.length - 1], halfNow = await db.byId("drafts", half);
-ok(halfNow.status === "in_mailbox" && halfNow.body === "saved before the crash" && sent.body === "saved before the crash" && sent.subject === "A", "a draft saved before a crash goes to the mailbox with its saved text, not with new text", JSON.stringify([halfNow.status, sent]));
+const dr2 = await mailDraft({ kind: "rescue", to: "dana@buyer.test", subject: "B", body: "second", work_item_id: wi, run_id: deadRun });
+const drNow = await db.byId("drafts", dr1);
+ok(dr1 === dr2 && drNow.body === "first" && drNow.subject === "A" && drNow.status === "local", "the same piece of work done again keeps its one draft, with the first text");
 const { undoRun } = await import("./lib/records.mjs");
 const crashRun = await startRun("work", "test"), doneRun = await startRun("work", "test");
 const wi3 = await db.insert("work_items", { day: new Date().toISOString().slice(0, 10), job: "rescue", title: "Draft after a crash", est: 1, dedupe: "t:crash-draft" });
@@ -566,7 +545,8 @@ console.log("\n# the import keeps the old CRM's links and dates");
 OLD.companies.push({ id: { record_id: "c3" }, values: { name: v("Parent Corp"), domains: [{ domain: "parentcorp.test" }] } });
 OLD.people.push({ id: { record_id: "p4" }, values: { name: [{ full_name: "Zed Sub" }], email_addresses: [{ email_address: "zed@subsidiary.test" }], company: [{ target_record_id: "c3" }] } });
 OLD.deals.push({ id: { record_id: "d5" }, created_at: "2023-02-01T00:00:00Z", closed_at: "2023-05-10T00:00:00Z", values: { name: v("Old win"), stage: [{ status: { title: "Paying" } }], value: [], close_date: [], associated_company: [{ target_record_id: "c3" }], associated_people: [] } });
-j = await job("import", { connection_id: old.id, dry: false, limit: 200 });
+await addOld();
+j = await job("import", { dry: false, limit: 200 });
 const zed = await db.one(`SELECT p.id, c.domain FROM people p LEFT JOIN companies c ON c.id = p.company_id WHERE p.email = 'zed@subsidiary.test'`);
 ok(j.status === "done" && zed?.domain === "parentcorp.test" && !(await db.one(`SELECT 1 AS x FROM companies WHERE domain = 'subsidiary.test'`)) && /linked/.test((await db.one(`SELECT proof FROM field_history WHERE tbl = 'people' AND rec_id = ? AND field = 'company_id'`, zed.id))?.proof || ""), "a person is under the company the old CRM links, not the one guessed from the email domain", j.error || JSON.stringify(zed));
 const oldWin = await db.one(`SELECT status, created_at, closed_at FROM deals WHERE name = 'Old win'`), cyWin = await db.one(`SELECT status, closed_at FROM deals WHERE name = 'Cy Solo'`);
@@ -585,32 +565,186 @@ await act("clear_sample", {}, ctx);
 const after = await act("status", {}, ctx);
 ok((await db.settings()).budget.monthly_usd === 300 && after.outcomes.length === 1 && after.outcomes[0].label === "30 meetings a month" && after.setup.budget && after.setup.outcomes, "the budget and outcomes the user saved are still there", JSON.stringify([after.outcomes, after.setup]));
 
+console.log("\n# sign-ins");
+{
+  const { seal, unseal, signState, readState } = await import("./lib/vault.mjs");
+  const stored = (await db.all(`SELECT conn_id, secret FROM connections WHERE toolkit IN ('gmail','googlecalendar','fireflies') ORDER BY id`));
+  ok(stored.length === 3 && stored.every((c) => c.secret.startsWith("enc:v1:") && !/refresh|good-key/.test(c.secret)) && !JSON.stringify(await act("list_connections", {}, ctx)).includes("enc:v1:"), "sign-ins are stored encrypted, and no action shows them");
+  const x = seal("s3cret", "a");
+  ok(unseal(x, "a") === "s3cret" && unseal(x, "b") === null && unseal(`${x.slice(0, -2)}AA`, "a") === null, "a stored value moved to another row, or changed, cannot be read");
+  const k = process.env.TOKEN_KEY;
+  process.env.TOKEN_KEY = "another-key-0123456789-0123456789-abcdef";
+  ok(unseal(x, "a") === null, "another TOKEN_KEY cannot read it");
+  process.env.TOKEN_KEY = "short";
+  ok(await throws(() => act("connect", { toolkit: "fathom", key: "good-key" }, ctx), 503) && !(await act("list_connections", {}, ctx)).setup.vault, "with no TOKEN_KEY nothing is saved, and Settings knows why");
+  process.env.TOKEN_KEY = k;
+  const st = signState(me.id), old = Date.now;
+  ok(readState(st)?.member_id === me.id && readState(st.replace(/^\d+/, "999")) === null, "the note that goes to Google is signed");
+  Date.now = () => old() + 16 * 60e3; const late = readState(st); Date.now = old;
+  ok(late === null, "and is good for 15 minutes");
+  const other = await member("other@acme.test", "Other");
+  const { url } = await act("connect", { toolkit: "google" }, ctx), state = new URL(url).searchParams.get("state"), asked = new URL(url).searchParams;
+  ok(asked.get("redirect_uri") === `${origin}/oauth/google/callback` && asked.get("scope").split(" ").filter((s) => /auth\//.test(s)).every((s) => /\.readonly$/.test(s)) && asked.get("access_type") === "offline", "Google is asked for read-only rights and nothing else");
+  ok(await throws(() => finishGoogle({ member_id: other.id, query: { state, code: "c1" }, origin }), 400), "a sign-in link of one person does not work for another");
+  ok((await throws(() => google(me, { code: "", error: "access_denied" }), 400)) && (await throws(() => google(me, { code: "used" }), 400)), "a closed sign-in page and a used code are plain errors");
+  world.scopes = []; const none = await throws(() => google(other), 400);
+  world.scopes = ["https://www.googleapis.com/auth/calendar.events.readonly"]; world.me = "other@acme.test";
+  ok(none && (await google(other)).join() === "googlecalendar", "only what the person ticks is connected; nothing ticked is an error");
+  world.scopes = null; world.me = "rep@acme.test";
+  const cb = await fetch(`${base}/oauth/google/callback?state=x&code=%3Cb%3E`, { redirect: "manual" }), html = await cb.text();
+  ok(cb.status === 400 && /too old/.test(html) && !html.includes("<b>"), "the way back from Google shows a page a person can read when it fails");
+  const go = await (await post("/api/a/connect", { toolkit: "google" }, { "x-forwarded-email": "rep@acme.test", "x-forwarded-host": "crm.example", "x-forwarded-proto": "https" })).json();
+  const okBack = await fetch(`${base}/oauth/google/callback?${new URLSearchParams({ state: new URL(go.url).searchParams.get("state"), code: "c1" })}`, { redirect: "manual", headers: { "x-forwarded-email": "rep@acme.test", "x-forwarded-host": "crm.example", "x-forwarded-proto": "https" } });
+  ok(new URL(go.url).searchParams.get("redirect_uri") === "https://crm.example/oauth/google/callback" && okBack.status === 302 && okBack.headers.get("location") === "/#/settings", "in the browser: Connect, Google, and back to Settings");
+
+  const { forget } = await import("./lib/google.mjs");
+  for (const c of stored) forget(c.conn_id);
+  world.signedOut = true;
+  j = await job("capture");
+  const box1 = (await act("list_connections", {}, ctx)).connections.find((c) => c.toolkit === "gmail");
+  ok(j.status === "done" && box1.status === "expired" && /signed this account out/.test(box1.last_error), "when Google ends a sign-in the job goes on and Settings says to connect again", JSON.stringify([j.error, box1]));
+  world.signedOut = false;
+  await google();
+  ok((await act("list_connections", {}, ctx)).connections.find((c) => c.toolkit === "gmail").status === "active" && (await n(`SELECT COUNT(*)::int AS n FROM connections WHERE toolkit = 'gmail'`)) === 1, "connecting again repairs the same row");
+}
+
+console.log("\n# meeting notes: Granola and Fathom");
+{
+  const at = new Date(Date.now() - 30 * 60e3).toISOString(), people = [{ email: "dana@buyer.test", name: "Dana Reyes" }], text = "We want the bigger plan and will talk to legal this week. ".repeat(3);
+  world.notes.granola = [{ id: "g-ok", title: "Buyer sync", at, people, text }, { id: "g-private", title: "Vic", at, people: [{ email: "vic@secretco.test" }], text }];
+  world.notes.fathom = [{ id: "f-ok", title: "Buyer follow-up", at, people, text }];
+  await act("connect", { toolkit: "granola", key: "good-key" }, ctx); await act("connect", { toolkit: "fathom", key: "good-key" }, ctx);
+  await job("capture");
+  const got = (await db.all(`SELECT ext_id, body FROM activities WHERE kind = 'transcript' AND ext_id ~ '^(granola|fathom):' ORDER BY ext_id`));
+  ok(got.map((x) => x.ext_id).join() === "fathom:f-ok,granola:g-ok" && got.every((x) => /bigger plan/.test(x.body)), "both are read", JSON.stringify(got.map((x) => x.ext_id)));
+  ok(!world.calls.some((c) => c.kind === "granola text" && c.id === "g-private"), "the text of a private person's meeting is never downloaded");
+}
+
 console.log("\n# remove a connection");
 {
-  const { connections } = await import("./lib/tools.mjs");
-  const base = connections(), signedOut = [];
-  setFakeConnections({ ...base, disconnect: async (id) => { signedOut.push(id); return {}; }, get: async (id) => ({ id, status: "ACTIVE", toolkit: "slack", name: id === "con_legacy_ours" ? "AI CRM · rep@acme.test · slack" : "Team Slack" }) });
-  const made = await act("connect", { toolkit: "fathom" }, ctx);
-  const borrowed = await act("adopt_connection", { conn_id: "con_borrowed", kind: "crm" }, ctx);
-  const legacyOurs = await db.insert("connections", { kind: "crm", toolkit: "slack", conn_id: "con_legacy_ours", status: "active" });
-  const legacyOther = await db.insert("connections", { kind: "crm", toolkit: "slack", conn_id: "con_legacy_other", status: "active" });
-  const r1 = await act("disconnect", { id: made.id }, ctx);
-  ok(r1.signed_out && signedOut.includes("con_fathom") && !(await db.byId("connections", made.id)), "a connection this app made is removed and signed out on Graphed");
-  const r2 = await act("disconnect", { id: borrowed.id }, ctx);
-  ok(!r2.signed_out && !signedOut.includes("con_borrowed") && /stays on your Graphed account/.test(r2.note) && !(await db.byId("connections", borrowed.id)), "a borrowed connection is removed here but stays on the account");
-  await act("disconnect", { id: legacyOurs }, ctx); await act("disconnect", { id: legacyOther }, ctx);
-  ok(signedOut.includes("con_legacy_ours") && !signedOut.includes("con_legacy_other"), "an older row is signed out only when Graphed has it under this app's name");
-  ok((await act("disconnect", { id: made.id }, ctx)).ok, "a second Remove on the same row is not an error");
-  setFakeConnections({ ...base, disconnect: async (id) => { signedOut.push(id); return {}; }, get: async () => { throw new Error("upstream 503"); } });
-  const unknown = await db.insert("connections", { kind: "crm", toolkit: "slack", conn_id: "con_legacy_unknown", status: "active" });
-  const r4 = await act("disconnect", { id: unknown }, ctx);
-  ok(!r4.signed_out && !signedOut.includes("con_legacy_unknown") && /could not be checked/.test(r4.note) && !/made outside/.test(r4.note), "a lookup that fails is reported as unknown, not as made elsewhere");
-  setFakeConnections({ ...base, disconnect: async () => { throw new Error("upstream 502"); } });
-  const flaky = await act("connect", { toolkit: "granola_mcp" }, ctx);
-  const r3 = await act("disconnect", { id: flaky.id }, ctx);
-  ok(!r3.signed_out && /did not confirm the sign-out/.test(r3.note) && !(await db.byId("connections", flaky.id)), "a failed sign-out is reported, not hidden");
-  setFakeConnections(base);
+  const row = async (toolkit) => (await db.one(`SELECT id FROM connections WHERE toolkit = ? AND member_id = ?`, toolkit, me.id)).id;
+  const kept = await n(`SELECT COUNT(*)::int AS n FROM activities`);
+  const mail1 = await row("gmail"), r1 = await act("disconnect", { id: mail1 }, ctx);
+  ok(/still works/.test(r1.note) && world.count("revoke") === 0, "taking mail away leaves the calendar of the same account signed in");
+  const r2 = await act("disconnect", { id: await row("googlecalendar") }, ctx);
+  ok(r2.signed_out && world.calls.at(-1).token === "refresh-of-rep@acme.test", "taking the last one away ends the sign-in at Google");
+  const r3 = await act("disconnect", { id: await row("fireflies") }, ctx);
+  ok(r3.ok && /also delete the key in Fireflies/.test(r3.note), "a key is deleted here, with a note on where else");
+  ok((await act("disconnect", { id: mail1 }, ctx)).ok, "a second Remove on the same row is not an error");
+  world.down.add("revoke"); await google(); await act("disconnect", { id: await row("gmail") }, ctx);
+  const r4 = await act("disconnect", { id: await row("googlecalendar") }, ctx);
+  world.down.delete("revoke");
+  ok(!r4.signed_out && /did not confirm the sign-out/.test(r4.note), "a failed sign-out is reported, not hidden");
+  ok((await n(`SELECT COUNT(*)::int AS n FROM activities`)) === kept, "what was read stays");
 }
+
+console.log("\n# files of an old CRM");
+{
+  const { parseCsv, parseRows, guessKind, money, dates } = await import("./lib/import.mjs");
+  const rows = parseCsv('\uFEFFName;Site;Note\r\n"Foo; Bar";foo.test;"line 1\nline ""2"""\r\n\r\nBaz;baz.test;\r\n');
+  ok(rows.length === 2 && rows[0].Name === "Foo; Bar" && rows[0].Note === 'line 1\nline "2"' && rows[1].Note === "", "CSV: a semicolon file, quotes, a line break in a cell, a BOM, empty lines", JSON.stringify(rows));
+  ok(Object.keys(parseCsv("a,a,\n1,2,3")[0]).join() === "a,a (2),column 3" && parseRows('{"results":[{"id":1}]}').length === 1, "two columns with one name stay two; a JSON answer with a list inside is read");
+  ok([["$48,000", 48000], ["1.200,50 €", 1200.5], ["1200.5", 1200.5], ["12.000", 12000], ["", null], ["n/a", null]].every(([a, b]) => money(a) === b), "amounts in both ways of writing");
+  const d = dates(["31/12/2024", "02/03/2025"]), us = dates(["12/31/2024"]);
+  ok(d("02/03/2025").toISOString().startsWith("2025-03-02") && us("02/03/2025").toISOString().startsWith("2025-02-03") && dates([])("1700000000").getUTCFullYear() === 2023 && dates([])("soon") === null, "dates: one 31/12 in the column settles the order for all of it");
+  ok(guessKind("all-contacts.csv", []) === "people" && guessKind("x.csv", [{ Domain: "a", Name: "b" }]) === "companies" && guessKind("x.csv", [{ "Deal Stage": "a" }]) === "deals" && guessKind("x.csv", [{ a: 1 }]) === null, "the kind of a file is read from its name or its columns");
+  ok((await throws(() => act("import_file", { name: "x.csv", text: "a,b\n1,2" }, ctx), 400)) && (await throws(() => act("import_file", { kind: "people", name: "x.pdf", text: "%PDF" }, ctx), 400)), "a file that cannot be read says what to do");
+  await act("clear_import", {}, ctx);
+  await act("import_file", { name: "contacts.csv", text: "First Name,Last Name,Email,Job Title,Company\nMia,Stone,mia@stoneco.test,CTO,Stone Co\nNo,Mail,,CEO,Nobody" }, ctx);
+  await act("import_file", { name: "opportunities.csv", text: "Deal,Amount,Phase,Account,Contact Email,Closed\nStone 4 docks,\"$8,500\",Paying,Stone Co,mia@stoneco.test,31/01/2025\nHidden,1,Paying,Secretco,vic@secretco.test,31/01/2025" }, ctx);
+  const maps = { people: { first_name: "First Name", last_name: "Last Name", email: "Email", title: "Job Title", company_name: "Company" }, deals: { name: "Deal", amount: "Amount", stage: "Phase", company_name: "Account", person_email: "Contact Email", closed_at: "Closed" } };
+  const was = world.llm;
+  world.llm = (q) => (q.tag === "import" ? { paths: maps[q.system.includes("sample deals") ? "deals" : "people"], stages: { Paying: "Won" } } : was(q));
+  j = await job("import", { dry: false });
+  world.llm = was;
+  imp = await act("last_import", {}, ctx);
+  const st = await db.one(`SELECT d.amount, d.status, d.closed_at, p.name, p.title, c.domain, c.name AS company FROM deals d JOIN companies c ON c.id = d.company_id JOIN people p ON p.company_id = c.id WHERE d.name = 'Stone 4 docks'`);
+  ok(j.status === "done" && st && Number(st.amount) === 8500 && st.status === "won" && new Date(st.closed_at).toISOString().startsWith("2025-01-31") && st.name === "Mia Stone" && st.title === "CTO" && st.domain === "stoneco.test" && st.company === "Stone Co" && /^Imported 1 person and 1 deal\./.test(imp.summary), "two plain CSV files with no ids: people, companies and deals find each other by name and email", JSON.stringify([j.error, st, imp.skipped]));
+  ok(imp.skipped["people with no email"] === 1 && imp.skipped["deals of companies or people on the Never read list"] === 1 && !(await db.one(`SELECT 1 AS x FROM deals WHERE name = 'Hidden'`)), "what is left out is counted, and a private person's deal stays out", JSON.stringify(imp.skipped));
+}
+
+console.log("\n# lookups: the cheap source first, a backup behind it, nothing guessed");
+{
+  const { enrichPerson } = await import("./lib/work.mjs");
+  const { isFresh, findNews, withBudget } = await import("./lib/tools.mjs");
+  const person = async (email, name) => (await act("create_record", { type: "people", fields: { email, name } }, ctx)).id;
+  const paid = (from) => world.calls.slice(from).map((c) => c.kind).filter((k) => k.includes("/"));
+  world.monid = ({ provider, endpoint, body, query }) => {
+    if (provider === "reversecontact") return { ann1: { data: { person: { linkedinUrl: "https://www.linkedin.com/in/ann1", currentPositionTitle: "Head of Ops", currentCompanyName: "Wideco Inc" } } }, moved: { data: { person: { currentPositionTitle: "VP", currentCompanyName: "Elsewhere" } } },
+      two: { data: { person: { currentPositionTitle: "Cofounder", currentCompanyName: "Arc", experience: [{ title: "Cofounder", companyName: "Arc", startEndDate: { end: null } }, { title: "Driver", companyName: "Wideco Inc", startEndDate: { end: "2020-01-01" } }, { title: "CEO", companyName: "Wideco Inc", startEndDate: { end: null } }] } } } }[body.email.split("@")[0]] ?? null;
+    if (provider === "apollo" && endpoint === "/people/match") return query.email.startsWith("unknown") ? { person: null } : { person: { title: "Buyer", linkedin_url: "https://www.linkedin.com/in/b", organization: { name: "Newplace", primary_domain: "newplace.test" } } };
+    if (provider === "datalegion") return { matches: [{ company: { name: "Wideco", industry: "Logistics", size: "51-200", headquarters: { city: "Reno", state: "NV", country: "US" } } }] };
+    if (provider === "crawl4ai") return { rows: [{ title: "Wideco raises $5M", url: "https://news.test/1", source: "News", published: "2 days ago", snippet: "Funding" }, { title: "Old", url: "https://news.test/2", published: "3 years ago" }, { title: "Bad link", url: "javascript:alert(1)" }] };
+    return null;
+  };
+  let from = world.calls.length;
+  const p1 = await person("ann1@wideco.test", "Ann One");
+  await enrichPerson(p1);
+  const r1 = await db.byId("people", p1), co1 = await db.byId("companies", r1.company_id);
+  ok(r1.title === "Head of Ops" && r1.linkedin && co1.size === "51-200" && co1.industry === "Logistics" && co1.location === "Reno, NV, US" && paid(from).join() === "reversecontact /v2/enrich/persons,datalegion /company/enrich/base", "a person and the company are filled from the cheapest source of each", JSON.stringify([r1.title, co1, paid(from)]));
+  ok(Math.abs((await db.one(`SELECT SUM(usd)::float8 AS c FROM ledger WHERE ref IN (?, ?)`, `enr-p-ann1@wideco.test-${tz.localDay(new Date()).slice(0, 7)}`, "enr-c-wideco.test")).c - 0.02) < 1e-9, "the real price is in the ledger");
+  from = world.calls.length;
+  await enrichPerson(await person("unknown@wideco.test", "Una Known"));
+  ok(paid(from).join() === "reversecontact /v2/enrich/persons", "a person nobody knows costs one lookup, and the company is not bought twice", paid(from).join());
+  from = world.calls.length;
+  await act("save_settings", { second_source: true }, ctx);
+  await enrichPerson(await person("unknown2@wideco.test", "Uma Known"));
+  await act("save_settings", { second_source: false }, ctx);
+  ok(paid(from).join() === "reversecontact /v2/enrich/persons,apollo /people/match", "the switch in Settings adds the second source", paid(from).join());
+  const p3 = await person("moved@wideco.test", "Mo Ved");
+  await enrichPerson(p3);
+  const q3 = await db.one(`SELECT * FROM asks WHERE kind = 'person_left' AND rec_id = ? AND status = 'open'`, p3);
+  ok(!!q3 && !(await db.byId("people", p3)).gone, "another employer by name only is a question, not a fact");
+  await act("answer_ask", { id: q3.id, answer: "Yes, they left" }, ctx);
+  ok((await db.byId("people", p3)).gone, "the person's yes marks them as gone");
+  const p5 = await person("two@wideco.test", "Tia Two");
+  await enrichPerson(p5);
+  ok((await db.byId("people", p5)).title === "CEO" && !(await db.one(`SELECT 1 AS x FROM asks WHERE rec_id = ? AND kind = 'person_left'`, p5)), "of several jobs at once, the one the address belongs to counts");
+  world.down.add("reversecontact"); from = world.calls.length;
+  const p4 = await person("bea@wideco.test", "Bea Four");
+  await enrichPerson(p4);
+  world.down.delete("reversecontact");
+  ok(paid(from).at(-1) === "apollo /people/match" && (await db.byId("people", p4)).gone && !!(await db.one(`SELECT 1 AS x FROM signals WHERE person_id = ? AND type = 'person_left'`, p4)), "when the first source is down the backup answers; an employer with its own web address is a fact", paid(from).join());
+  const news = await findNews("Wideco", { ref: "t-news" });
+  ok(news.length === 1 && news[0].title === "Wideco raises $5M", "old news and odd links are left out", JSON.stringify(news));
+  world.down.add("crawl4ai"); from = world.calls.length;
+  await findNews("Wideco", { ref: "t-news-2" }).catch(() => {});
+  world.down.delete("crawl4ai");
+  ok(paid(from).some((k) => k.startsWith("litescrape")), "news has a backup too", paid(from).join());
+  ok(isFresh("2 hours ago") && isFresh("3 weeks ago") && !isFresh("5 months ago") && isFresh("") && !isFresh("2020-01-01"), "how old a news item is");
+  from = world.calls.length;
+  await withBudget(0.001, {}, () => findNews("Wideco", { ref: "t-news-3" })).catch(() => {});
+  ok(paid(from)[0]?.startsWith("crawl4ai") && !paid(from).some((k) => k.startsWith("dataforseo")), "a source that does not fit in what is left is not called", paid(from).join());
+  world.monid = () => null;
+}
+
+console.log("\n# spending limits");
+{
+  const { organizeAll } = await import("./lib/organize.mjs");
+  const { withBudget } = await import("./lib/tools.mjs");
+  for (let i = 0; i < 6; i++) await act("log_activity", { company_id: (await act("create_record", { type: "companies", fields: { name: `Spend ${i}`, domain: `spend${i}.test` } }, ctx)).id, body: `Note ${i} about buyer.test` }, ctx);
+  const usage = world.usage; world.usage = { prompt_tokens: 1e6, completion_tokens: 0 }; // $0.10 a read
+  let from = world.count("model organize");
+  const o = await withBudget(0.05, {}, () => organizeAll({}));
+  ok(o.stopped && o.left > 0 && world.count("model organize") - from <= 4, "reading stops at the job's limit and the rest stays unread", JSON.stringify([o, world.count("model organize") - from]));
+  await act("save_settings", { read_per_day: 0 }, ctx);
+  from = world.calls.filter((c) => c.kind.startsWith("model")).length;
+  j = await job("organize");
+  ok(j.status === "done" && world.calls.filter((c) => c.kind.startsWith("model")).length === from, "at the day's reading limit an hourly run reads no more, and is no error", j.error || j.note);
+  await act("save_settings", { read_per_day: 100 }, ctx); world.usage = usage;
+  const wasLlm = world.llm; world.llm = () => "not json at all";
+  for (let i = 0; i < 4; i++) await organizeAll({});
+  from = world.count("model organize");
+  await organizeAll({});
+  ok(world.count("model organize") === from && (await n(`SELECT COUNT(*)::int AS n FROM activities WHERE organized_at IS NULL AND company_id IS NOT NULL`)) === 0, "a thread the model cannot answer is tried three times, not every hour for ever");
+  world.llm = wasLlm;
+  const pl = await import("./lib/planner.mjs");
+  ok(pl.daysLeft(new Date("2027-01-01T03:00:00Z")) === 1 && pl.daysLeft(new Date("2027-01-01T12:00:00Z")) === 31 && pl.daysLeft(new Date("2028-02-29T12:00:00Z")) === 1, "the days left in the month follow the app's timezone");
+  ok((await (await fetch(`${base}/api/busy`)).json()).busy === false, "/api/busy");
+  const b = await n(`SELECT COUNT(*)::int AS n FROM ledger WHERE usd < 0 OR usd IS NULL`);
+  ok(b === 0 && (await act("spend", {}, ctx)).budget.spent_month > 0, "all spending is in dollars, in one ledger");
+}
+ok(!world.calls.some((c) => c.kind.startsWith("model ?")), "every model call is one this test knows");
 
 console.log(`\n${pass} passed, ${fail} failed`);
 if (process.env.KEEP) console.log(`UI on ${base}`); else process.exit(fail ? 1 : 0);

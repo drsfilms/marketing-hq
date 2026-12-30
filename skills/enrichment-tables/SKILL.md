@@ -180,7 +180,8 @@ on to the backup or fails the cell instead of costing more.
 | Tech stack | `jobspipe /stack/scan` | 0.0098 | `dataforseo`, 0.012 |
 | Funding | `anyapi /company_enrichment.aviato_funding_rounds` | 0.012 | `fundable`, up to 0.30 |
 | SEO overview | `dataforseo /labs/domain-rank-overview` | 0.0121 | `everyinfra`, 0.0014 |
-| Google search, news | `dataforseo` | 0.002 | `crawl4ai`, 0.0004 |
+| Google search | `crawl4ai` | 0.0004 | `dataforseo`, 0.002 |
+| Google news | `crawl4ai` | 0.0001 | `litescrape`, then `dataforseo`, 0.002 |
 | Read a web page | `litescrape /web/fetch` | 0.0002 | `keenable`, 0.001 |
 | Web answer | `exa /answer` | 0.005 | `litescrape`, 0.0002 |
 | AI prompt | AI Gateway: Claude Haiku / Sonnet | about 0.0005 / 0.01 | another model |

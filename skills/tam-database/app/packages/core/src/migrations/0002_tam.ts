@@ -161,7 +161,7 @@ export async function up(db: Kysely<unknown>): Promise<void> {
     .addColumn("input", "jsonb", (c) => c.notNull())
     .addColumn("input_version", "integer", (c) => c.notNull())
     .addColumn("idempotency_key", "text", (c) => c.notNull())
-    .addColumn("run_id", "text") //                       Graphed trn_… id, persisted before waiting
+    .addColumn("run_id", "text") //                       id of the run, persisted before waiting
     .addColumn("status", "text", (c) => c.notNull()) //   reserved|started|ready|parsed|failed|unknown
     .addColumn("first_job_id", "bigint", (c) => c.references("enrichment_jobs.id"))
     .addColumn("est_usd", "numeric", (c) => c.notNull())

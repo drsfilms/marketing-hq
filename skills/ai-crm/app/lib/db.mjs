@@ -1,4 +1,4 @@
-// Postgres. Cloud: DATABASE_URL = the project's database. Local (no DATABASE_URL): embedded PGlite in
+// Postgres. Cloud: DATABASE_URL is a secret of the app (any Postgres 14 or newer). Local (no DATABASE_URL): embedded PGlite in
 // ./.data/pglite; tests use PGLITE_DIR=memory. SQL here uses `?` placeholders; they become $1, $2… below.
 // One install = one company (the seller).
 import pg from "pg";
@@ -10,13 +10,14 @@ import { TIMEZONE } from "./tz.mjs";
 const here = path.dirname(fileURLToPath(import.meta.url));
 export const DATA_DIR = process.env.CRM_DATA || path.join(here, "..", ".data");
 
+const POOL = 6; // small, because hosted databases allow few connections
 let impl;
 async function connect() {
   if (impl) return impl;
   if (process.env.DATABASE_URL) {
-    // A new connection to the managed database can take 4-7 s; a query on an open one takes milliseconds.
+    // A new connection to a hosted database can take seconds; a query on an open one takes milliseconds.
     // So connections stay open (no idle timeout, TCP keepalive) and the server keeps a few warm (keepWarm).
-    impl = new pg.Pool({ connectionString: process.env.DATABASE_URL, max: 10, idleTimeoutMillis: 0, keepAlive: true, keepAliveInitialDelayMillis: 10000 });
+    impl = new pg.Pool({ connectionString: process.env.DATABASE_URL, max: POOL, idleTimeoutMillis: 0, keepAlive: true, keepAliveInitialDelayMillis: 10000 });
     impl.on("error", (e) => console.error("database connection dropped:", e.message)); // an idle connection the server closed; the pool replaces it
     // Each new connection gets the app's timezone before its first query, so CURRENT_DATE is the local day.
     const ready = new WeakSet(), connect = impl.connect.bind(impl);
@@ -54,13 +55,15 @@ export const isPool = () => typeof impl?.connect === "function";
 export const raw = () => impl;
 
 const SCHEMA = `
+-- One process at a time makes the tables: the server and a cron job can start together.
+SELECT pg_advisory_xact_lock(7203011);
 CREATE TABLE IF NOT EXISTS settings (key text PRIMARY KEY, value jsonb NOT NULL DEFAULT '{}');
 CREATE TABLE IF NOT EXISTS members (
   id serial PRIMARY KEY, email text UNIQUE NOT NULL, name text, role text NOT NULL DEFAULT 'member',
   created_at timestamptz NOT NULL DEFAULT now(), last_seen timestamptz);
 CREATE TABLE IF NOT EXISTS connections (
   id serial PRIMARY KEY, member_id int REFERENCES members(id) ON DELETE SET NULL, kind text NOT NULL, toolkit text NOT NULL,
-  conn_id text UNIQUE, attempt_id text, auth_url text, name text, status text NOT NULL DEFAULT 'pending', account_email text,
+  conn_id text UNIQUE, secret text, name text, status text NOT NULL DEFAULT 'pending', account_email text,
   cursor jsonb NOT NULL DEFAULT '{}', last_sync timestamptz, last_error text, created_at timestamptz NOT NULL DEFAULT now());
 CREATE TABLE IF NOT EXISTS privacy_rules (
   id serial PRIMARY KEY, kind text NOT NULL, value text NOT NULL, by text, created_at timestamptz NOT NULL DEFAULT now(), UNIQUE (kind, value));
@@ -98,8 +101,9 @@ CREATE TABLE IF NOT EXISTS field_history (
   activity_id int, proof text, confidence double precision, run_id int, undone boolean NOT NULL DEFAULT false,
   at timestamptz NOT NULL DEFAULT now());
 ALTER TABLE field_history ADD COLUMN IF NOT EXISTS by_kind text;
--- true = this app started the sign-in (Remove signs it out on Graphed); false = borrowed from the account (Remove only lets go).
-ALTER TABLE connections ADD COLUMN IF NOT EXISTS made_here boolean;
+-- The files of an old CRM, from the upload until the import is done.
+CREATE TABLE IF NOT EXISTS import_files (kind text PRIMARY KEY, name text, rows jsonb NOT NULL, n int NOT NULL, at timestamptz NOT NULL DEFAULT now());
+CREATE INDEX IF NOT EXISTS activities_mid ON activities((meta->>'mid')) WHERE kind = 'email';
 CREATE INDEX IF NOT EXISTS field_history_rec ON field_history(tbl, rec_id, field, id DESC);
 CREATE INDEX IF NOT EXISTS field_history_run ON field_history(run_id);
 CREATE TABLE IF NOT EXISTS field_locks (
@@ -118,15 +122,15 @@ CREATE TABLE IF NOT EXISTS outcomes (
 CREATE TABLE IF NOT EXISTS work_items (
   id serial PRIMARY KEY, day date NOT NULL, job text NOT NULL, tbl text, rec_id int, title text NOT NULL, reason text,
   p double precision, worth double precision, est double precision, score double precision, status text NOT NULL DEFAULT 'planned',
-  result jsonb NOT NULL DEFAULT '{}', credits double precision NOT NULL DEFAULT 0, run_id int, outcome text, dedupe text UNIQUE,
+  result jsonb NOT NULL DEFAULT '{}', usd double precision NOT NULL DEFAULT 0, run_id int, outcome text, dedupe text UNIQUE,
   created_at timestamptz NOT NULL DEFAULT now(), done_at timestamptz);
 CREATE INDEX IF NOT EXISTS work_items_day ON work_items(day, score DESC);
 CREATE TABLE IF NOT EXISTS job_scores (
-  job text PRIMARY KEY, runs int NOT NULL DEFAULT 0, credits double precision NOT NULL DEFAULT 0, wins int NOT NULL DEFAULT 0,
+  job text PRIMARY KEY, runs int NOT NULL DEFAULT 0, usd double precision NOT NULL DEFAULT 0, wins int NOT NULL DEFAULT 0,
   p double precision, updated_at timestamptz NOT NULL DEFAULT now());
 CREATE TABLE IF NOT EXISTS runs (
   id serial PRIMARY KEY, job text NOT NULL, trigger text, status text NOT NULL DEFAULT 'running', summary text,
-  credits double precision NOT NULL DEFAULT 0, started_at timestamptz NOT NULL DEFAULT now(), ended_at timestamptz, undone_at timestamptz);
+  usd double precision NOT NULL DEFAULT 0, started_at timestamptz NOT NULL DEFAULT now(), ended_at timestamptz, undone_at timestamptz);
 CREATE TABLE IF NOT EXISTS run_steps (
   id serial PRIMARY KEY, run_id int NOT NULL, at timestamptz NOT NULL DEFAULT now(), text text NOT NULL, tbl text, rec_id int, made boolean NOT NULL DEFAULT false);
 CREATE INDEX IF NOT EXISTS run_steps_run ON run_steps(run_id, id);
@@ -144,7 +148,7 @@ CREATE TABLE IF NOT EXISTS drafts (
   created_at timestamptz NOT NULL DEFAULT now());
 CREATE TABLE IF NOT EXISTS jobs (
   id serial PRIMARY KEY, kind text, payload jsonb NOT NULL DEFAULT '{}', status text NOT NULL DEFAULT 'queued', note text, error text,
-  created_at timestamptz NOT NULL DEFAULT now(), started_at timestamptz, heartbeat_at timestamptz, finished_at timestamptz);
+  created_at timestamptz NOT NULL DEFAULT now(), started_at timestamptz, heartbeat_at timestamptz, finished_at timestamptz, attempts int NOT NULL DEFAULT 0);
 CREATE UNIQUE INDEX IF NOT EXISTS jobs_open_once ON jobs(kind, md5(payload::text)) WHERE status IN ('queued', 'running');
 UPDATE jobs SET status = 'queued', note = 'restarted' WHERE status = 'running' AND id <> (SELECT MIN(id) FROM jobs WHERE status = 'running');
 CREATE UNIQUE INDEX IF NOT EXISTS jobs_one_running ON jobs ((1)) WHERE status = 'running';
@@ -152,7 +156,7 @@ CREATE TABLE IF NOT EXISTS tokens (
   id serial PRIMARY KEY, name text, prefix text, hash text UNIQUE NOT NULL, scope text NOT NULL DEFAULT 'write',
   created_at timestamptz NOT NULL DEFAULT now(), last_used_at timestamptz);
 CREATE TABLE IF NOT EXISTS ledger (
-  id serial PRIMARY KEY, run_id int, what text NOT NULL, credits double precision NOT NULL, ref text, floor boolean NOT NULL DEFAULT false,
+  id serial PRIMARY KEY, run_id int, what text NOT NULL, usd double precision NOT NULL, ref text, floor boolean NOT NULL DEFAULT false,
   at timestamptz NOT NULL DEFAULT now());
 CREATE INDEX IF NOT EXISTS ledger_at ON ledger(at);
 CREATE UNIQUE INDEX IF NOT EXISTS ledger_ref ON ledger(ref) WHERE ref IS NOT NULL;
@@ -214,7 +218,7 @@ export const byId = (table, id) => one(`SELECT * FROM ${table} WHERE id = ?`, Nu
 //  - text in '...' is taken out before the checks, so a word inside a value is not a false alarm;
 //  - tables that hold secrets or sign-in links are closed, and so is the system catalog;
 //  - only known functions may be called, so no function can run a second query from a string.
-const CLOSED = /\b(tokens|settings|connections|audit_log)\b|\bpg_|\binformation_schema\b/i;
+const CLOSED = /\b(tokens|settings|connections|audit_log|import_files)\b|\bpg_|\binformation_schema\b/i;
 const WRITES = /\b(insert|update|delete|drop|alter|create|truncate|grant|revoke|copy|vacuum|into|call|do|execute|prepare|listen|notify|lock|set|reset|refresh|reindex|cluster|comment|security|analyze|explain)\b/i;
 const CALLS_OK = new Set(`select from where and or not in exists any all some on join as over values when then else case filter group by order having union except intersect
   distinct lateral array row limit offset between like ilike is using with partition recursive within interval cast extract
@@ -273,18 +277,18 @@ export async function readOnly(sql) {
 export const DEFAULTS = {
   company: { name: "", domain: "", pitch: "" }, // the seller: what we sell, to whom
   setup: { outcomes: false, budget: false },
-  budget: { monthly_usd: 0, floor_per_rep_day: 30 }, // credits (1 credit = 1 cent); the floor is an estimate until measured
+  budget: { monthly_usd: 0, floor_per_rep_day: 0.08, read_per_day: 1 }, // US dollars. floor_per_rep_day is an estimate until measured; read_per_day = reading and organizing stop here
   backfill_months: 12,
   quiet_days: 7, // an open deal with no activity for this long is "stalled"
-  meeting_worth: 400, // credits of value for one qualified meeting, until the outcomes say otherwise
-  conn_rate: 0.1, // estimated credits for one connection tool call (the platform does not report it)
+  meeting_worth: 4, // US dollars of value for one qualified meeting, until the outcomes say otherwise
+  second_source: false, // enrichment: ask the dearer source ($0.026) when the first ($0.01) does not know a person
   slack_webhook: "", // incoming webhook for the morning brief (optional)
   schedule: false, // hourly capture + daily plan from cron; off until setup is done
   may_send: {}, // kinds of message the employee may send by itself (v1: drafts only)
   inbound_token: "",
 };
 // Open n connections now and touch them every 45 s, so a click never waits for a new connection.
-export async function keepWarm(n = 10) { // = the pool size: every connection the pages use stays open
+export async function keepWarm(n = POOL - 1) {
   const pool = await connect();
   if (!process.env.DATABASE_URL) return;
   // n short pings at once: each takes a free connection (opening one if the pool has fewer) and gives it back at
@@ -305,11 +309,11 @@ export async function saveSettings(patch) {
 }
 
 // ---------- spend ----------
-// Every credit goes through here. `floor` = capture, organize and the brief (always run). ref makes a replay free.
-export async function spend({ run_id = null, what, credits, ref = null, floor = false }) {
-  if (!(credits > 0)) return;
-  const r = await run(`INSERT INTO ledger (run_id, what, credits, ref, floor) VALUES (?,?,?,?,?) ON CONFLICT (ref) WHERE ref IS NOT NULL DO NOTHING`, run_id, what, credits, ref, floor);
-  if (r.changes && run_id) await run(`UPDATE runs SET credits = credits + ? WHERE id = ?`, credits, run_id);
+// Every cent goes through here, in US dollars. `floor` = capture, organize and the brief (always run). ref makes a replay free.
+export async function spend({ run_id = null, what, usd, ref = null, floor = false }) {
+  if (!(usd > 0)) return;
+  const r = await run(`INSERT INTO ledger (run_id, what, usd, ref, floor) VALUES (?,?,?,?,?) ON CONFLICT (ref) WHERE ref IS NOT NULL DO NOTHING`, run_id, what, usd, ref, floor);
+  if (r.changes && run_id) await run(`UPDATE runs SET usd = usd + ? WHERE id = ?`, usd, run_id);
 }
-export const spent = async (where = "TRUE", ...a) => Number((await one(`SELECT COALESCE(SUM(credits),0)::float8 AS c FROM ledger WHERE ${where}`, ...a)).c);
+export const spent = async (where = "TRUE", ...a) => Number((await one(`SELECT COALESCE(SUM(usd),0)::float8 AS c FROM ledger WHERE ${where}`, ...a)).c);
 export const audit = (actor, action, tbl = null, rec_id = null, detail = {}) => insert("audit_log", { actor, action, tbl, rec_id, detail });

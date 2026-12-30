@@ -2,7 +2,7 @@ import { Kysely, sql } from "kysely";
 
 // HubSpot company lifecycle stage on every account: the TAM is a prospecting
 // tool, so customers, open deals and the other off-limits stages are hidden by default.
-// Written by the daily crm-daily job straight from the warehouse — not an observation-backed
+// Written by the daily crm-daily job from the HubSpot copy — not an observation-backed
 // field, because refreshCurrent() would blank it (there are no observations for it).
 export async function up(db: Kysely<unknown>): Promise<void> {
   await db.schema.alterTable("accounts").addColumn("crm_lifecycle", "text").execute();

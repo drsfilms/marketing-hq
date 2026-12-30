@@ -15,7 +15,8 @@ import { setOutcomesText, saveOutcomes, outcomes, setBudget, budgetState, todayP
 import { latestBrief } from "./brief.mjs";
 import { ask as askCrm, askRecord, SCHEMA_NOTE } from "./ask.mjs";
 import { enqueue, KINDS } from "./runner.mjs";
-import { lastImport } from "./import.mjs";
+import { lastImport, saveFile, listFiles, clearFiles } from "./import.mjs";
+import { withBudget, LIMITS } from "./tools.mjs";
 import { loadSample, clearSample, hasSample } from "./sample.mjs";
 import { low, clip, day, fail, domainOf } from "./util.mjs";
 
@@ -36,7 +37,7 @@ const DEAL_SQL = `SELECT d.id, d.name, d.status, d.amount, d.close_date, d.next_
   st.name AS stage, st.win_rate, c.id AS company_id, c.name AS company, c.domain, m.name AS owner,
   (SELECT COUNT(*) FROM signals g WHERE g.deal_id = d.id AND g.at > now() - interval '14 days')::int AS signals,
   (SELECT COUNT(*) FROM tasks t WHERE t.deal_id = d.id AND t.status = 'open' AND t.kind = 'promise' AND t.due < CURRENT_DATE)::int AS overdue,
-  (SELECT COUNT(*) FROM drafts f WHERE f.deal_id = d.id AND f.status IN ('local','in_mailbox'))::int AS drafts
+  (SELECT COUNT(*) FROM drafts f WHERE f.deal_id = d.id AND f.status = 'local')::int AS drafts
   FROM deals d JOIN companies c ON c.id = d.company_id LEFT JOIN stages st ON st.id = d.stage_id LEFT JOIN members m ON m.id = d.owner_id`;
 async function listRecords({ type = "deals", q = "", filter = "", sort = "", limit = 200, offset = 0 }) {
   T(type);
@@ -72,7 +73,7 @@ async function getRecord({ type, id }) {
     db.all(`SELECT a.id, a.kind, a.at, a.direction, a.subject, LEFT(a.body, 1600) AS body, LENGTH(a.body) AS len, a.participants, a.meta, a.person_id, m.name AS member FROM activities a LEFT JOIN members m ON m.id = a.member_id WHERE a.company_id = ? ORDER BY a.at DESC LIMIT 80`, company_id),
     db.all(`SELECT id, type, text, proof, url, source, at, deal_id, person_id, activity_id FROM signals WHERE company_id = ? ORDER BY at DESC LIMIT 40`, company_id),
     db.all(`SELECT id, title, kind, due, status, proof, deal_id, activity_id FROM tasks WHERE company_id = ? ORDER BY (status = 'open') DESC, due NULLS LAST LIMIT 40`, company_id),
-    db.all(`SELECT id, kind, to_email, subject, body, status, why, created_at, deal_id, person_id FROM drafts WHERE company_id = ? ORDER BY id DESC LIMIT 10`, company_id),
+    db.all(`SELECT id, kind, to_email, subject, body, status, why, created_at, deal_id, person_id, thread_id FROM drafts WHERE company_id = ? ORDER BY id DESC LIMIT 10`, company_id),
     db.all(`SELECT id, question, context, options, kind FROM asks WHERE status = 'open' AND ((tbl = 'companies' AND rec_id = ?) OR (tbl = 'deals' AND rec_id IN (SELECT id FROM deals WHERE company_id = ?)))`, company_id, company_id),
   ]) : [[], [], await db.all(`SELECT id, kind, at, direction, subject, LEFT(body, 1600) AS body, participants, meta FROM activities WHERE person_id = ? ORDER BY at DESC LIMIT 40`, id), [], [], [], []];
   return { type, record: rec, company, people, deals, timeline, signals, tasks, drafts, asks, proof: await proofOf(type, id), locks: await locksOf(type, id), fields: FIELDS[type] };
@@ -100,7 +101,7 @@ async function pipeline() {
     learned: (await db.count(`SELECT COUNT(*)::int AS n FROM playbooks`)) > 0 };
 }
 async function runs({ limit = 60 }) {
-  const rows = await db.all(`SELECT r.id, r.job, r.trigger, r.status, r.summary, r.credits, r.started_at, r.ended_at, r.undone_at,
+  const rows = await db.all(`SELECT r.id, r.job, r.trigger, r.status, r.summary, r.usd, r.started_at, r.ended_at, r.undone_at,
     (SELECT COUNT(*) FROM field_history h WHERE h.run_id = r.id)::int AS changes,
     (SELECT COUNT(*) FROM run_steps s WHERE s.run_id = r.id)::int AS steps FROM runs r ORDER BY r.id DESC LIMIT ?`, Math.min(300, Number(limit) || 60));
   return rows.map((r) => ({ ...r, label: JOB_LABEL[r.job] || { hourly: "Read and organize", daily: "Daily plan", capture: "Read mail and calendar", organize: "Organize", backfill: "Backfill", brief: "Morning brief", weekly: "Weekly learning", import: "Import", sample: "Sample data" }[r.job] || r.job }));
@@ -111,12 +112,12 @@ async function getRun({ id }) {
   if (!run) throw fail(404, "No such run");
   return { run, steps: await db.all(`SELECT at, text, tbl, rec_id, made FROM run_steps WHERE run_id = ? ORDER BY id LIMIT 300`, id),
     changes: await db.all(`SELECT h.tbl, h.rec_id, h.field, h.old, h.new, h.by, h.by_kind, h.proof, h.undone, h.at FROM field_history h WHERE h.run_id = ? ORDER BY h.id LIMIT 300`, id),
-    spend: await db.all(`SELECT what, SUM(credits)::float8 AS credits, COUNT(*)::int AS n FROM ledger WHERE run_id = ? GROUP BY 1 ORDER BY 2 DESC`, id) };
+    spend: await db.all(`SELECT what, SUM(usd)::float8 AS usd, COUNT(*)::int AS n FROM ledger WHERE run_id = ? GROUP BY 1 ORDER BY 2 DESC`, id) };
 }
 async function spendReport() {
   const [byWhat, byDay] = await Promise.all([
-    db.all(`SELECT what, floor, SUM(credits)::float8 AS credits, COUNT(*)::int AS n FROM ledger WHERE at >= date_trunc('month', now()) GROUP BY 1, 2 ORDER BY 3 DESC`),
-    db.all(`SELECT at::date AS day, COALESCE(SUM(credits) FILTER (WHERE floor),0)::float8 AS floor, COALESCE(SUM(credits) FILTER (WHERE NOT floor),0)::float8 AS ranked FROM ledger WHERE at > now() - interval '30 days' GROUP BY 1 ORDER BY 1`)]);
+    db.all(`SELECT what, floor, SUM(usd)::float8 AS usd, COUNT(*)::int AS n FROM ledger WHERE at >= date_trunc('month', now()) GROUP BY 1, 2 ORDER BY 3 DESC`),
+    db.all(`SELECT at::date AS day, COALESCE(SUM(usd) FILTER (WHERE floor),0)::float8 AS floor, COALESCE(SUM(usd) FILTER (WHERE NOT floor),0)::float8 AS ranked FROM ledger WHERE at > now() - interval '30 days' GROUP BY 1 ORDER BY 1`)]);
   return { budget: await budgetState(), by_what: byWhat, by_day: byDay };
 }
 async function exportRows({ type = "deals" }) {
@@ -216,6 +217,7 @@ async function answerAsk({ id, answer }, ctx) {
   await db.run(`UPDATE asks SET status = 'answered', answer = ?, answered_at = now() WHERE id = ?`, clip(answer, 1000), a.id);
   const yes = /^(y|yes|true|correct)/i.test(String(answer).trim());
   if (a.kind === "set_stage" && yes && a.payload?.stage_id) await updateRecord({ type: "deals", id: a.rec_id, fields: { stage_id: a.payload.stage_id }, proof: `Confirmed by ${ctx.by}: ${a.question}` }, ctx);
+  else if (a.kind === "person_left" && yes) await setField("people", a.rec_id, "gone", true, { by: ctx.by, kind: actor(ctx), proof: `Confirmed by ${ctx.by}: ${a.question}` });
   else if (a.tbl && a.rec_id) {
     // The answer becomes evidence on the record's timeline.
     const co = a.tbl === "companies" ? a.rec_id : (await db.byId(a.tbl, a.rec_id))?.company_id;
@@ -262,7 +264,8 @@ async function saveSettings(a, ctx) {
   if (a.schedule !== undefined) patch.schedule = !!a.schedule;
   if (a.quiet_days !== undefined) patch.quiet_days = Math.max(2, Math.min(60, Number(a.quiet_days) || 7));
   if (a.backfill_months !== undefined) patch.backfill_months = Math.max(1, Math.min(24, Number(a.backfill_months) || 12));
-  if (a.allow_apollo !== undefined) patch.allow_apollo = !!a.allow_apollo;
+  if (a.second_source !== undefined) patch.second_source = !!a.second_source;
+  if (a.read_per_day !== undefined) { const n = Number(a.read_per_day); if (!(n >= 0 && n <= 100)) throw fail(400, "The daily reading limit is an amount in dollars from 0 to 100."); patch.budget = { ...s.budget, read_per_day: n }; }
   if (a.rotate_inbound) patch.inbound_token = randomBytes(12).toString("hex");
   await db.saveSettings(patch);
   await db.audit(ctx.by, "save_settings", null, null, { keys: Object.keys(patch) });
@@ -271,7 +274,7 @@ async function saveSettings(a, ctx) {
 async function publicSettings() {
   const s = await db.settings();
   if (!s.inbound_token) { await db.saveSettings({ inbound_token: randomBytes(12).toString("hex") }); return publicSettings(); }
-  return { company: s.company, setup: s.setup, schedule: !!s.schedule, timezone: TIMEZONE, daily_at: DAILY_LABEL, quiet_days: s.quiet_days, backfill_months: s.backfill_months, slack_webhook: s.slack_webhook ? "set" : "", inbound_token: s.inbound_token, allow_apollo: !!s.allow_apollo, timezone: s.timezone,
+  return { company: s.company, setup: s.setup, schedule: !!s.schedule, timezone: TIMEZONE, daily_at: DAILY_LABEL, quiet_days: s.quiet_days, backfill_months: s.backfill_months, slack_webhook: s.slack_webhook ? "set" : "", inbound_token: s.inbound_token, second_source: !!s.second_source, read_per_day: Number(s.budget.read_per_day) || 0,
     instructions: await db.all(`SELECT id, text, by, created_at FROM instructions WHERE active ORDER BY id`), privacy: await db.all(`SELECT id, kind, value FROM privacy_rules ORDER BY id`),
     members: await db.all(`SELECT id, email, name, role, last_seen FROM members ORDER BY id`), tokens: await db.all(`SELECT id, name, prefix, scope, created_at, last_used_at FROM tokens ORDER BY id`),
     stages: await db.all(`SELECT id, name, pos, kind, win_rate FROM stages ORDER BY pos`), outcome_keys: OUTCOME_KEYS };
@@ -292,15 +295,15 @@ export const ACTIONS = [
   A("get_plan", false, "Today's ranked work: what ran, what is next, what the budget cut off, and what more budget would buy.", {}, () => todayPlan()),
   A("list_signals", false, "Signals, newest first. Optional company_id or type.", { company_id: S.num, type: S.str, limit: S.num }, ({ company_id = null, type = null, limit = 60 }) => db.all(`SELECT g.id, g.type, g.text, g.proof, g.url, g.source, g.at, g.company_id, g.deal_id, c.name AS company FROM signals g LEFT JOIN companies c ON c.id = g.company_id WHERE (?::int IS NULL OR g.company_id = ?) AND (?::text IS NULL OR g.type = ?) ORDER BY g.at DESC LIMIT ?`, company_id, company_id, type, type, Math.min(300, Number(limit) || 60))),
   A("list_asks", false, "Open questions the CRM has for a person.", {}, () => db.all(`SELECT id, question, context, options, tbl, rec_id, kind, created_at FROM asks WHERE status = 'open' ORDER BY id DESC LIMIT 50`)),
-  A("list_drafts", false, "Drafts the CRM wrote (in a mailbox, or local).", { limit: S.num }, ({ limit = 40 }) => db.all(`SELECT f.id, f.kind, f.to_email, f.subject, f.body, f.status, f.why, f.created_at, f.deal_id, f.company_id, c.name AS company FROM drafts f LEFT JOIN companies c ON c.id = f.company_id ORDER BY f.id DESC LIMIT ?`, Math.min(200, Number(limit) || 40))),
+  A("list_drafts", false, "Drafts the CRM wrote. They wait here; the CRM sends nothing.", { limit: S.num }, ({ limit = 40 }) => db.all(`SELECT f.id, f.kind, f.to_email, f.subject, f.body, f.status, f.why, f.created_at, f.deal_id, f.company_id, f.thread_id, c.name AS company FROM drafts f LEFT JOIN companies c ON c.id = f.company_id ORDER BY f.id DESC LIMIT ?`, Math.min(200, Number(limit) || 40))),
   A("list_runs", false, "The work log: every run with its cost and number of changes.", { limit: S.num }, (a) => runs(a)),
   A("get_run", false, "One run: its steps, the field changes, the spend.", { id: S.num }, (a) => getRun(a), { required: ["id"] }),
-  A("spend", false, "Credits this month by job, by day, floor vs ranked work, against the budget.", {}, () => spendReport()),
+  A("spend", false, "Spending this month by job, by day, floor vs ranked work, against the budget.", {}, () => spendReport()),
   A("query", false, "Run one read-only SQL SELECT (500 rows at most). Call describe_schema first.", { sql: S.str }, async ({ sql }) => ({ rows: await db.readOnly(sql) }), { required: ["sql"] }),
   A("export", false, "All companies, people or deals as rows.", { type: S.type }, (a) => exportRows(a)),
-  A("ask", false, "Ask a question about the pipeline in plain words. Returns an answer, the SQL and the rows. Costs about 1-3 credits.", { question: S.str }, ({ question }) => askCrm(question), { required: ["question"] }),
-  A("ask_record", false, "Ask a question about one account; the answer comes from its timeline. About 1-2 credits.", { company_id: S.num, question: S.str }, ({ company_id, question }) => askRecord(int(company_id, "company_id"), question), { required: ["company_id", "question"] }),
-  A("list_connections", false, "The connections this CRM reads, and what can be connected.", {}, async () => ({ connections: await conn.list(), apps: Object.entries(conn.APPS).map(([slug, v]) => ({ slug, ...v })) })),
+  A("ask", false, "Ask a question about the pipeline in plain words. Returns an answer, the SQL and the rows. Costs about $0.02.", { question: S.str }, ({ question }) => askCrm(question), { required: ["question"] }),
+  A("ask_record", false, "Ask a question about one account; the answer comes from its timeline. About $0.03.", { company_id: S.num, question: S.str }, ({ company_id, question }) => askRecord(int(company_id, "company_id"), question), { required: ["company_id", "question"] }),
+  A("list_connections", false, "The connections this CRM reads, and what can be connected.", {}, async (a, ctx) => ({ connections: await conn.list(), apps: Object.entries(conn.APPS).map(([slug, v]) => ({ slug, ...v })), setup: conn.setup(ctx.origin) })),
 
   A("create_record", true, "Create a company (name, domain), a person (email, name) or a deal (name, company_id or domain, stage, amount).", { type: S.type, fields: S.obj }, createRecord, { required: ["type", "fields"] }),
   A("update_record", true, "Set fields on a record. Give `proof` (why you know). A person's change locks the field; an agent's does not unless lock is true.", { type: S.type, id: S.num, fields: S.obj, proof: S.str, lock: S.bool }, updateRecord, { required: ["type", "id", "fields"] }),
@@ -318,7 +321,7 @@ export const ACTIONS = [
   A("answer_ask", true, "Answer one of the CRM's questions. The answer is applied or added to the timeline as evidence.", { id: S.num, answer: S.str }, answerAsk, { required: ["id", "answer"] }),
   A("dismiss_ask", true, "Dismiss a question.", { id: S.num }, async ({ id }) => { await db.run(`UPDATE asks SET status = 'dismissed', answered_at = now() WHERE id = ?`, int(id, "id")); return { ok: true }; }),
   A("set_draft_status", true, "Mark a draft sent or dismissed.", { id: S.num, status: { type: "string", enum: ["sent", "dismissed"] } }, async ({ id, status: st }) => { if (!["sent", "dismissed"].includes(st)) throw fail(400, "status = sent or dismissed"); await db.run(`UPDATE drafts SET status = ? WHERE id = ?`, st, int(id, "id")); return { ok: true }; }),
-  A("enrich", true, "Fill missing data for one person (cheapest source first; about 0.05 credits).", { person_id: S.num }, async ({ person_id }, ctx) => { const run_id = await startRun("enrich", ctx.by); const r = await enrichPerson(int(person_id, "person_id"), { run_id }); await endRun(run_id, `Enriched person ${person_id}: ${r.filled || 0} fields`); return { ...r, run_id }; }, { required: ["person_id"] }),
+  A("enrich", true, "Fill missing data for one person (cheapest source first; $0.01 for the person, and $0.01 once for their company).", { person_id: S.num }, async ({ person_id }, ctx) => { const run_id = await startRun("enrich", ctx.by); let r; try { r = await withBudget(LIMITS.small, { run_id }, () => enrichPerson(int(person_id, "person_id"), { run_id })); } catch (e) { await endRun(run_id, String(e.message), "error"); throw e; } await endRun(run_id, `Enriched person ${person_id}: ${r.filled || 0} fields`); return { ...r, run_id }; }, { required: ["person_id"] }),
   A("run_job", true, `Queue a job: ${["hourly", "daily", "capture", "organize", "plan", "brief", "backfill", "weekly"].join(", ")}. backfill takes months (1-24).`, { kind: S.str, months: S.num }, async ({ kind, months }, ctx) => { if (!KINDS.includes(kind) || kind === "import" || kind === "work") throw fail(400, "Unknown job"); return { job_id: await enqueue({ kind, payload: { trigger: ctx.by, ...(months ? { months: Number(months) } : {}) } }) }; }, { required: ["kind"] }),
   A("run_work", true, "Run pieces of today's ranked work now, by id (from get_plan). Stops at the monthly budget.", { ids: { type: "array", items: S.num } }, async ({ ids }, ctx) => { if (!Array.isArray(ids) || !ids.length) throw fail(400, "ids is needed"); return { job_id: await enqueue({ kind: "work", payload: { ids: ids.map(Number), trigger: ctx.by } }) }; }, { required: ["ids"] }),
   A("job_status", false, "State of a queued job.", { id: S.num }, async ({ id }) => db.one(`SELECT id, kind, status, note, error, created_at, finished_at FROM jobs WHERE id = ?`, int(id, "id")), { required: ["id"] }),
@@ -327,17 +330,17 @@ export const ACTIONS = [
   // People only (not open to tokens): sign-ins, privacy, settings, tokens, import, sample data.
   A("settings", false, "Settings.", {}, () => publicSettings(), { ui: true }),
   A("save_settings", true, "Save settings.", {}, saveSettings, { ui: true }),
-  A("connect", true, "Start a sign-in for an app.", {}, ({ toolkit, kind, scheme, credentials }, ctx) => conn.start({ member_id: ctx.member.id, toolkit, kind, scheme, credentials }), { ui: true }),
-  A("adopt_connection", true, "Use a connection that is on the Graphed account.", {}, ({ conn_id, kind }, ctx) => conn.adopt({ member_id: ctx.member.id, conn_id, kind }), { ui: true }),
-  A("refresh_connections", true, "Check pending sign-ins.", {}, () => conn.refresh(), { ui: true }),
+  A("connect", true, "Connect Google (returns a link to open) or a meeting notes tool (with its API key).", {}, ({ toolkit, key }, ctx) => conn.start({ member_id: ctx.member.id, toolkit, key, origin: ctx.origin }), { ui: true }),
   A("disconnect", true, "Remove a connection.", {}, ({ id }) => conn.remove(int(id, "id")), { ui: true }),
-  A("connection_options", false, "CRMs in the catalog and unused connections on the account.", {}, async () => ({ crms: await conn.crmCatalog().catch((e) => ({ error: e.message })), account: await conn.accountConnections().catch((e) => ({ error: e.message })) }), { ui: true }),
   A("backfill_estimate", false, "Estimate before reading the past.", {}, ({ months = 12 }) => backfillEstimate(Number(months)), { ui: true }),
   A("add_privacy_rule", true, "Never read a domain or an address.", {}, addPrivacy, { ui: true }),
   A("remove_privacy_rule", true, "Remove a privacy rule.", {}, removePrivacy, { ui: true }),
   A("create_token", true, "Make an agent token.", {}, createToken, { ui: true }),
   A("revoke_token", true, "Delete an agent token.", {}, async ({ id }) => { await db.run(`DELETE FROM tokens WHERE id = ?`, int(id, "id")); return { ok: true }; }, { ui: true }),
-  A("import", true, "Import from the old CRM (dry run first).", {}, async ({ connection_id, dry = true, limit = 0 }, ctx) => ({ job_id: await enqueue({ kind: "import", payload: { connection_id: int(connection_id, "connection_id"), dry: !!dry, limit: Math.min(20000, Number(limit) || (dry ? 500 : 10000)), trigger: ctx.by, at: Date.now() } }) }), { ui: true }),
+  A("import_file", true, "Add an export of the old CRM: a CSV or JSON file with companies, people or deals.", {}, (a) => saveFile(a), { ui: true }),
+  A("import_files", false, "The files that wait for the import.", {}, () => listFiles(), { ui: true }),
+  A("clear_import", true, "Take the files away again.", {}, () => clearFiles(), { ui: true }),
+  A("import", true, "Import the added files (dry run first).", {}, async ({ dry = true, limit = 0 }, ctx) => ({ job_id: await enqueue({ kind: "import", payload: { dry: !!dry, limit: Math.min(20000, Number(limit) || 20000), trigger: ctx.by, at: Date.now() } }) }), { ui: true }),
   A("last_import", false, "Result of the last import.", {}, () => lastImport(), { ui: true }),
   A("replan", true, "Write today's plan again.", {}, () => plan(), { ui: true }),
   A("load_sample", true, "Load sample data.", {}, (a, ctx) => loadSample({ member: ctx.member }), { ui: true }),

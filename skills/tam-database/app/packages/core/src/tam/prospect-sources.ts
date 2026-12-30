@@ -1,19 +1,20 @@
 import { sql, type Kysely } from "kysely";
 import { z } from "zod";
-import type { Graphed } from "@graphed-inc/sdk";
+import type { Services } from "../services";
 import { envSlice } from "../config";
 import type { Database } from "../db/types";
 import { SALES_CALL_SOURCE, salesCallNoteFilter } from "./call-intel";
 import { companyDomains, hubspotTime, stageFromHubspot } from "./crm-lifecycle";
-import { markParsed, runAdhoc, writeObservations } from "./enrichment";
+import { markParsed, runAdhoc, succeeded, writeObservations } from "./enrichment";
 import { factorsSetting } from "./factors";
 import {
   apolloJobForRun, apolloOrgRecord, domainNoise, hubspotFirmographics, newGateReport, qualify, recheckRejections, storeScale,
   type Decision, type GateReport, type GateTarget, type QualifyContext, type StoreRules,
 } from "./factors-gate";
 import { normalizeDomain } from "./normalize";
+import { maxUsdOf, TOOLS } from "../tools";
 import { STORE_FIELDS, lookupStore, storeFromApi, type StoreInfo } from "./storeleads";
-import { hcf, hubspotSchema, loadHubspotFields, hf } from "./hubspot";
+import { hcf, hf, hnum, htime, hubspotSynced } from "./hubspot";
 
 // More sources of new TAM accounts, from the largest sources already connected,
 // all through the same ICP gate and auto-add as Factors:
@@ -25,20 +26,17 @@ import { hcf, hubspotSchema, loadHubspotFields, hf } from "./hubspot";
 //   sales_call      HubSpot companies we had a recorded sales call with (call notes) that aren't in the TAM. Free.
 //                   Size floors are waived (a real sales conversation is evidence of fit); a segment is still required.
 //   signup          free sign-ups (the HubSpot sign-up form in clients/hubspot.json) at companies not in the TAM (signups.ts). Free; normal gate and floors.
-//   funding         startup funding announcements (US + EU news feeds, ~free). The company's domain comes
-//                   from an Apollo name search, then an Apollo enrich confirms it's the same company
-//                   (its latest round within 120 days of the announcement). Capped at $15/month.
+//   funding         companies that just raised a pre-seed to series B round, from Apollo's own funding data ($0.026 per 100
+//                   companies). An Apollo enrich then confirms the round and gives the size. Capped at $15/month.
 //
 // collect* adds new domains to prospect_candidates; runProspects() gates them in batches.
 
 type DB = Kysely<Database>;
 
-const HUBSPOT_SCHEMA = hubspotSchema();
-
 export const FUNDING_APPROVAL = "Standing approval: Apollo company lookups for the funding feed, capped at $15/month.";
-const SEARCH_USD = 0.0092; // apollo:organizations.search, per company returned
+const ENRICH_USD = TOOLS.company_full.usd;
 
-export const STORE_IG_APPROVAL = "Standing approval: Instagram follower lookups (~$0.002 each) on new Store Leads stores that miss the visit floor, capped at $10/month.";
+export const STORE_IG_APPROVAL = "Standing approval: Instagram follower lookups (~$0.0006 each) on new Store Leads stores that miss the visit floor, capped at $10/month.";
 
 // New Store Leads stores: US and Canada only, and enough real traffic or following to be worth a rep's time
 // (10K visits/mo OR 5K followers). Store Leads' sales estimate is visits × a category factor ($5–$30 a visit), so "$1.5M" alone is only ~6K visits/mo.
@@ -64,7 +62,7 @@ export const TARGETS: Record<"hubspot" | "storeleads_new" | "funding" | "champio
   funding: {
     table: "prospect_candidates",
     tamSource: "Funding announcement",
-    apollo: { adapter: "funding_apollo_org", adapters: ["funding_apollo_org", "funding_apollo_search"], monthlyCapUsd: 15, approval: FUNDING_APPROVAL },
+    apollo: { adapter: "funding_apollo_org", adapters: ["funding_apollo_org", "funding_feed"], monthlyCapUsd: 15, approval: FUNDING_APPROVAL },
   },
 };
 export type SourceKey = keyof typeof TARGETS;
@@ -112,21 +110,17 @@ function isRootDomain(domain: string): boolean {
 const SAAS_IND = "software|information_technology|internet|computer|saas";
 const CONSUMER_IND = "retail|consumer|apparel|cosmetic|food|beverage|luxury|sporting|wine|personal_care|health_wellness";
 
-export async function collectHubspot(db: DB, graphed: Graphed): Promise<number> {
-  if (!graphed.isConfigured()) return 0;
+export async function collectHubspot(db: DB): Promise<number> {
+  if (!(await hubspotSynced(db))) return 0; // nothing read yet: the weekly pass is not used up
   type Row = { id: string; d: string; ind: string | null; rev: number | null };
-  await loadHubspotFields(graphed);
-  const { results } = await graphed.warehouse.query<Row>(
-    `select toString(id) as id, lower(replaceRegexpOne(replaceRegexpOne(property_domain, '^https?://', ''), '^www\\\\.', '')) as d,
-       lower(coalesce(property_industry, ${hcf("company", "parent_industry")}, '')) as ind, property_annualrevenue as rev
-     from ${HUBSPOT_SCHEMA}.company
-     where coalesce(_fivetran_deleted, false) = false and property_domain != ''
-       and property_annualrevenue between 1000000 and 1000000000
-       and lower(coalesce(property_lifecyclestage, '')) not in ('customer', 'evangelist')
-       and upper(coalesce(${hf("company", "property_type")}, '')) not in ('PARTNER', 'RESELLER', 'VENDOR', 'COMPETITOR')
-       and match(lower(coalesce(property_industry, '') || ' ' || coalesce(${hcf("company", "parent_industry")}, '')), %(ind)s)`,
-    { ind: `${SAAS_IND}|${CONSUMER_IND}` }, // passed as a parameter, never inlined
-  );
+  const industry = hf("industry"), parent = hcf("parent_industry"), revenue = sql.raw(hnum("annualrevenue"));
+  const { rows: results } = await sql<Row>`select id, lower(regexp_replace(regexp_replace(${sql.raw(hf("domain"))}, '^https?://', ''), '^www[.]', '')) as d,
+      lower(coalesce(${sql.raw(industry)}, ${sql.raw(parent)}, '')) as ind, ${revenue} as rev
+    from hs_company
+    where ${sql.raw(hf("domain"))} <> '' and ${revenue} between 1000000 and 1000000000
+      and lower(coalesce(${sql.raw(hf("lifecyclestage"))}, '')) not in ('customer', 'evangelist')
+      and upper(coalesce(${sql.raw(hf("type"))}, '')) not in ('PARTNER', 'RESELLER', 'VENDOR', 'COMPETITOR')
+      and lower(coalesce(${sql.raw(industry)}, '') || ' ' || coalesce(${sql.raw(parent)}, '')) ~ ${`${SAAS_IND}|${CONSUMER_IND}`}`.execute(db);
   const rows = results
     .map((r) => ({ n: normalizeDomain(r.d), r }))
     .filter((x) => x.n.ok && !domainNoise(x.n.domain))
@@ -211,7 +205,7 @@ async function reopenGrownStores(db: DB, rows: { domain: string; ref: Record<str
  * rejection, not a reviewer removal, so it's re-checked if the rules change. Resumable: a store
  * already re-checked has `scale` in its evidence.
  */
-export async function recheckStoreAdds(db: DB, graphed: Graphed, log: (m: string) => void = () => {}): Promise<{ checked: number; kept: number; removed: number; waiting: number; report: GateReport }> {
+export async function recheckStoreAdds(db: DB, services: Services, log: (m: string) => void = () => {}): Promise<{ checked: number; kept: number; removed: number; waiting: number; report: GateReport }> {
   const out = { checked: 0, kept: 0, removed: 0, waiting: 0, report: newGateReport() };
   const rows = await sql<{ domain: string; account_id: string; source_ref: { store: StoreInfo }; gate_reason: string | null; gate_evidence: Record<string, unknown> | null }>`
     select p.domain, a.id as account_id, p.source_ref, p.gate_reason, p.gate_evidence
@@ -219,7 +213,7 @@ export async function recheckStoreAdds(db: DB, graphed: Graphed, log: (m: string
     where p.source = 'storeleads_new' and p.gate_status = 'approved' and a.tam_status = 'active' and a.tam_source = ${TARGETS.storeleads_new.tamSource}
       and p.gate_evidence->'scale' is null
     order by p.domain`.execute(db).then((r) => r.rows);
-  const ctx: QualifyContext = { db, graphed, target: TARGETS.storeleads_new, report: out.report, crm: new Map() };
+  const ctx: QualifyContext = { db, services, target: TARGETS.storeleads_new, report: out.report, crm: new Map() };
   for (const row of rows) {
     let store = row.source_ref.store;
     if (STORE_RULES.countries.includes(store.countryCode?.toUpperCase() ?? "") && store.visits === undefined) {
@@ -248,55 +242,39 @@ export async function recheckStoreAdds(db: DB, graphed: Graphed, log: (m: string
 
 // ---- funding ----------------------------------------------------------------------------------------
 
-type FundingSignal = { signalId: string; companyName: string; roundType: string | null; amount: number | null; announcedDate: string; sourceUrl: string; sourceName: string };
+type Raised = { domain: string; name?: string; stage?: string; date?: string; usd?: number; title?: string; url?: string };
 
-const EARLY_ROUND = /^(pre-?seed|seed|series a|series b)$/i;
+const EARLY_ROUND = /^(angel|pre-?seed|seed|series[ _]a|series[ _]b)$/i;
+const FUNDING_PAGES = 3; // 300 companies a run; a daily run sees far fewer
 
-/** Headline fragments and junk the feed sometimes puts in companyName. */
-function cleanName(raw: string): string | null {
-  let n = raw.replace(/^[A-Z][a-z]+(['’]s)?[ -]based\s+/, "").replace(/^(Copenhagen|London|Berlin|Paris|Spain|Leipzig|Stockholm|Amsterdam|Dublin)(['’]s)?\s+/i, "");
-  n = n.replace(/^(Human cell programming company|AI startup|startup|fintech)\s+/i, "").trim();
-  if (!n || n.length > 40 || /[:?!]/.test(n) || n.split(/\s+/).length > 4 || /\b(summit|tired of|supporting|takes over)\b/i.test(n)) return null;
-  return n;
-}
-
-export async function collectFunding(db: DB, graphed: Graphed, log: (m: string) => void = () => {}): Promise<{ signals: number; kept: number; resolved: number; added: number; usd: number }> {
-  const out = { signals: 0, kept: 0, resolved: 0, added: 0, usd: 0 };
-  if (!graphed.isConfigured()) return out;
-  const state = await factorsSetting<{ since: string; seen: string[] } | null>(db, "prospect_funding_state", null);
+export async function collectFunding(db: DB, services: Services, log: (m: string) => void = () => {}): Promise<{ signals: number; kept: number; added: number; usd: number }> {
+  const out = { signals: 0, kept: 0, added: 0, usd: 0 };
+  const state = await factorsSetting<{ since: string } | null>(db, "prospect_funding_state", null);
+  const today = new Date().toISOString().slice(0, 10);
   const since = state?.since ?? new Date(Date.now() - 14 * 86400000).toISOString().slice(0, 10);
-  const seen = new Set(state?.seen ?? []);
-  const signals: FundingSignal[] = [];
-  for (const region of ["us", "eu"]) {
-    const run = await graphed.tools.start("getleads:funding.signals", { limit: 500, region, since });
-    const done = await graphed.tools.wait(run.id, { timeoutSeconds: 120 });
-    if (done.status !== "ready") { log(`funding feed ${region}: ${done.status}`); continue; }
-    const body = (await graphed.tools.downloadResult(run.id)) as { data?: FundingSignal[]; signals?: FundingSignal[] };
-    signals.push(...(body.data ?? body.signals ?? []));
+  // Rounds reach the database days late, so every run looks a week further back; addCandidates drops the ones it has.
+  const from = new Date(Date.parse(since) - 7 * 86400000).toISOString().slice(0, 10);
+  const maxUsd = maxUsdOf("funded_companies");
+  const job = await apolloJobForRun(db, TARGETS.funding.apollo!, maxUsd);
+  if (!job) { log("funding: the allowance is used up this month"); return out; }
+  let complete = false;
+  for (let page = 1; page <= FUNDING_PAGES; page++) {
+    const r = await runAdhoc(db, services.tools, job, { accountId: null, adapter: "funding_feed", toolId: "funded_companies", estUsd: TOOLS.funded_companies.usd, maxUsd, freshnessDays: 1, input: { since: from, page } });
+    if (!succeeded(r)) { log(`funding feed: ${r.reason}`); break; }
+    if (r.status === "fresh") {
+      out.usd += r.billedUsd ?? 0;
+      await markParsed(db, r.runId, { answered: [], observations: 0, notes: [] });
+    }
+    const { companies = [], more } = (r.result ?? {}) as { companies?: Raised[]; more?: boolean };
+    out.signals += companies.length;
+    // The news backup names no round: the enrich that follows decides about those.
+    const early = companies.filter((c) => (c.stage ? EARLY_ROUND.test(c.stage.trim()) : (c.usd ?? 0) <= 60_000_000) && normalizeDomain(c.domain).ok && !domainNoise(c.domain));
+    out.kept += early.length;
+    out.added += await addCandidates(db, "funding", early.map((c) => ({ domain: c.domain, ref: { name: c.name ?? null, round: c.stage ?? null, amount: c.usd ?? null, announced: c.date ?? today, source: c.url ? "news" : "Apollo", url: c.url ?? null } })));
+    complete = !more || page === FUNDING_PAGES;
+    if (!more) break;
   }
-  out.signals = signals.length;
-  const target = TARGETS.funding;
-  let job: string | null | undefined;
-  for (const s of signals) {
-    if (seen.has(s.signalId)) continue;
-    seen.add(s.signalId);
-    const name = cleanName(s.companyName ?? "");
-    const early = s.roundType ? EARLY_ROUND.test(s.roundType.trim()) : (s.amount ?? 0) > 0 && (s.amount ?? 0) <= 60_000_000;
-    if (!name || !early) continue;
-    out.kept++;
-    job ??= await apolloJobForRun(db, target.apollo!);
-    if (!job) { log("funding: Apollo allowance used up this month"); break; }
-    const r = await runAdhoc(db, graphed.tools, job, { accountId: null, adapter: "funding_apollo_search", toolId: "apollo:organizations.search", estUsd: SEARCH_USD, maxUsd: SEARCH_USD, freshnessDays: 180, input: { name, perPage: 1 } });
-    if (r.status !== "fresh" && r.status !== "cached") { if (r.status === "blocked") break; continue; }
-    if (r.status === "fresh") out.usd += r.billedUsd ?? SEARCH_USD;
-    const org = ((r.result as { organizations?: Record<string, unknown>[] })?.organizations ?? [])[0];
-    await markParsed(db, r.runId, { answered: [], observations: 0, notes: [org ? "organization found" : "no match"] });
-    const n = normalizeDomain(String(org?.primaryDomain ?? org?.primary_domain ?? org?.websiteUrl ?? org?.website_url ?? ""));
-    if (!n.ok || domainNoise(n.domain)) continue;
-    out.resolved++;
-    out.added += await addCandidates(db, "funding", [{ domain: n.domain, ref: { name, round: s.roundType, amount: s.amount, announced: s.announcedDate, source: s.sourceName, url: s.sourceUrl } }]);
-  }
-  await setState(db, "prospect_funding_state", { since: new Date().toISOString().slice(0, 10), seen: [...seen].slice(-2000) });
+  if (complete) await setState(db, "prospect_funding_state", { since: today });
   return out;
 }
 
@@ -321,21 +299,17 @@ export interface SalesCallCompany {
 }
 export interface SalesCallFound { companies: SalesCallCompany[]; companiesWithNotes: number; skipped: Record<string, number> }
 
-/** HubSpot companies with a sales-call note, minus customers / partners / vendors / competitors / unusable domains. Warehouse only. */
-export async function findSalesCallCompanies(graphed: Graphed): Promise<SalesCallFound> {
+/** HubSpot companies with a sales-call note, minus customers / partners / vendors / competitors / unusable domains. */
+export async function findSalesCallCompanies(db: DB): Promise<SalesCallFound> {
   type Row = { id: string; dom: string | null; web: string | null; extra: string | null; name: string | null; stage: string | null; ty: string | null; notes: number; last_at: string | null };
-  await loadHubspotFields(graphed);
-  const { results } = await graphed.warehouse.query<Row>(
-    `select toString(ec.company_id) as id, any(c.property_domain) as dom, any(c.property_website) as web, any(${hf("company", "property_hs_additional_domains", "c.")}) as extra,
-       any(c.property_name) as name, any(c.property_lifecyclestage) as stage, any(upper(coalesce(${hf("company", "property_type", "c.")}, ''))) as ty,
-       count(distinct n.engagement_id) as notes, toString(max(n.property_hs_timestamp)) as last_at
-     from ${HUBSPOT_SCHEMA}.engagement_note n
-     join ${HUBSPOT_SCHEMA}.engagement_company ec on ec.engagement_id = n.engagement_id
-     join ${HUBSPOT_SCHEMA}.company c on c.id = ec.company_id
-     where coalesce(n._fivetran_deleted, false) = false and coalesce(c._fivetran_deleted, false) = false
-       and ${salesCallNoteFilter()}
-     group by ec.company_id`,
-  );
+  const c = (name: string) => sql.raw(hf(name, "c"));
+  const { rows: results } = await sql<Row>`select c.id, ${c("domain")} as dom, ${c("website")} as web, ${c("hs_additional_domains")} as extra, ${c("name")} as name,
+      ${c("lifecyclestage")} as stage, upper(coalesce(${c("type")}, '')) as ty, n.notes, n.last_at
+    from hs_company c join (
+      select l.company_id, count(*)::int as notes, to_char(max(${sql.raw(htime("hs_timestamp", "n"))}) at time zone 'UTC', 'YYYY-MM-DD') as last_at
+      from hs_note n join hs_link l on l.from_type = 'note' and l.from_id = n.id
+      where ${sql.raw(salesCallNoteFilter())} group by l.company_id) n on n.company_id = c.id
+    order by c.id`.execute(db);
   const skipped: Record<string, number> = {};
   const skip = (why: string) => { skipped[why] = (skipped[why] ?? 0) + 1; };
   const companies: SalesCallCompany[] = [];
@@ -374,9 +348,9 @@ export function notInTam(companies: SalesCallCompany[], inTam: Set<string>): Sal
  * source already queued and not yet decided (or auto-rejected on size) moves to this source, so the waived size
  * floor applies; a reviewer's removal stays final and an approved one is already in the TAM.
  */
-export async function collectSalesCalls(db: DB, graphed: Graphed, log: (m: string) => void = () => {}): Promise<{ found: number; notInTam: number; queued: number }> {
-  if (!graphed.isConfigured()) return { found: 0, notInTam: 0, queued: 0 };
-  const found = await findSalesCallCompanies(graphed);
+export async function collectSalesCalls(db: DB, log: (m: string) => void = () => {}): Promise<{ found: number; notInTam: number; queued: number }> {
+  if (!(await hubspotSynced(db))) return { found: 0, notInTam: 0, queued: 0 };
+  const found = await findSalesCallCompanies(db);
   // Two HubSpot companies can share one domain; one upsert statement may not touch the same row twice, so keep
   // the company with the most call notes per domain.
   const byDomain = new Map<string, (typeof found.companies)[number]>();
@@ -435,19 +409,18 @@ export interface SalesCallDryRun {
 
 /**
  * The collector and the gate with every write skipped: counts what would be queued, then what the gate would add or
- * reject by reason. Free calls only (warehouse, Store Leads subscription, homepages). `inTam` lets a caller without
- * database access supply the TAM's domains.
+ * reject by reason. Free calls only (Store Leads subscription, homepages). `inTam` stands in for the TAM's domains.
  */
-export async function dryRunSalesCalls(graphed: Graphed, opts: { db?: DB; inTam?: Set<string>; limit?: number; concurrency?: number; log?: (m: string) => void } = {}): Promise<SalesCallDryRun> {
+export async function dryRunSalesCalls(db: DB, opts: { inTam?: Set<string>; limit?: number; concurrency?: number; log?: (m: string) => void } = {}): Promise<SalesCallDryRun> {
   const log = opts.log ?? (() => {});
-  const found = await findSalesCallCompanies(graphed);
-  const inTam = opts.inTam ?? (opts.db ? await domainsInTam(opts.db, found.companies.flatMap((c) => c.domains)) : new Set<string>());
+  const found = await findSalesCallCompanies(db);
+  const inTam = opts.inTam ?? await domainsInTam(db, found.companies.flatMap((c) => c.domains));
   const fresh = notInTam(found.companies, inTam);
   const todo = fresh.slice(0, opts.limit ?? fresh.length);
   log(`sales_call dry run: ${found.companiesWithNotes} companies with call notes, ${found.companies.length} eligible, ${found.companies.length - fresh.length} already in the TAM, gating ${todo.length}`);
   const report = newGateReport();
   const dry = new Map<string, Decision>();
-  const ctx: QualifyContext = { db: null as never, graphed, target: TARGETS.sales_call, report, crm: await hubspotFirmographics(graphed, todo.map((c) => c.domain)), dry };
+  const ctx: QualifyContext = { db: null as never, services: null as never, target: TARGETS.sales_call, report, crm: await hubspotFirmographics(db, todo.map((c) => c.domain)), dry };
   const hubspotHints: Record<string, number> = {};
   for (const c of todo) {
     const hs = ctx.crm.get(c.domain);
@@ -496,7 +469,7 @@ export async function dryRunSalesCalls(graphed: Graphed, opts: { db?: DB; inTam?
  * Gates pending prospect candidates: small sources first (funding, then Store Leads), then the
  * HubSpot backlog, until `max` domains or the time budget is used.
  */
-export async function runProspects(db: DB, graphed: Graphed, opts: { max?: number; timeBudgetMs?: number; log?: (m: string) => void } = {}): Promise<Record<SourceKey, GateReport>> {
+export async function runProspects(db: DB, services: Services, opts: { max?: number; timeBudgetMs?: number; log?: (m: string) => void } = {}): Promise<Record<SourceKey, GateReport>> {
   const log = opts.log ?? (() => {});
   const t0 = Date.now();
   const budget = opts.timeBudgetMs ?? 2 * 3600_000;
@@ -514,7 +487,7 @@ export async function runProspects(db: DB, graphed: Graphed, opts: { max?: numbe
     if (!pending.length) continue;
     // Domains that reached the TAM another way since they were collected.
     const inTam = new Set((await db.selectFrom("accounts").select("domain").where("domain", "in", pending.map((p) => p.domain)).where("tam_status", "in", ["active", "alias"]).execute()).map((r) => r.domain));
-    const ctx: QualifyContext = { db, graphed, target: TARGETS[source], report, crm: await hubspotFirmographics(graphed, pending.map((p) => p.domain)) };
+    const ctx: QualifyContext = { db, services, target: TARGETS[source], report, crm: await hubspotFirmographics(db, pending.map((p) => p.domain)) };
     for (const p of pending) {
       if (Date.now() - t0 > budget) break;
       left--;
@@ -527,7 +500,7 @@ export async function runProspects(db: DB, graphed: Graphed, opts: { max?: numbe
         const org = await fundingEnrich(ctx, p.domain, p.source_ref as { announced: string });
         if (org === "stop") break;
         if (org === "mismatch" || org === null) {
-          await db.updateTable("prospect_candidates").set({ gate_status: "rejected", gate_reason: org === "mismatch" ? "Apollo's record for this domain shows no round near the announcement (name matched a different company)" : "Apollo has no record of the company", gate_checked_at: new Date() }).where("domain", "=", p.domain).execute();
+          await db.updateTable("prospect_candidates").set({ gate_status: "rejected", gate_reason: org === "mismatch" ? "Apollo's record for this domain shows no round near the announcement " : "Apollo has no record of the company", gate_checked_at: new Date() }).where("domain", "=", p.domain).execute();
           report.rejected++;
           continue;
         }
@@ -540,15 +513,15 @@ export async function runProspects(db: DB, graphed: Graphed, opts: { max?: numbe
   return reports;
 }
 
-/** Apollo enrich for a funding candidate; confirms the name search found the company that raised. */
+/** Apollo enrich for a funding candidate; confirms that this company raised. */
 async function fundingEnrich(ctx: QualifyContext, domain: string, ref: { announced: string }): Promise<Record<string, unknown> | null | "mismatch" | "stop"> {
   const apollo = ctx.target.apollo!;
   if (ctx.apolloJob === undefined) ctx.apolloJob = await apolloJobForRun(ctx.db, apollo);
   if (!ctx.apolloJob) return "stop";
-  const r = await runAdhoc(ctx.db, ctx.graphed.tools, ctx.apolloJob, { accountId: null, adapter: apollo.adapter, toolId: "apollo:organizations.enrich", estUsd: SEARCH_USD, maxUsd: SEARCH_USD, freshnessDays: 180, input: { domain } });
+  const r = await runAdhoc(ctx.db, ctx.services.tools, ctx.apolloJob, { accountId: null, adapter: apollo.adapter, toolId: "company_full", estUsd: ENRICH_USD, maxUsd: maxUsdOf("company_full"), freshnessDays: 180, input: { domain } });
   if (r.status === "blocked") return "stop";
   if (r.status !== "fresh" && r.status !== "cached") return null;
-  if (r.status === "fresh") { ctx.report.apolloCalls++; ctx.report.apolloUsd += r.billedUsd ?? SEARCH_USD; }
+  if (r.status === "fresh") { ctx.report.apolloCalls++; ctx.report.apolloUsd += r.billedUsd ?? ENRICH_USD; }
   const org = apolloOrgRecord(r.result);
   await markParsed(ctx.db, r.runId, { answered: [], observations: 0, notes: [org ? "organization found" : "no organization"] });
   if (!org) return null;

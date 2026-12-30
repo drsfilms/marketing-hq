@@ -100,7 +100,7 @@ US dollars, from Monid's `/v1/inspect` on 2026-12-29. Every call carries a limit
 | AI fit, map points | Claude Haiku | under 0.001 per company | another model |
 | Enrich | `apollo /organizations/enrich` | 0.026 per account | `datalegion` + funding + tech lookups, about 0.032 |
 | Hiring signal | `jobspipe /jobs/search` | up to 0.01 per account | `clay`, 0.032 |
-| News | `dataforseo /serp/google-news` + Claude Haiku | about 0.002 per account | `crawl4ai` |
+| News | `crawl4ai /google/news` + Claude Haiku | under 0.001 per account | `litescrape`, then `dataforseo` |
 | Custom yes/no question | `exa /answer` | 0.005 per question per account | `litescrape` |
 | Buyers | `fuseai /people/search` | up to 0.01 per account | `outbound.dev` |
 | Email of a buyer | `anymailfinder /find-email/person` | 0.0195 when found, already checked | the next finder |

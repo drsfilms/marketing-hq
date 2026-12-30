@@ -1,20 +1,21 @@
 // The planner: two settings (outcomes, a monthly budget) and one ranked list.
-// Each night it lists the possible work, scores each item (value ÷ credits), and does the list from the top
+// Each night it lists the possible work, scores each item (value ÷ cost), and does the list from the top
 // until the day's share of the budget is used. Capture, organize and the brief are the floor: they always run.
 import * as db from "./db.mjs";
-import { chatJson, BEST } from "./tools.mjs";
+import { chatJson, withBudget, LIMITS, BEST } from "./tools.mjs";
 import { startRun, endRun, step } from "./records.mjs";
 import { JOBS, JOB_LABEL } from "./work.mjs";
-import { day, clip, fail, usd } from "./util.mjs";
+import { TIMEZONE } from "./tz.mjs";
+import { day, clip, fail, dollars } from "./util.mjs";
 
-// Starting estimates. job_scores replaces `p` with what happened in this account (see learn()).
+// Starting estimates (est = US dollars for one piece of work). job_scores replaces `p` with what happened in this account (see learn()).
 export const JOB_DEFAULTS = {
-  lead_response: { p: 0.25, est: 4, serves: ["meetings"] },
-  rescue: { p: 0.15, est: 3, serves: ["velocity", "win_rate"] },
-  meeting_prep: { p: 0.08, est: 4, serves: ["win_rate", "velocity"] },
-  signals: { p: 0.03, est: 1.5, serves: ["meetings", "retention"] },
-  enrich: { p: 0.02, est: 0.3, serves: ["meetings", "win_rate"] },
-  winloss: { p: 0.5, est: 15, serves: ["win_rate"] },
+  lead_response: { p: 0.25, est: 0.03, serves: ["meetings"] },
+  rescue: { p: 0.15, est: 0.025, serves: ["velocity", "win_rate"] },
+  meeting_prep: { p: 0.08, est: 0.04, serves: ["win_rate", "velocity"] },
+  signals: { p: 0.03, est: 0.015, serves: ["meetings", "retention"] },
+  enrich: { p: 0.02, est: 0.03, serves: ["meetings", "win_rate"] },
+  winloss: { p: 0.5, est: 0.06, serves: ["win_rate"] },
 };
 export const OUTCOME_KEYS = {
   meetings: "More qualified meetings", velocity: "No stalled deals, faster cycles", win_rate: "Higher win rate",
@@ -24,11 +25,11 @@ export const OUTCOME_KEYS = {
 // ---------- outcomes + budget ----------
 // "I want 15 qualified meetings a month and no deal stuck for more than 10 days. I am comfortable with $1,500 a month."
 export async function setOutcomesText(text, { by = "person", run_id = null } = {}) {
-  const { data, credits } = await chatJson({ model: BEST, maxTokens: 800, tag: "outcomes", system: `A person tells their CRM employee what they want. Turn it into outcomes and a monthly budget.
+  const { data, usd } = await withBudget(LIMITS.small, { run_id, floor: true }, () => chatJson({ model: BEST, tag: "outcomes", system: `A person tells their CRM employee what they want. Turn it into outcomes and a monthly budget.
 Outcome keys: ${Object.entries(OUTCOME_KEYS).map(([k, v]) => `${k} (${v})`).join("; ")}.
 JSON: {"outcomes":[{"key":"","label":"their words, short","target":null,"unit":"meetings/month | days | % | null"}],"monthly_usd":null,"quiet_days":null,"instructions":["any standing rule they said, e.g. never contact Acme"]}
-quiet_days = the number of days after which a deal counts as stuck, when they said one.`, prompt: text });
-  await db.spend({ run_id, what: "read outcomes", credits, floor: true });
+quiet_days = the number of days after which a deal counts as stuck, when they said one.`, prompt: text }));
+  await db.spend({ run_id, what: "read outcomes", usd, floor: true });
   const out = (data.outcomes || []).filter((o) => OUTCOME_KEYS[o.key]);
   if (out.length) await saveOutcomes(out, by);
   if (Number(data.quiet_days) > 0) await db.saveSettings({ quiet_days: Math.min(60, Number(data.quiet_days)) });
@@ -50,51 +51,53 @@ export const outcomes = () => db.all(`SELECT key, label, target, unit FROM outco
 export async function floorPerDay() {
   const s = await db.settings();
   const reps = Math.max(1, await db.count(`SELECT COUNT(DISTINCT member_id)::int AS n FROM connections WHERE status = 'active' AND kind = 'mail'`));
-  const m = await db.one(`SELECT COUNT(DISTINCT at::date)::int AS days, COALESCE(SUM(credits),0)::float8 AS c FROM ledger WHERE floor AND at > now() - interval '14 days'`);
-  if (m.days >= 3) return { credits: m.c / m.days, measured: true, reps };
-  return { credits: reps * (Number(s.budget.floor_per_rep_day) || 30), measured: false, reps };
+  // Reading the past (a backfill) is not a daily cost, so it does not count.
+  const m = await db.one(`SELECT COUNT(DISTINCT at::date)::int AS days, COALESCE(SUM(usd),0)::float8 AS c FROM ledger WHERE floor AND at > now() - interval '14 days' AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.id = ledger.run_id AND r.job = 'backfill')`);
+  if (m.days >= 3) return { usd: m.c / m.days, measured: true, reps };
+  return { usd: reps * (Number(s.budget.floor_per_rep_day) || 0.08), measured: false, reps };
 }
 export async function setBudget(monthly_usd, by = "person") {
   const f = await floorPerDay();
-  const floorMonth = (f.credits * 30.5) / 100;
+  const floorMonth = f.usd * 30.5;
   monthly_usd = Math.max(0, Number(monthly_usd) || 0);
   // 0 = no budget: only the floor runs.
-  if (monthly_usd > 0 && monthly_usd < floorMonth) throw fail(400, `${usd(monthly_usd)} a month is under the floor. Reading and organizing for ${f.reps} connected ${f.reps === 1 ? "person" : "people"} costs about ${usd(Math.ceil(floorMonth))} a month${f.measured ? "" : " (an estimate until 3 days are measured)"}.`);
+  if (monthly_usd > 0 && monthly_usd < floorMonth) throw fail(400, `${dollars(monthly_usd)} a month is under the floor. Reading and organizing for ${f.reps} connected ${f.reps === 1 ? "person" : "people"} costs about ${dollars(Math.ceil(floorMonth))} a month${f.measured ? "" : " (an estimate until 3 days are measured)"}.`);
   const s = await db.settings();
   await db.saveSettings({ budget: { ...s.budget, monthly_usd }, setup: { ...s.setup, budget: true } });
   await db.audit(by, "set_budget", null, null, { monthly_usd });
   return budgetState();
 }
 const monthStart = () => `${day().slice(0, 7)}-01`; // day 1 of this month in the app's timezone (the session timezone reads it)
-const daysLeft = () => { const d = new Date(); return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 0)).getUTCDate() - d.getUTCDate() + 1; };
+// Days left in this month, today included, on the app's own calendar.
+export const daysLeft = (now = new Date()) => { const [y, m, d] = now.toLocaleDateString("en-CA", { timeZone: TIMEZONE }).split("-").map(Number); return new Date(Date.UTC(y, m, 0)).getUTCDate() - d + 1; };
 export async function budgetState() {
   const s = await db.settings();
-  const monthly = (Number(s.budget.monthly_usd) || 0) * 100;
+  const monthly = Number(s.budget.monthly_usd) || 0;
   const f = await floorPerDay();
   const [spentMonth, floorMonth, today, todayRanked] = await Promise.all([db.spent(`at >= ?`, monthStart()), db.spent(`floor AND at >= ?`, monthStart()), db.spent(`at::date = CURRENT_DATE`), db.spent(`NOT floor AND at::date = CURRENT_DATE`)]);
   const left = daysLeft();
   // What is left for ranked work today = (budget − spent − floor still to come) ÷ days left. Unused share rolls on.
-  const share = monthly ? Math.max(0, (monthly - spentMonth - f.credits * left) / left) : 0;
-  return { monthly_credits: monthly, monthly_usd: Number(s.budget.monthly_usd) || 0, spent_month: spentMonth, floor_month: floorMonth, ranked_month: spentMonth - floorMonth,
-    floor_per_day: f.credits, floor_measured: f.measured, reps: f.reps, days_left: left, day_share: share, spent_today: today, ranked_today: todayRanked, left_today: Math.max(0, share - todayRanked) };
+  const share = monthly ? Math.max(0, (monthly - spentMonth - f.usd * left) / left) : 0;
+  return { monthly_usd: monthly, read_per_day: Number(s.budget.read_per_day) || 0, spent_month: spentMonth, floor_month: floorMonth, ranked_month: spentMonth - floorMonth,
+    floor_per_day: f.usd, floor_measured: f.measured, reps: f.reps, days_left: left, day_share: share, spent_today: today, ranked_today: todayRanked, left_today: Math.max(0, share - todayRanked) };
 }
 
 // ---------- candidates ----------
 async function scores() {
   const rows = await db.all(`SELECT * FROM job_scores`);
   const m = {};
-  for (const [job, d] of Object.entries(JOB_DEFAULTS)) { const r = rows.find((x) => x.job === job); m[job] = { ...d, p: r?.runs >= 5 && r.p != null ? r.p : d.p, est: r?.runs >= 5 ? Math.max(0.05, r.credits / r.runs) : d.est, learned: r?.runs >= 5 }; }
+  for (const [job, d] of Object.entries(JOB_DEFAULTS)) { const r = rows.find((x) => x.job === job); m[job] = { ...d, p: r?.runs >= 5 && r.p != null ? r.p : d.p, est: r?.runs >= 5 ? Math.max(0.0005, r.usd / r.runs) : d.est, learned: r?.runs >= 5 }; }
   return m;
 }
-// One candidate for each (job, record). worth is in credits (cents): what moving this is worth.
+// One candidate for each (job, record). worth is in US dollars: what moving this is worth.
 export async function candidates() {
   const s = await db.settings();
   const [S, outs, stages] = [await scores(), (await outcomes()).map((o) => o.key), await db.all(`SELECT * FROM stages`)];
   const boost = (job) => (JOB_DEFAULTS[job].serves.some((k) => outs.includes(k)) ? 1.5 : 1);
   const avg = (await db.one(`SELECT AVG(amount)::float8 AS a FROM deals WHERE amount > 0`))?.a || 5000;
   const wr = (id) => stages.find((x) => x.id === id)?.win_rate ?? 0.1;
-  const dealWorth = (d) => (Number(d.amount) || avg) * 100 * Math.max(0.03, wr(d.stage_id));
-  const meetingWorth = Math.max(Number(s.meeting_worth) || 400, avg * 100 * (stages.find((x) => x.name === "Meeting held")?.win_rate ?? 0.25) * 0.5);
+  const dealWorth = (d) => (Number(d.amount) || avg) * Math.max(0.03, wr(d.stage_id));
+  const meetingWorth = Math.max(Number(s.meeting_worth) || 4, avg * (stages.find((x) => x.name === "Meeting held")?.win_rate ?? 0.25) * 0.5);
   const out = [];
   const add = (job, tbl, rec_id, title, reason, worth, pMul = 1) => { const j = S[job]; const p = Math.min(0.95, j.p * pMul * boost(job)); out.push({ job, tbl, rec_id, title, reason, p, worth, est: j.est, score: (p * worth) / j.est, dedupe: `${day()}:${job}:${tbl}:${rec_id}` }); };
 
@@ -121,13 +124,13 @@ export async function candidates() {
   // Outside signals: open and lost accounts not checked for 14 days.
   for (const c of await db.all(`SELECT c.id, c.name, MAX(d.amount) AS amount, MAX(d.stage_id) FILTER (WHERE d.status = 'open') AS stage_id, BOOL_OR(d.status = 'open') AS open FROM companies c JOIN deals d ON d.company_id = c.id
       WHERE (c.signals_at IS NULL OR c.signals_at < now() - interval '14 days') GROUP BY c.id LIMIT 300`))
-    add("signals", "companies", c.id, `Check ${c.name} for funding, hiring and job changes`, c.open ? "Open deal; not checked in 14 days." : "Closed deal; a signal can reopen it.", c.open ? dealWorth(c) : avg * 100 * 0.05, c.open ? 1 : 0.6);
+    add("signals", "companies", c.id, `Check ${c.name} for funding, hiring and job changes`, c.open ? "Open deal; not checked in 14 days." : "Closed deal; a signal can reopen it.", c.open ? dealWorth(c) : avg * 0.05, c.open ? 1 : 0.6);
   // Missing data on people of open deals.
   for (const c of await db.all(`SELECT c.id, c.name, COUNT(*)::int AS n, MAX(d.amount) AS amount, MAX(d.stage_id) AS stage_id FROM companies c JOIN deals d ON d.company_id = c.id AND d.status = 'open' JOIN people p ON p.company_id = c.id AND p.title IS NULL AND p.enriched_at IS NULL AND NOT p.is_private GROUP BY c.id`))
     add("enrich", "companies", c.id, `Fill titles and company facts for ${c.name}`, `${c.n} ${c.n === 1 ? "person" : "people"} with no title on an open deal.`, dealWorth(c));
   // Learn from closed deals that were not read yet.
   const unread = await db.count(`SELECT COUNT(*)::int AS n FROM deals WHERE status IN ('won','lost') AND NOT learned`);
-  if (unread >= 1 && (await db.count(`SELECT COUNT(*)::int AS n FROM deals WHERE status IN ('won','lost')`)) >= 2) add("winloss", null, 0, "Learn from won and lost deals", `${unread} closed deal${unread > 1 ? "s" : ""} not read yet.`, avg * 100 * 0.08 * unread);
+  if (unread >= 1 && (await db.count(`SELECT COUNT(*)::int AS n FROM deals WHERE status IN ('won','lost')`)) >= 2) add("winloss", null, 0, "Learn from won and lost deals", `${unread} closed deal${unread > 1 ? "s" : ""} not read yet.`, avg * 0.08 * unread);
   return out.sort((a, b) => b.score - a.score);
 }
 
@@ -145,13 +148,13 @@ export async function todayPlan() {
   let left = b.left_today;
   for (const w of items) {
     if (w.status !== "planned") continue;
-    if (b.monthly_credits && left >= w.est) left -= w.est; else w.cut = true;
+    if (b.monthly_usd && left >= w.est) left -= w.est; else w.cut = true;
   }
   const skipped = items.filter((w) => w.status === "skipped_budget" || w.cut);
   const byJob = {};
   for (const w of skipped) { (byJob[w.job] ||= { n: 0, est: 0 }); byJob[w.job].n++; byJob[w.job].est += w.est; }
   // "What more would buy": the skipped items, as a monthly amount.
-  const more = Object.entries(byJob).sort((a, c) => c[1].est - a[1].est).map(([job, v]) => ({ job, label: JOB_LABEL[job], items: v.n, usd_month: Math.ceil((v.est * 30.5) / 100) }));
+  const more = Object.entries(byJob).sort((a, c) => c[1].est - a[1].est).map(([job, v]) => ({ job, label: JOB_LABEL[job], items: v.n, usd_month: Math.ceil(v.est * 30.5) }));
   return { items, budget: b, more, scores: await scorecard() };
 }
 
@@ -171,15 +174,17 @@ export async function work({ ids = null, trigger = "schedule", note = () => {} }
   for (const w of items) {
     const b = await budgetState();
     if (!ids && b.left_today < w.est) { await db.update("work_items", w.id, { status: "skipped_budget" }); skipped++; continue; }
-    if (ids && b.monthly_credits && b.spent_month + w.est > b.monthly_credits) { await db.update("work_items", w.id, { status: "skipped_budget" }); skipped++; continue; }
+    if (ids && b.monthly_usd && b.spent_month + w.est > b.monthly_usd) { await db.update("work_items", w.id, { status: "skipped_budget" }); skipped++; continue; }
     const run_id = await startRun(w.job, trigger);
     await db.update("work_items", w.id, { status: "running", run_id });
     try {
-      const result = await JOBS[w.job](w, run_id);
+      // One piece of work never spends more than its own limit, nor more than what is left for it today.
+      const limit = Math.min(LIMITS.work[w.job] ?? LIMITS.small, ids ? Infinity : Math.max(w.est, b.left_today));
+      const result = await withBudget(limit, { run_id }, () => JOBS[w.job](w, run_id));
       const r = await db.byId("runs", run_id);
-      await db.run(`UPDATE work_items SET status = 'done', result = ?::jsonb, credits = ?, done_at = now() WHERE id = ?`, JSON.stringify(result || {}), r.credits, w.id);
+      await db.run(`UPDATE work_items SET status = 'done', result = ?::jsonb, usd = ?, done_at = now() WHERE id = ?`, JSON.stringify(result || {}), r.usd, w.id);
       await endRun(run_id, `${w.title}${result?.skipped ? ` (skipped: ${result.skipped})` : ""}`);
-      await db.run(`INSERT INTO job_scores (job, runs, credits) VALUES (?, 1, ?) ON CONFLICT (job) DO UPDATE SET runs = job_scores.runs + 1, credits = job_scores.credits + EXCLUDED.credits, updated_at = now()`, w.job, r.credits);
+      await db.run(`INSERT INTO job_scores (job, runs, usd) VALUES (?, 1, ?) ON CONFLICT (job) DO UPDATE SET runs = job_scores.runs + 1, usd = job_scores.usd + EXCLUDED.usd, updated_at = now()`, w.job, r.usd);
       done++;
     } catch (e) {
       failed++;
@@ -215,5 +220,5 @@ export async function learn() {
 export async function scorecard() {
   const rows = await db.all(`SELECT * FROM job_scores`);
   const outc = await db.all(`SELECT job, outcome, COUNT(*)::int AS n FROM work_items WHERE outcome IS NOT NULL AND outcome <> 'none' GROUP BY 1, 2`);
-  return Object.keys(JOB_DEFAULTS).map((job) => { const r = rows.find((x) => x.job === job) || {}; return { job, label: JOB_LABEL[job], runs: r.runs || 0, credits: r.credits || 0, wins: r.wins || 0, p: r.runs >= 5 && r.p != null ? r.p : JOB_DEFAULTS[job].p, estimate: !(r.runs >= 5), results: Object.fromEntries(outc.filter((o) => o.job === job).map((o) => [o.outcome, o.n])) }; });
+  return Object.keys(JOB_DEFAULTS).map((job) => { const r = rows.find((x) => x.job === job) || {}; return { job, label: JOB_LABEL[job], runs: r.runs || 0, usd: r.usd || 0, wins: r.wins || 0, p: r.runs >= 5 && r.p != null ? r.p : JOB_DEFAULTS[job].p, estimate: !(r.runs >= 5), results: Object.fromEntries(outc.filter((o) => o.job === job).map((o) => [o.outcome, o.n])) }; });
 }

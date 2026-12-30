@@ -4,7 +4,7 @@ import { cookies } from "next/headers";
 import { z } from "zod";
 import { envSlice } from "@app/core";
 
-// Admin pages sit behind the Graphed gateway AND an admin key (secret ADMIN_KEY).
+// Admin pages sit behind the app's login (Cloudflare Access) AND an admin key (secret ADMIN_KEY).
 // The cookie never holds the key: it holds "<issued-at ms>.<HMAC-SHA256(issued-at)>", signed with a key derived from
 // ADMIN_KEY. The server checks the signature and the age (ADMIN_SESSION_MS), so a stolen cookie stops working after
 // 12 hours whatever the browser keeps, and rotating ADMIN_KEY signs everyone out.
@@ -61,16 +61,21 @@ export function checkAdminKey(input: string): boolean {
   return sameBytes(h(input), h(ADMIN_KEY));
 }
 
-// Login throttle: at most LOGIN_MAX_TRIES attempts per LOGIN_WINDOW_MS for the whole process (the gateway sends no
-// trustworthy client identity, so the bucket is global). In memory: it resets on restart and is per instance.
+// Login throttle: at most LOGIN_MAX_TRIES attempts per LOGIN_WINDOW_MS for the whole process (the bucket
+// is global, so changing the address does not help). In memory: it resets on restart and is per instance.
 const LOGIN_MAX_TRIES = 10;
 const LOGIN_WINDOW_MS = 10 * 60 * 1000;
 const attempts: number[] = [];
 
-/** Records a login attempt; false when the window is already full (the attempt is refused before the key is checked). */
-export function takeLoginAttempt(now = Date.now()): boolean {
+/** False when the window is full: refuse before the key is checked. */
+export function loginAllowed(now = Date.now()): boolean {
   while (attempts.length && attempts[0] <= now - LOGIN_WINDOW_MS) attempts.shift();
-  if (attempts.length >= LOGIN_MAX_TRIES) return false;
+  return attempts.length < LOGIN_MAX_TRIES;
+}
+
+/** Records a login attempt; false when the window is already full. */
+export function takeLoginAttempt(now = Date.now()): boolean {
+  if (!loginAllowed(now)) return false;
   attempts.push(now);
   return true;
 }

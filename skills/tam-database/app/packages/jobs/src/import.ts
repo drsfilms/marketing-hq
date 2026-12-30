@@ -4,12 +4,12 @@ import { basename, join } from "node:path";
 import { parseArgs } from "node:util";
 import { destroyDb, getDb } from "@app/core";
 import { importFile, sha256File, type ImportProfile } from "@app/core/tam/importer";
-import { downloadFile, storageConfigured, storageExists, uploadFile } from "@app/core/storage";
+import { downloadFile, storageExists, uploadFile } from "@app/core/storage";
 
 // Import a TAM / list export into the shared account database.
 //
 //   npm run import -- --file ~/Downloads/tam.csv [--as-of 2026-10-28] [--profile tam_sheet]
-//   npm run import -- --storage-key imports/<sha>/tam.csv      (cloud: file already in project storage)
+//   npm run import -- --storage-key imports/<sha>/tam.csv      (a file already in storage)
 //   flags: --reprocess (re-run an already-imported file), --resume (continue a crashed import),
 //          --source <name> (default tam_sheet), --no-upload (skip keeping the original in storage)
 const { values } = parseArgs({
@@ -33,19 +33,15 @@ async function main(): Promise<void> {
     fileName = basename(storageKey);
     filePath = join(mkdtempSync(join(tmpdir(), "tam-import-")), fileName);
     await downloadFile(storageKey, filePath);
-    console.log(`Downloaded ${storageKey} from project storage.`);
+    console.log(`Downloaded ${storageKey} from storage.`);
   }
   if (!filePath) throw new Error("Pass --file <path> or --storage-key <key>.");
 
   if (!storageKey && !values["no-upload"]) {
-    if (storageConfigured()) {
-      const sha = await sha256File(filePath);
-      storageKey = `imports/${sha}/${basename(filePath)}`;
-      if (!(await storageExists(storageKey))) await uploadFile(filePath, storageKey);
-      console.log(`Original kept in private project storage: ${storageKey}`);
-    } else {
-      console.log("Project storage not configured here (local run) — original file not uploaded.");
-    }
+    const sha = await sha256File(filePath);
+    storageKey = `imports/${sha}/${basename(filePath).replace(/[^\w.-]+/g, "_")}`;
+    if (!(await storageExists(storageKey))) await uploadFile(filePath, storageKey);
+    console.log(`Original kept in private storage: ${storageKey}`);
   }
 
   const result = await importFile(getDb(), {

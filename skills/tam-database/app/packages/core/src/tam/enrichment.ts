@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { sql, type Kysely } from "kysely";
 import type { Database, Provenance } from "../db/types";
+import { ToolPending, type ToolName, type ToolsClient } from "../tools";
 import { ADAPTERS, ADAPTER_BY_KEY, GROUPS, type AccountForEnrichment, type Adapter, type Group, type ParseResult } from "./adapters";
 import { refreshCurrent } from "./current";
 import { FIELD_BY_KEY, precedenceFor } from "./fields";
@@ -11,21 +12,11 @@ import { FIELD_BY_KEY, precedenceFor } from "./fields";
 //            provider per account, cached runs reused, estimated + worst-case $ (no calls)
 //   approve  record the approver's words verbatim with a hard cap (spend_approvals)
 //   run      reserve budget transactionally per call (job cap, daily, monthly, kill switch),
-//            start with an idempotency key, persist trn_ id BEFORE waiting, parse → observations
-//   resume   poll the same trn_ ids after a timeout/crash — never starts a second billed run
-//   settle   fetch billed usage for runs whose billing was still pending
+//            save the idempotency key BEFORE calling, parse → observations
+//   resume   ask again with the same key after a timeout/crash — never starts a second billed run
+//   settle   finish runs that were left unfinished, so their real cost replaces the worst case
 //
 // Team reads never come here: nothing in query.ts/export.ts imports this module.
-
-export interface ToolsClient {
-  start(tool: string, input?: object, options?: { idempotencyKey?: string }): Promise<{ id: string }>;
-  get(runId: string): Promise<{ id: string; status: string; statusMessage?: string | null; billedMicros: number | null }>;
-  wait(runId: string, options?: { timeoutSeconds?: number }): Promise<{ id: string; status: string; statusMessage?: string | null; billedMicros: number | null }>;
-  downloadResult<T = unknown>(runId: string): Promise<T>;
-}
-
-/** 10,000 micros = 1 credit = 1¢ (Graphed CLI MICROS_PER_CREDIT) → micros are micro-dollars. */
-export const usdFromMicros = (m: number) => m / 1_000_000;
 
 type DB = Kysely<Database>;
 const LOCK_KEY = 731_001; // advisory lock serializing budget reservations
@@ -101,8 +92,11 @@ export async function planEnrichment(db: DB, opts: PlanOptions): Promise<PlanSum
     // Greedy cheapest-per-group cover; stop the waterfall once every requested group has a provider.
     while (todo.length) {
       const wanted = (ad: Adapter) => ad.groups.filter((g) => todo.includes(g) && (ad.covers?.(acc, g) ?? true));
-      const candidates = ADAPTERS.filter((ad) => ad.applies(acc) && wanted(ad).length > 0);
-      if (!candidates.length) break;
+      const able = ADAPTERS.filter((ad) => ad.applies(acc) && wanted(ad).length > 0);
+      if (!able.length) break;
+      // The only source for a group is bought anyway, so it goes first and brings its other groups along.
+      const only = able.filter((ad) => wanted(ad).some((g) => able.every((x) => x === ad || !wanted(x).includes(g))));
+      const candidates = only.length ? only : able;
       candidates.sort((x, y) => x.unitUsd / wanted(x).length - y.unitUsd / wanted(y).length);
       const ad = candidates[0];
       const gs = wanted(ad);
@@ -314,44 +308,34 @@ export async function writeObservations(db: DB, runId: string | null, accountId:
   return rows.length;
 }
 
-function isTimeout(e: unknown): boolean {
-  return !!e && typeof e === "object" && ((e as Error).name === "GraphedTimeoutError" || /timed? ?out/i.test((e as Error).message ?? ""));
+type Run = { id: string; tool_id: string; input: unknown; idempotency_key: string; max_usd: unknown };
+
+/** Asks the provider for one reserved or started run and saves what came back. A started run gets its first answer again. */
+async function callProvider(db: DB, client: ToolsClient, run: Run, timeoutSeconds: number): Promise<{ state: "ready"; result: unknown; usd: number } | { state: "failed"; reason: string } | { state: "pending" }> {
+  // Saved before the call: after a crash the same key finds the same run at the provider instead of paying for a new one.
+  await db.updateTable("provider_runs").set({ run_id: run.idempotency_key, status: "started", started_at: sql`coalesce(started_at, now())` }).where("id", "=", run.id).execute();
+  let got;
+  try {
+    got = await client.run(run.tool_id, run.input as Record<string, unknown>, { key: run.idempotency_key, maxUsd: Number(run.max_usd), timeoutSeconds });
+  } catch (e) {
+    if (e instanceof ToolPending) return { state: "pending" };
+    const reason = (e as Error).message;
+    await db.updateTable("provider_runs").set({ status: "failed", error: reason, billed_usd: (e as { usd?: number }).usd ?? 0, billing_settled: true, finished_at: new Date() }).where("id", "=", run.id).execute();
+    return { state: "failed", reason };
+  }
+  await db.updateTable("provider_runs").set({ status: "ready", result: JSON.stringify(got.output ?? null), billed_usd: got.usd, billing_settled: true }).where("id", "=", run.id).execute();
+  return { state: "ready", result: got.output, usd: got.usd };
 }
 
-/** Drives one provider run to a terminal state (or leaves it 'started' on timeout). Never starts twice. */
+/** Drives one provider run to a terminal state (or leaves it 'started' on timeout). Never pays twice. */
 async function drive(db: DB, client: ToolsClient, runRowId: string, waitSeconds: number): Promise<"parsed" | "failed" | "pending"> {
   let run = await db.selectFrom("provider_runs").selectAll().where("id", "=", runRowId).executeTakeFirstOrThrow();
   const adapter = ADAPTER_BY_KEY.get(run.adapter)!;
   if (run.status === "parsed") return "parsed";
   if (run.status === "failed") return "failed";
-  if (run.status === "reserved") {
-    try {
-      // Same idempotency key on a retry after a crash → Graphed replays the original run instead of billing again.
-      const started = await client.start(run.tool_id, run.input as object, { idempotencyKey: run.idempotency_key });
-      await db.updateTable("provider_runs").set({ run_id: started.id, status: "started", started_at: new Date() }).where("id", "=", run.id).execute();
-    } catch (e) {
-      await db.updateTable("provider_runs").set({ status: "failed", error: `start failed: ${(e as Error).message}`, billed_usd: 0, billing_settled: true, finished_at: new Date() }).where("id", "=", run.id).execute();
-      return "failed";
-    }
-    run = await db.selectFrom("provider_runs").selectAll().where("id", "=", runRowId).executeTakeFirstOrThrow();
-  }
-  if (run.status === "started" && run.run_id) {
-    let status;
-    try {
-      status = await client.wait(run.run_id, { timeoutSeconds: waitSeconds });
-    } catch (e) {
-      if (isTimeout(e)) return "pending"; // resume later polls this same trn_ id
-      throw e;
-    }
-    const billed = status.billedMicros === null ? null : usdFromMicros(status.billedMicros);
-    if (status.status === "failed") {
-      await db.updateTable("provider_runs").set({ status: "failed", error: status.statusMessage ?? "provider failed", billed_usd: billed, billing_settled: billed !== null, finished_at: new Date() }).where("id", "=", run.id).execute();
-      return "failed";
-    }
-    if (status.status !== "ready") return "pending";
-    const downloaded = await client.downloadResult(run.run_id);
-    const result = adapter.compact ? adapter.compact(downloaded) : downloaded;
-    await db.updateTable("provider_runs").set({ status: "ready", result: JSON.stringify(result), billed_usd: billed, billing_settled: billed !== null }).where("id", "=", run.id).execute();
+  if (run.status === "reserved" || run.status === "started") {
+    const { state } = await callProvider(db, client, run, waitSeconds);
+    if (state !== "ready") return state;
     run = await db.selectFrom("provider_runs").selectAll().where("id", "=", runRowId).executeTakeFirstOrThrow();
   }
   if (run.status === "ready") {
@@ -425,14 +409,21 @@ export async function runJob(db: DB, client: ToolsClient, jobId: string, opts: R
   return { ...report, stopReason };
 }
 
-/** Fills in billed usage for runs whose billing had not settled. */
-export async function settleBilling(db: DB, client: ToolsClient): Promise<number> {
-  const open = await db.selectFrom("provider_runs").select(["id", "run_id"]).where("billing_settled", "=", false).where("run_id", "is not", null).where("status", "in", ["ready", "parsed", "failed"]).execute();
+/**
+ * Finishes runs that were left unfinished (a timeout, a crash): each counts with its worst case until it is. Runs that
+ * began less than `minutes` ago may still be somebody else's.
+ */
+export async function settleBilling(db: DB, client: ToolsClient, minutes = 15): Promise<number> {
+  const open = await db.selectFrom("provider_runs").select(["id", "adapter", "status", "tool_id", "input", "idempotency_key", "max_usd"])
+    .where("status", "in", ["reserved", "started"]).where(sql<boolean>`coalesce(started_at, created_at) <= now() - ${minutes} * interval '1 minute'`).orderBy("id").limit(200).execute();
   let n = 0;
   for (const r of open) {
-    const s = await client.get(r.run_id!);
-    if (s.billedMicros !== null) {
-      await db.updateTable("provider_runs").set({ billed_usd: usdFromMicros(s.billedMicros), billing_settled: true }).where("id", "=", r.id).execute();
+    if (r.status === "started") {
+      const state = ADAPTER_BY_KEY.has(r.adapter) ? await drive(db, client, r.id, 60) : (await callProvider(db, client, r, 60)).state;
+      if (state !== "pending") n++;
+    } else if (!ADAPTER_BY_KEY.has(r.adapter)) {
+      // Never sent, and nothing resumes a one-off lookup: free it so that the next request can make it.
+      await db.updateTable("provider_runs").set({ status: "failed", error: "stopped before the call", billed_usd: 0, billing_settled: true, finished_at: new Date() }).where("id", "=", r.id).execute();
       n++;
     }
   }
@@ -510,9 +501,9 @@ export async function jobReport(db: DB, jobId: string) {
 export interface AdhocCall {
   /** null only for a lookup that runs before the company has an account (funding-feed name search) */
   accountId: string | null;
-  /** provider_runs.adapter label, e.g. "apollo_people_search" (not in the adapter registry) */
+  /** provider_runs.adapter label, e.g. "people_search" (not in the adapter registry) */
   adapter: string;
-  toolId: string;
+  toolId: ToolName;
   input: Record<string, unknown>;
   estUsd: number;
   maxUsd: number;
@@ -523,6 +514,7 @@ export interface AdhocCall {
 export type AdhocOutcome =
   | { status: "fresh" | "cached"; runId: string; result: unknown; billedUsd: number | null }
   | { status: "blocked" | "failed"; runId: string | null; reason: string };
+export const succeeded = (o: AdhocOutcome): o is Extract<AdhocOutcome, { status: "fresh" | "cached" }> => o.status === "fresh" || o.status === "cached";
 
 /**
  * One budgeted call to a tool outside the adapter registry (account requests: contacts, research).
@@ -534,9 +526,14 @@ export async function runAdhoc(db: DB, client: ToolsClient, jobId: string, call:
   const key = createHash("sha256").update(`${call.accountId}|${call.adapter}|${call.toolId}|${JSON.stringify(call.input)}|w${call.freshnessDays}:${bucket}`).digest("hex").slice(0, 40);
   const claim = await db.transaction().execute(async (trx) => {
     await sql`select pg_advisory_xact_lock(${LOCK_KEY})`.execute(trx);
-    const existing = await trx.selectFrom("provider_runs").select(["id", "status", "attempts", "result"]).where("work_key", "=", key).executeTakeFirst();
+    const existing = await trx.selectFrom("provider_runs").select(["id", "status", "attempts", "result", "idempotency_key", "max_usd", sql<boolean>`coalesce(started_at, created_at) < now() - interval '15 minutes'`.as("left")]).where("work_key", "=", key).executeTakeFirst();
     if (existing && ["ready", "parsed"].includes(existing.status)) return { cached: true as const, id: existing.id, result: existing.result };
-    if (existing && ["reserved", "started"].includes(existing.status)) return { blocked: "the same lookup is already running" };
+    if (existing && ["reserved", "started"].includes(existing.status)) {
+      if (!existing.left) return { blocked: "the same lookup is already running" };
+      // Nobody is waiting for it any more (the app restarted). Its key finds what was paid for, and its hold still counts.
+      await trx.updateTable("provider_runs").set({ started_at: new Date() }).where("id", "=", existing.id).execute();
+      return { id: existing.id, idem: existing.idempotency_key, maxUsd: Number(existing.max_usd) };
+    }
     if (call.maxUsd > 0) {
       const blocked = await budgetBlock(trx as unknown as DB, jobId, call.maxUsd);
       if (blocked) return { blocked };
@@ -556,29 +553,10 @@ export async function runAdhoc(db: DB, client: ToolsClient, jobId: string, call:
   if ("blocked" in claim) return { status: "blocked", runId: null, reason: claim.blocked! };
   if ("cached" in claim) return { status: "cached", runId: claim.id, result: claim.result, billedUsd: 0 };
 
-  const fail = async (reason: string, billed: number | null = 0) => {
-    await db.updateTable("provider_runs").set({ status: "failed", error: reason, billed_usd: billed, billing_settled: billed !== null, finished_at: new Date() }).where("id", "=", claim.id).execute();
-    return { status: "failed" as const, runId: claim.id, reason };
-  };
-  let started;
-  try {
-    started = await client.start(call.toolId, call.input, { idempotencyKey: claim.idem });
-  } catch (e) {
-    return fail(`start failed: ${(e as Error).message}`);
-  }
-  await db.updateTable("provider_runs").set({ run_id: started.id, status: "started", started_at: new Date() }).where("id", "=", claim.id).execute();
-  let status;
-  try {
-    status = await client.wait(started.id, { timeoutSeconds: waitSeconds });
-  } catch (e) {
-    if (isTimeout(e)) return { status: "failed", runId: claim.id, reason: "still running at the provider; the next settle picks up its billing" };
-    throw e;
-  }
-  const billed = status.billedMicros === null ? null : usdFromMicros(status.billedMicros);
-  if (status.status !== "ready") return fail(status.statusMessage ?? `provider ${status.status}`, billed);
-  const result = await client.downloadResult(started.id);
-  await db.updateTable("provider_runs").set({ status: "ready", result: JSON.stringify(result), billed_usd: billed, billing_settled: billed !== null }).where("id", "=", claim.id).execute();
-  return { status: "fresh", runId: claim.id, result, billedUsd: billed };
+  const got = await callProvider(db, client, { id: claim.id, tool_id: call.toolId, input: call.input, idempotency_key: claim.idem!, max_usd: claim.maxUsd ?? call.maxUsd }, waitSeconds);
+  if (got.state === "pending") return { status: "failed", runId: claim.id, reason: "still running at the provider; the next settle finishes it" };
+  if (got.state === "failed") return { status: "failed", runId: claim.id, reason: got.reason };
+  return { status: "fresh", runId: claim.id, result: got.result, billedUsd: got.usd };
 }
 
 /** Marks an ad-hoc run parsed once its observations are written. */
@@ -613,7 +591,7 @@ export async function reparseAdapter(db: DB, adapterKey: string): Promise<{ runs
   return { runs: runs.length, before, after };
 }
 
-/** Resume a paused/timed-out job: polls existing trn_ ids, dispatches nothing new beyond the plan. */
+/** Resume a paused/timed-out job: asks again with the same keys, dispatches nothing new beyond the plan. */
 export async function resumeJob(db: DB, client: ToolsClient, jobId: string, opts: RunOptions = {}) {
   await db.updateTable("enrichment_job_items").set({ outcome: "pending" }).where("job_id", "=", jobId).where("outcome", "=", "pending").execute();
   return runJob(db, client, jobId, opts);

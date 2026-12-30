@@ -176,6 +176,22 @@ test("llm asks the next model, names the token limit the way it wants, and adds 
   assert.equal(calls.length, 2);
 });
 
+test("a model that never answers counts with the most it can have cost", async () => {
+  process.env.CLOUDFLARE_ACCOUNT_ID = "acc";
+  const timedOut = () => Object.assign(new Error("The operation was aborted due to timeout"), { name: "TimeoutError" });
+  const refused = () => Object.assign(new TypeError("fetch failed"), { cause: { code: "ECONNREFUSED" } });
+  const good = [200, { choices: [{ message: { content: "ok" } }], usage: { prompt_tokens: 1e6 } }];
+  const messages = [{ role: "user", content: [{ type: "image_url", image_url: { url: `data:image/png;base64,${"A".repeat(3e6)}` } }] }];
+  answers = [timedOut(), refused(), good];
+  let budget = new Budget(1);
+  const r = await llm({ model: FAST, max_tokens: 1e6, messages }, { budget });
+  assert.ok(r.usd > 0.6 && r.usd < 0.601, `one lost answer of a million tokens, and the real one: ${r.usd}`);
+  assert.equal(budget.usd, r.usd);
+  answers = [timedOut(), timedOut(), timedOut()];
+  budget = new Budget(1);
+  await assert.rejects(ask({ prompt: "p", model: FAST[0], maxTokens: 1e5, budget }), (e) => e.code === "UNREACHABLE" && e.usd > 0.15 && e.usd < 0.151 && Math.abs(budget.usd - e.usd) < 1e-12);
+});
+
 test("ask reads JSON out of prose, and asks once more when there is none", async () => {
   const say = (content, finish_reason = "stop") => [200, { choices: [{ message: { content }, finish_reason }], usage: { prompt_tokens: 1e6 } }];
   answers = [say("sorry"), say('Sure [see below]:\n```json\n{"a": [1]}\n```')];

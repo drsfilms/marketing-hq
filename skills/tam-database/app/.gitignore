@@ -4,9 +4,10 @@ node_modules/
 dist/
 .env
 .env.local
-# Staged plugin kits are local scratch. (.graphed.json IS committed on
-# purpose — it only holds the account id linking this repo to Graphed.)
-.graphed/plugins
-*.tsbuildinfo
+.data/
 .pgdata/
 .imports/
+*.tsbuildinfo
+# Made by shared/web/app.mjs
+.cloudflare/
+packages/client/

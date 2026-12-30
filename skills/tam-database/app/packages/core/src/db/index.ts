@@ -11,7 +11,7 @@ import type { Database } from "./types";
 //                segments/segment_versions/exports/refresh_requests — see db/roles.ts),
 //                and every session defaults to READ ONLY with a statement timeout.
 // The globalThis stash survives Next.js dev hot-reloads.
-const globalForDb = globalThis as unknown as { __appDb?: Kysely<Database>; __teamDb?: Kysely<Database> };
+const globalForDb = globalThis as unknown as { __appDb?: Kysely<Database>; __teamDb?: Kysely<Database>; __noTeamRole?: boolean };
 
 const teamEnv = z.object({
   TEAM_DB_PASSWORD: z.string().min(16).optional(),
@@ -31,13 +31,20 @@ export function getDb(): Kysely<Database> {
 
 export const TEAM_ROLE = "tam_team";
 
+export const teamPassword = (): string | null => (globalForDb.__noTeamRole ? null : envSlice(teamEnv).TEAM_DB_PASSWORD ?? null);
+
+/** The database refused the role (db/release.ts): team reads go on with the owner's login, read only. */
+export function giveUpTeamRole(): void {
+  globalForDb.__noTeamRole = true;
+}
+
 /** Owner DATABASE_URL with the user/password swapped for the team role. */
 export function teamConnectionString(): { url: string; mode: "team_role" | "owner_read_only" } {
-  const { TEAM_DB_PASSWORD } = envSlice(teamEnv);
+  const password = teamPassword();
   const owner = new URL(coreEnv().DATABASE_URL);
-  if (!TEAM_DB_PASSWORD) return { url: owner.toString(), mode: "owner_read_only" };
+  if (!password) return { url: owner.toString(), mode: "owner_read_only" };
   owner.username = TEAM_ROLE;
-  owner.password = TEAM_DB_PASSWORD;
+  owner.password = password;
   return { url: owner.toString(), mode: "team_role" };
 }
 

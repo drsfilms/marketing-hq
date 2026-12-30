@@ -148,7 +148,7 @@ export const COLUMN_FIELDS = FIELDS.filter((f): f is FieldDef & { column: string
 export const SOURCE_PRECEDENCE = {
   manual: 100, //        a human correction — never overwritten by imports or providers
   curated_import: 60, // the cleaned TAM sheet
-  provider: 50, //       a Graphed Tools enrichment run
+  provider: 50, //       a paid lookup of an enrichment run
   bulk_export: 40, //    raw Store Leads / Clay / other exports
   ai_proposed: 10, //    model suggestions awaiting acceptance
 } as const;

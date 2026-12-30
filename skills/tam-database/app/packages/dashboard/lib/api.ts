@@ -4,7 +4,7 @@ import { getDb } from "@app/core";
 import { verifyApiKey, type ApiKey, type ApiScope } from "@app/core/tam/apikeys";
 import { API_LIMITS, RateLimiter } from "@app/core/tam/rate-limit";
 
-// /api/v1/* is the only public path (graphed.yaml). Every handler goes through
+// /api/v1/* is the only public path (app.json publicPaths). Every handler goes through
 // withReader: no valid, unexpired reader key → 401; over the key's rate limit → 429
 // (60 requests a minute, exports 10 an hour). Reads use the read-only team pool.
 // What a key sees depends on its scopes (core/tam/apikeys.ts): without "contacts" no people,

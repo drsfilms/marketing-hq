@@ -68,25 +68,25 @@ describe("top accounts: stored why-now score and the /top definition", () => {
   it("picks the person to reach first: new hire, then title, then a verified email", async () => {
     const id = (await db.selectFrom("accounts").select("id").where("domain", "=", "renewal-hire.com").executeTakeFirstOrThrow()).id;
     await db.insertInto("contacts").values([
-      { account_id: id, full_name: "Old Coordinator", title: "Marketing Coordinator", role_bucket: "other", work_email: "a@x.com", email_status: "valid", source: "getleads" },
-      { account_id: id, full_name: "Growth Head", title: "Head of Growth", role_bucket: "buyer", work_email: "b@x.com", email_status: "invalid", source: "getleads" },
-      { account_id: id, full_name: "Growth Two", title: "VP Marketing", role_bucket: "buyer", work_email: "c@x.com", email_status: "catch_all", source: "getleads" },
+      { account_id: id, full_name: "Old Coordinator", title: "Marketing Coordinator", role_bucket: "other", work_email: "a@x.com", email_status: "valid", source: "people_search" },
+      { account_id: id, full_name: "Growth Head", title: "Head of Growth", role_bucket: "buyer", work_email: "b@x.com", email_status: "invalid", source: "people_search" },
+      { account_id: id, full_name: "Growth Two", title: "VP Marketing", role_bucket: "buyer", work_email: "c@x.com", email_status: "catch_all", source: "people_search" },
     ] as never).execute();
     let best = (await bestContacts(db, [id])).get(String(id))!;
     assert.equal(best.full_name, "Growth Two"); // a buyer title beats anyone else; catch-all beats a bouncing address
     assert.equal(best.more, 2);
-    await db.insertInto("contacts").values({ account_id: id, full_name: "New CMO", title: "CMO", role_bucket: "buyer", employment_start: daysAgo(15), source: "getleads" } as never).execute();
+    await db.insertInto("contacts").values({ account_id: id, full_name: "New CMO", title: "CMO", role_bucket: "buyer", employment_start: daysAgo(15), source: "people_search" } as never).execute();
     best = (await bestContacts(db, [id])).get(String(id))!;
     assert.equal(best.full_name, "New CMO");
     assert.equal((await bestContacts(db, [])).size, 0);
   });
 
   it("maps verifier results onto contact email status", () => {
-    assert.equal(mapResult({ result: "ok" }), "valid");
-    assert.equal(mapResult({ result: "catch_all" }), "catch_all");
-    assert.equal(mapResult({ result: "invalid" }), "invalid");
-    assert.equal(mapResult({ result: "weird" }), null);
-    assert.equal(mapResult(null), null);
+    assert.equal(mapResult("ok"), "valid");
+    assert.equal(mapResult("catch_all"), "catch_all");
+    assert.equal(mapResult("invalid"), "invalid");
+    assert.equal(mapResult("weird"), null);
+    assert.equal(mapResult(undefined), null);
   });
 
   it("accounts that leave the TAM lose their score", async () => {

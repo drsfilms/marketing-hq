@@ -13,7 +13,7 @@ import { Kysely, sql } from "kysely";
 // 2. New-store growth (store-signals.ts): Store Leads plan, plan-change date, tags, visits, biggest social
 //    following, a weekly visits snapshot for growth, and the breakout reasons the new-store play ranks on.
 // 3. Money-title hires (money-titles.ts): buyer titles who started recently
-//    (GetLeads role_start_date), and buyer-side contacts at our customers who moved company (champion_moves).
+//    (role start date), and buyer-side contacts at our customers who moved company (champion_moves).
 export async function up(db: Kysely<unknown>): Promise<void> {
   await db.schema
     .createTable("call_extractions")

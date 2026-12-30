@@ -33,7 +33,7 @@ ACT.askIdea = (el) => { $("#askq").value = el.textContent; ACT.ask(); };
 
 // ---------- Budget and outcomes ----------
 function gauge(b) {
-  const pct = b.monthly_credits ? Math.min(1, b.spent_month / b.monthly_credits) : 0, fl = b.monthly_credits ? Math.min(1, (b.floor_per_day * 30.5) / b.monthly_credits) : 0;
+  const pct = b.monthly_usd ? Math.min(1, b.spent_month / b.monthly_usd) : 0, fl = b.monthly_usd ? Math.min(1, (b.floor_per_day * 30.5) / b.monthly_usd) : 0;
   const cx = 140, cy = 150, r = 112, a = Math.PI * (1 - pct), nx = cx + Math.cos(a) * (r - 22), ny = cy - Math.sin(a) * (r - 22);
   const arc = (rr) => `M ${cx - rr} ${cy} A ${rr} ${rr} 0 0 1 ${cx + rr} ${cy}`;
   const ticks = Array.from({ length: 21 }, (_, i) => { const t = Math.PI * (1 - i / 20), l = i % 5 === 0 ? 12 : 6; return `<line x1="${cx + Math.cos(t) * (r + 12)}" y1="${cy - Math.sin(t) * (r + 12)}" x2="${cx + Math.cos(t) * (r + 12 + l)}" y2="${cy - Math.sin(t) * (r + 12 + l)}" stroke="rgba(22,10,2,${i % 5 === 0 ? 0.5 : 0.22})" stroke-width="${i % 5 === 0 ? 2 : 1.2}" stroke-linecap="round"/>`; }).join("");
@@ -55,10 +55,10 @@ PAGES.budget = {
     const { items, budget: b, more, scores } = S.data.plan, st = S.boot.status, sp = S.data.spend;
     const live = items.filter((w) => !w.cut && w.status !== "skipped_budget"), cut = items.filter((w) => w.cut || w.status === "skipped_budget");
     const row = (w, i) => `<div class="work ${w.cut || w.status === "skipped_budget" ? "cut" : w.status}"><span class="rk">${i + 1}</span><div class="ti clip">${esc(w.title)}</div>
-      <span class="mono dim" style="font-size:11.5px" title="Chance it pays off × what it is worth, and what it costs">${Math.round(w.p * 100)}% × ${money(w.worth / 100)} · ${cents(w.est)}</span>
-      ${w.status === "done" ? `<span class="chip good">done · ${cents(w.credits)}</span>` : w.status === "running" ? `<span class="chip ember">working</span>` : w.status === "failed" ? `<span class="chip bad">failed</span>` : w.cut || w.status === "skipped_budget" ? `<button class="btn s" data-a="runWork" data-id="${w.id}">Do it anyway</button>` : `<button class="btn s" data-a="runWork" data-id="${w.id}">Do now</button>`}
+      <span class="mono dim" style="font-size:11.5px" title="Chance it pays off × what it is worth, and what it costs">${Math.round(w.p * 100)}% × ${money(w.worth)} · ${cents(w.est)}</span>
+      ${w.status === "done" ? `<span class="chip good">done · ${cents(w.usd)}</span>` : w.status === "running" ? `<span class="chip ember">working</span>` : w.status === "failed" ? `<span class="chip bad">failed</span>` : w.cut || w.status === "skipped_budget" ? `<button class="btn s" data-a="runWork" data-id="${w.id}">Do it anyway</button>` : `<button class="btn s" data-a="runWork" data-id="${w.id}">Do now</button>`}
       <div class="re"><span class="chip" style="margin-right:6px">${JOBCHIP[w.job] || w.job}</span>${esc(w.reason || "")}${w.tbl && w.rec_id && w.tbl !== "activities" ? ` <a href="#" data-a="open" data-type="${w.tbl}" data-id="${w.rec_id}">open</a>` : ""}</div></div>`;
-    const maxDay = Math.max(1, ...sp.by_day.map((d) => d.floor + d.ranked));
+    const maxDay = Math.max(0.0001, ...sp.by_day.map((d) => d.floor + d.ranked));
     return `<div class="grid g-budget">
       <div class="col">
         <div class="glass card"><div class="head"><h2>Monthly budget</h2></div>${gauge(b)}
@@ -66,14 +66,15 @@ PAGES.budget = {
           <div class="grid g2" style="margin-top:12px;gap:10px">
             <div class="stat"><span class="label">Floor</span><b>${cents(b.floor_per_day)}<small> / day</small></b><small>read, organize, brief${b.floor_measured ? "" : " · estimate"}</small></div>
             <div class="stat"><span class="label">Left today</span><b>${cents(b.left_today)}</b><small>for ranked work</small></div></div>
-          <p class="muted" style="font-size:12.5px;margin:12px 0 0">The floor always runs (black arc). The rest goes to the ranked list, top first. An unused day rolls into the next.</p></div>
+          <p class="muted" style="font-size:12.5px;margin:12px 0 0">The floor always runs (black arc). The rest goes to the ranked list, top first. An unused day rolls into the next.</p>
+          <div class="row" style="margin-top:12px"><span class="grow" style="font-size:12.5px">Reading stops for the day at <span class="muted">(your safety limit; new mail waits until the next day)</span></span><span class="muted">$</span><input type="number" id="readday" min="0" max="100" step="0.5" style="width:78px" value="${b.read_per_day}"><button class="btn s" data-a="saveRead">Save</button></div></div>
         <div class="glass card"><div class="head"><h2>Outcomes</h2></div>
           <div class="row wrap" style="gap:6px;margin-bottom:10px">${st.outcomes.length ? st.outcomes.map((o) => `<span class="chip ember">${esc(o.label)}</span>`).join("") : `<span class="muted">None yet. Work is ranked by pipeline value alone.</span>`}</div>
           <textarea id="want" placeholder="Say what you want, in one or two sentences. Example: 15 qualified meetings a month. No deal stuck for more than 10 days. Never contact our competitors.">${""}</textarea>
           <div class="row" style="margin-top:8px"><span class="muted grow" style="font-size:12.5px">Work that serves an outcome ranks 1.5× higher. Rules you say here become standing instructions.</span><button class="btn" data-a="setWant">Set</button></div></div>
         <div class="glass card"><div class="head"><h2>Spend, last 30 days</h2><span class="grow"></span><span class="chip dark">floor</span><span class="chip ember">ranked</span></div>
           ${sp.by_day.length ? `<div class="bars">${sp.by_day.map((d) => `<div class="b" style="height:${Math.max(3, ((d.floor + d.ranked) / maxDay) * 100)}%" title="${dfmt(d.day)}: ${cents(d.floor)} floor, ${cents(d.ranked)} ranked"><i class="f" style="flex:${d.floor}"></i><i class="r" style="flex:${d.ranked}"></i></div>`).join("")}</div>` : `<div class="muted">No spend yet.</div>`}
-          <div class="list" style="margin-top:8px">${sp.by_what.slice(0, 8).map((w) => `<div class="item" style="padding:6px 2px"><span class="grow">${esc(w.what)}</span><span class="chip ${w.floor ? "dark" : "ember"}">${w.floor ? "floor" : "ranked"}</span><span class="mono">${cents(w.credits)}</span></div>`).join("")}</div></div>
+          <div class="list" style="margin-top:8px">${sp.by_what.slice(0, 8).map((w) => `<div class="item" style="padding:6px 2px"><span class="grow">${esc(w.what)}</span><span class="chip ${w.floor ? "dark" : "ember"}">${w.floor ? "floor" : "ranked"}</span><span class="mono">${cents(w.usd)}</span></div>`).join("")}</div></div>
       </div>
       <div class="col">
         <div class="glass card"><div class="head"><h2>Today's ranked work</h2><span class="chip">${items.filter((w) => w.status === "done").length} done · ${live.filter((w) => w.status === "planned").length} next${cut.length ? ` · ${cut.length} over budget` : ""}</span><span class="grow"></span><button class="btn s" data-a="replan">Rank again</button><button class="btn s dark" data-a="job" data-kind="work2">Work the list</button></div>
@@ -81,10 +82,11 @@ PAGES.budget = {
           ${items.length ? `<div class="worklist">${live.map(row).join("")}${cut.length ? `<div class="cutline">Budget line · below here needs more budget</div>${cut.map((w, i) => row(w, live.length + i)).join("")}` : b.monthly_usd ? `<div class="cutline" style="color:var(--good)">Everything on today's list fits the budget</div>` : ""}</div>` : `<div class="empty">Nothing to rank yet. The list fills when there are deals, meetings and new leads.</div>`}</div>
         ${more.length ? `<div class="glass card"><div class="head"><h2>What more budget would buy</h2></div><div class="grid g3">${more.map((m) => `<div class="stat"><span class="label">${esc(m.label)}</span><b>+${money(m.usd_month)}<small> / mo</small></b><small>${m.items} more ${m.items === 1 ? "item" : "items"} a day</small></div>`).join("")}</div></div>` : ""}
         <div class="glass card"><div class="head"><h2>Scorecards</h2><span class="muted">What each kind of work cost and what came of it. These replace the estimates.</span></div>
-          <table><thead><tr><th>Work</th><th class="num">Runs</th><th class="num">Cost</th><th>Came of it</th><th class="num">Pays off</th></tr></thead><tbody>${scores.map((j) => `<tr><td>${esc(j.label)}</td><td class="num">${j.runs}</td><td class="num">${cents(j.credits)}</td><td>${Object.entries(j.results).map(([k, n]) => `<span class="chip good">${n} ${esc(k.replace("_", " "))}</span>`).join(" ") || `<span class="dim">—</span>`}</td><td class="num">${Math.round(j.p * 100)}%${j.estimate ? ` <span class="chip">estimate</span>` : ""}</td></tr>`).join("")}</tbody></table></div>
+          <table><thead><tr><th>Work</th><th class="num">Runs</th><th class="num">Cost</th><th>Came of it</th><th class="num">Pays off</th></tr></thead><tbody>${scores.map((j) => `<tr><td>${esc(j.label)}</td><td class="num">${j.runs}</td><td class="num">${cents(j.usd)}</td><td>${Object.entries(j.results).map(([k, n]) => `<span class="chip good">${n} ${esc(k.replace("_", " "))}</span>`).join(" ") || `<span class="dim">—</span>`}</td><td class="num">${Math.round(j.p * 100)}%${j.estimate ? ` <span class="chip">estimate</span>` : ""}</td></tr>`).join("")}</tbody></table></div>
       </div></div>`;
   },
 };
+ACT.saveRead = guard(async () => { await api("save_settings", { read_per_day: Number($("#readday").value) }); toast("Saved"); await refresh(); });
 ACT.replan = guard(async () => { await api("replan"); await refresh(); toast("Ranked again"); });
 ACT.runWork = guard(async (el) => { el.disabled = true; const r = await api("run_work", { ids: [Number(el.dataset.id)] }); toast("Working on it…"); watch(r.job_id); });
 const jobOrig = ACT.job;
@@ -99,7 +101,7 @@ PAGES.log = {
     return `<div class="glass card"><div class="list">${runs.map((r) => `<div class="item runrow"><i style="margin-top:6px" class="led ${r.undone_at ? "" : r.status === "error" ? "bad" : r.status === "running" ? "ember pulse" : "good"}"></i>
       <div class="grow" style="cursor:pointer" data-a="runOpen" data-id="${r.id}"><div class="row" style="gap:8px"><b style="font-weight:600">${esc(r.label)}</b><span class="chip">${esc(r.trigger?.startsWith("agent:") ? r.trigger : r.trigger?.includes("@") ? "by a person" : r.trigger || "schedule")}</span>${r.undone_at ? `<span class="chip dark">undone</span>` : ""}<span class="dim mono" style="font-size:11px">${ago(r.started_at)}</span></div>
         <div class="muted clip" style="max-width:90ch">${esc(r.summary || (r.status === "running" ? "Working…" : ""))}</div><div id="run${r.id}"></div></div>
-      <span class="mono nowrap" title="credits">${cents(r.credits)}</span><span class="chip">${r.changes} ${r.changes === 1 ? "change" : "changes"}</span>
+      <span class="mono nowrap" title="Cost in US dollars">${cents(r.usd)}</span><span class="chip">${r.changes} ${r.changes === 1 ? "change" : "changes"}</span>
       ${r.undone_at || r.status === "running" ? `<span style="width:76px"></span>` : `<button class="btn s" data-a="undo" data-id="${r.id}" title="Put back every field this run changed and remove what it created">${I.undo} Undo</button>`}</div>`).join("")}</div></div>`;
   },
 };
@@ -110,34 +112,41 @@ ACT.runOpen = guard(async (el) => {
   const val = (c, v) => (v == null ? "empty" : c.field === "stage_id" ? st.find((s) => s.id === v)?.name || v : c.field === "merged" ? "merge" : typeof v === "object" ? JSON.stringify(v).slice(0, 60) : String(v).slice(0, 80));
   box.innerHTML = `<div class="well runbox" style="margin-top:8px;padding:10px 12px;font-size:12.5px;cursor:default">${r.steps.map((s) => `<div>• ${esc(s.text)}</div>`).join("") || `<div class="muted">No steps recorded.</div>`}
     ${r.changes.length ? `<div class="label" style="margin:10px 0 4px">Field changes</div>${r.changes.slice(0, 40).map((c) => `<div class="${c.undone ? "dim" : ""}"><span class="mono">${esc(c.tbl)} ${c.rec_id}</span> · ${esc(c.field.replace("_id", ""))}: ${esc(val(c, c.old))} → <b>${esc(val(c, c.new))}</b>${c.proof ? ` <span class="muted">“${esc(String(c.proof).slice(0, 110))}”</span>` : ""}</div>`).join("")}${r.changes.length > 40 ? `<div class="muted">and ${r.changes.length - 40} more</div>` : ""}` : ""}
-    ${r.spend.length ? `<div class="label" style="margin:10px 0 4px">Spend</div>${r.spend.map((s) => `<span class="chip" style="margin-right:6px">${esc(s.what)} ${cents(s.credits)}</span>`).join("")}` : ""}</div>`;
+    ${r.spend.length ? `<div class="label" style="margin:10px 0 4px">Spend</div>${r.spend.map((s) => `<span class="chip" style="margin-right:6px">${esc(s.what)} ${cents(s.usd)}</span>`).join("")}` : ""}</div>`;
 });
 ACT.undo = guard(async (el) => { if (!await confirmBox("Undo this run? Every field it changed goes back, and the records, tasks, signals and drafts it created are removed.")) return; const r = await api("undo_run", { id: Number(el.dataset.id) }); toast(`Undone: ${r.fields ?? 0} fields put back, ${r.removed ?? 0} items removed`); await refresh(); });
 
 // ---------- Settings ----------
 PAGES.settings = {
-  async load(g = get) { [S.data.set, S.data.conns, S.data.imp] = await Promise.all([g("settings"), g("list_connections"), g("last_import").catch((e) => { if (e === MISS) throw e; return null; })]); S.data.opts ||= null; },
+  async load(g = get) { [S.data.set, S.data.conns, S.data.imp, S.data.files] = await Promise.all([g("settings"), g("list_connections"), g("last_import").catch((e) => { if (e === MISS) throw e; return null; }), g("import_files")]); },
   html() {
-    const s = S.data.set, c = S.data.conns, o = S.data.opts, origin = location.origin, st = S.boot.status;
+    const s = S.data.set, c = S.data.conns, origin = location.origin, st = S.boot.status;
     const mine = (slug) => c.connections.filter((x) => x.toolkit === slug);
     const connRow = (x) => `<div class="conn"><div class="ic">${esc((x.name || x.toolkit)[0].toUpperCase())}</div><div class="grow"><b style="font-weight:600">${esc(x.name || x.toolkit)}</b> <span class="muted">${esc(x.account_email || x.member_email || "")}</span>
-      <div class="muted" style="font-size:12px">${x.status === "active" ? `Connected · ${x.last_sync ? `read ${ago(x.last_sync)}` : "not read yet"}` : x.status === "pending" ? "Waiting for the sign-in" : esc(x.status)}${x.last_error ? ` · <span style="color:var(--bad)">${esc(x.last_error)}</span>` : ""}</div></div>
-      <i class="led ${x.status === "active" ? (x.last_error ? "warn" : "good") : x.status === "pending" ? "ember pulse" : "bad"}"></i>${x.status === "pending" && x.auth_url ? `<a class="btn s" href="${esc(x.auth_url)}" target="_blank" rel="noopener">Open sign-in</a>` : ""}<button class="btn s ghost" data-a="disconnect" data-id="${x.id}">Remove</button></div>`;
-    const crm = c.connections.filter((x) => x.kind === "crm"), imp = S.data.imp;
+      <div class="muted" style="font-size:12px">${x.status === "active" ? `Connected · ${x.last_sync ? `read ${ago(x.last_sync)}` : "not read yet"}` : "Signed out"}${x.last_error ? ` · <span style="color:var(--bad)">${esc(x.last_error)}</span>` : ""}</div></div>
+      <i class="led ${x.status === "active" ? (x.last_error ? "warn" : "good") : "bad"}"></i>${x.status !== "active" && x.member_id === S.boot.me.id ? `<button class="btn s dark" data-a="${["gmail", "googlecalendar"].includes(x.toolkit) ? "google" : "keyBox"}" data-t="${esc(x.toolkit)}">Connect again</button>` : ""}<button class="btn s ghost" data-a="disconnect" data-id="${x.id}">Remove</button></div>`;
+    const offer = (letter, name, text, button) => `<div class="conn" style="background:transparent;box-shadow:inset 0 0 0 1px rgba(22,10,2,.1)"><div class="ic" style="background:linear-gradient(180deg,#fff,#ece6de);color:var(--ink);box-shadow:inset 0 1px 0 #fff,0 0 0 1px rgba(22,10,2,.1)">${letter}</div><div class="grow"><b style="font-weight:600">${name}</b><div class="muted" style="font-size:12px">${text}</div></div>${button}</div>`;
+    const isMine = (slug) => mine(slug).some((x) => x.member_id === S.boot.me.id), gmail = isMine("gmail"), cal = isMine("googlecalendar"), su = c.setup;
+    const google = gmail && cal ? "" : offer("G", gmail ? "Google Calendar" : cal ? "Gmail" : "Gmail and Google Calendar", su.google ? "One sign-in with Google, read-only: it cannot send, change or delete anything." : "Not set up yet. It needs a Google OAuth client, once for the whole app.", su.google ? `<button class="btn s dark" data-a="google">Connect Google</button>` : "")
+      + (su.google ? "" : `<details class="well" style="padding:10px 12px;margin:-2px 0 10px"><summary style="cursor:pointer">How to set up Google (once, about 5 minutes)</summary><ol style="margin:8px 0 0;padding-left:20px;font-size:12.5px;line-height:1.6"><li>In console.cloud.google.com make or pick a project, and turn on the Gmail API and the Google Calendar API.</li><li>Google Auth Platform → Audience: pick Internal when your company has Google Workspace. With a personal Gmail address pick External and publish the app: a test app is signed out every 7 days.</li><li>Clients → Create client → Web application, with this redirect address:<div class="code" style="margin:6px 0">${esc(su.redirect || "")}</div></li><li>Save the two values as the secrets GOOGLE_OAUTH_CLIENT_ID and GOOGLE_OAUTH_CLIENT_SECRET of this app.</li></ol></details>`);
+    const notes = c.apps.filter((a) => a.kind === "notes").map((a) => `${mine(a.slug).map(connRow).join("")}${isMine(a.slug) ? "" : offer(a.label[0], esc(a.label), "Call transcripts and notes, with your own API key", `<button class="btn s dark" data-a="keyBox" data-t="${a.slug}" ${su.vault ? "" : "disabled"}>Connect</button>`)}<div data-keybox="${a.slug}" data-where="${esc(a.where)}" data-label="${esc(a.label)}"></div>`).join("");
+    const imp = S.data.imp, files = S.data.files || [];
     return `
     <div class="glass set"><div><h2>Your company</h2><p>It reads every thread from your side of the table. What you sell tells it which conversations are sales.</p></div>
       <div class="col"><div class="grid g2"><input type="text" id="co_name" placeholder="Company name" value="${esc(s.company.name)}"><input type="text" id="co_domain" placeholder="yourcompany.com" value="${esc(s.company.domain)}"></div>
         <textarea id="co_pitch" placeholder="What you sell, and to whom. One or two sentences.">${esc(s.company.pitch)}</textarea><div><button class="btn dark" data-a="saveCompany">Save</button></div></div></div>
 
-    <div class="glass set"><div><h2>Connections</h2><p>Each person signs in with their own account. The CRM keeps a connection id, never a password or a token. It reads only threads with people outside your company.</p></div>
-      <div>${c.apps.map((a) => `${mine(a.slug).map(connRow).join("")}${mine(a.slug).some((x) => x.member_id === S.boot.me.id) ? "" : `<div class="conn" style="background:transparent;box-shadow:inset 0 0 0 1px rgba(22,10,2,.1)"><div class="ic" style="background:linear-gradient(180deg,#fff,#ece6de);color:var(--ink);box-shadow:inset 0 1px 0 #fff,0 0 0 1px rgba(22,10,2,.1)">${a.label[0]}</div><div class="grow"><b style="font-weight:600">${esc(a.label)}</b><div class="muted" style="font-size:12px">${{ mail: "Emails with people outside your company", calendar: "Meetings: past, coming, moved", notes: "Call transcripts and notes" }[a.kind]}</div></div><button class="btn s dark" data-a="connect" data-t="${a.slug}">Connect</button></div>`}`).join("")}
-        <div class="row wrap" style="margin-top:12px"><button class="btn s" data-a="refreshConns">Check sign-ins</button><button class="btn s" data-a="job" data-kind="hourly" ${st.setup.connected ? "" : "disabled"}>Read now</button><button class="btn s" data-a="backfill" ${st.setup.connected ? "" : "disabled"}>Read the past ${s.backfill_months} months</button>
-          <span class="grow"></span><span class="muted">Run by itself: every hour, and a plan each morning${s.daily_at ? ` at ${esc(s.daily_at)}` : ""}</span><button class="switch ${s.schedule ? "on" : ""}" data-a="toggle" data-k="schedule" title="Schedule"></button></div></div></div>
+    <div class="glass set"><div><h2>Connections</h2><p>Each person signs in with their own account. It reads only threads with people outside your company. Sign-ins are stored encrypted. Without any connection the CRM still works with notes you add, website forms, files and the API.</p></div>
+      <div>${su.vault ? "" : `<div class="banner"><i class="led warn"></i><span class="grow">Connections are off: the secret TOKEN_KEY is not set. It protects the saved sign-ins.</span></div>`}
+        ${mine("gmail").map(connRow).join("")}${mine("googlecalendar").map(connRow).join("")}${google}${notes}
+        <p class="muted" style="font-size:12px;margin:8px 0 0">Outlook, Zoom, Gong and other tools: not in this version. Add their notes by hand, or send them through the API (log_activity).</p>
+        <div class="row wrap" style="margin-top:12px"><button class="btn s" data-a="job" data-kind="hourly" ${st.setup.connected ? "" : "disabled"}>Read now</button><button class="btn s" data-a="backfill" ${st.setup.connected ? "" : "disabled"}>Read the past ${s.backfill_months} months</button>
+          <span class="row" style="margin-left:auto;gap:10px;flex-wrap:nowrap"><span class="muted">Run by itself: every hour, and a plan each morning${s.daily_at ? ` at ${esc(s.daily_at)}` : ""}</span><button class="switch ${s.schedule ? "on" : ""}" data-a="toggle" data-k="schedule" title="Schedule"></button></span></div></div></div>
 
-    <div class="glass set"><div><h2>Move in from your old CRM</h2><p>Connect it, look at a dry run, then import. Companies, people and deals come over; mail and meetings come from the connections above.</p></div>
-      <div>${crm.map((x) => `${connRow(x)}${x.status === "active" ? `<div class="row" style="margin:-2px 0 10px 46px"><button class="btn s" data-a="import" data-id="${x.id}" data-dry="1">Dry run</button><button class="btn s dark" data-a="import" data-id="${x.id}">Import</button></div>` : ""}`).join("")}
-        ${o ? (o.crms?.error ? `<div class="muted">${esc(o.crms.error)}</div>` : `<div class="row"><select id="crmPick">${o.crms.map((x) => `<option value="${esc(x.slug)}">${esc(x.name)}</option>`).join("")}</select><button class="btn dark" data-a="connectCrm">Connect</button></div><div id="crmFields"></div>
-          ${Array.isArray(o.account) && o.account.length ? `<div class="label" style="margin:14px 0 6px">Already on your Graphed account</div>${o.account.map((a) => `<div class="conn"><div class="ic">${esc(a.toolkit[0].toUpperCase())}</div><div class="grow"><b style="font-weight:600">${esc(a.name || a.toolkit)}</b><div class="muted mono" style="font-size:11px">${esc(a.toolkit)}</div></div><button class="btn s" data-a="adopt" data-id="${esc(a.conn_id)}" data-kind="${a.readable ? "" : "crm"}">Use it${a.readable ? "" : " for the import"}</button></div>`).join("")}` : ""}`) : `<button class="btn" data-a="loadOpts">Choose a CRM</button>`}
+    <div class="glass set"><div><h2>Move in from your old CRM</h2><p>Export companies, contacts and deals there as CSV (every CRM can), add the files, look at a dry run, then import. The column names can be anything.</p></div>
+      <div>${files.map((f) => `<div class="item"><span class="chip ember">${esc(f.kind)}</span><div class="grow clip">${esc(f.name)}</div><span class="muted">${f.n.toLocaleString()} rows</span></div>`).join("")}
+        <div class="row wrap" style="margin-top:8px;gap:8px"><label class="btn" style="cursor:pointer">Add files<input type="file" id="impfile" multiple accept=".csv,.tsv,.txt,.json" style="display:none"></label><select id="impkind" style="width:auto" title="What is in the file"><option value="">Find out what is in them</option><option value="companies">Companies</option><option value="people">People</option><option value="deals">Deals</option></select>
+          ${files.length ? `<button class="btn" data-a="import" data-dry="1">Dry run</button><button class="btn dark" data-a="import">Import</button><button class="btn s ghost" data-a="clearImport">Take the files away</button>` : ""}</div>
         ${imp?.summary ? `<div class="well" style="margin-top:12px;padding:12px"><div class="row"><b style="font-weight:600">${imp.dry ? "Dry run" : "Import"}</b><span class="muted">${ago(imp.at)}</span></div><div style="margin-top:4px">${esc(imp.summary || "")}</div>${imp.stage_map && Object.keys(imp.stage_map).length ? `<div class="muted" style="margin-top:8px;font-size:12px">Stages: ${Object.entries(imp.stage_map).map(([a, b]) => `${esc(a)} → <b style="font-weight:600">${esc(b)}</b>`).join(" · ")}</div>` : ""}
           ${Object.entries(imp.samples || {}).map(([k, rows]) => `<div class="label" style="margin:10px 0 4px">${k} · how it reads them</div>${rows.map((r) => `<div class="mono clip" style="font-size:11.5px">${esc(Object.entries(r).filter(([, v]) => v).map(([f, v]) => `${f}: ${v}`).join(" · "))}</div>`).join("")}`).join("")}</div>` : ""}</div></div>
 
@@ -152,7 +161,7 @@ PAGES.settings = {
     <div class="glass set"><div><h2>Morning brief</h2><p>It is always on the Brief page. Add a Slack incoming webhook to get it in a channel too.</p></div>
       <div class="col"><div class="row"><input type="url" id="slack" placeholder="${s.slack_webhook ? "A webhook is saved. Paste a new one to replace it." : "https://hooks.slack.com/services/…"}"><button class="btn" data-a="saveSlack">Save</button></div>
         <div class="row"><span class="grow">A deal with no contact for this many days is “stalled”</span><input type="number" id="quiet" min="2" max="60" value="${s.quiet_days}" style="width:80px"><button class="btn" data-a="saveQuiet">Save</button></div>
-        <div class="row"><span class="grow">Let enrichment use the expensive last-resort source (about 1 credit a person)</span><button class="switch ${s.allow_apollo ? "on" : ""}" data-a="toggle" data-k="allow_apollo"></button></div></div></div>
+        <div class="row"><span class="grow">When the first source ($0.01) does not know a person, ask a second one ($0.026)</span><button class="switch ${s.second_source ? "on" : ""}" data-a="toggle" data-k="second_source"></button></div></div></div>
 
     <div class="glass set"><div><h2>Agent access</h2><p>Your own agents can do what a person can do here: the same actions, the same audit log, the same undo.</p></div>
       <div>${s.tokens.map((t) => `<div class="item"><span class="mono">${esc(t.prefix)}…</span><div class="grow"><b style="font-weight:600">${esc(t.name)}</b> <span class="chip">${t.scope}</span> <span class="muted">${t.last_used_at ? `used ${ago(t.last_used_at)}` : "never used"}</span></div><button class="btn s ghost" data-a="rmToken" data-id="${t.id}">Revoke</button></div>`).join("")}
@@ -172,9 +181,11 @@ ACT.saveCompany = saveSet(() => ({ company: { name: $("#co_name").value, domain:
 ACT.saveSlack = saveSet(() => ({ slack_webhook: $("#slack").value.trim() }));
 ACT.saveQuiet = saveSet(() => ({ quiet_days: Number($("#quiet").value) }));
 ACT.toggle = guard(async (el) => { const on = !el.classList.contains("on"); el.classList.toggle("on", on); await api("save_settings", { [el.dataset.k]: on }); await refresh(); });
-ACT.connect = guard(async (el) => { el.disabled = true; const r = await api("connect", { toolkit: el.dataset.t }); if (r.url) { window.open(r.url, "_blank", "noopener"); toast("Finish the sign-in in the new tab. This page checks every few seconds."); pollConns(); } else toast("Connected"); await refresh(); });
-async function pollConns() { for (let i = 0; i < 60; i++) { await new Promise((r) => setTimeout(r, 4000)); const list = await api("refresh_connections").catch(() => []); if (!list.some((c) => c.status === "pending")) { if (S.page === "settings") await refresh(); toast("Connected"); return; } } }
-ACT.refreshConns = guard(async () => { await api("refresh_connections"); await refresh(); toast("Checked"); });
+// Google opens in this tab and comes back to Settings.
+ACT.google = guard(async (el) => { el.disabled = true; try { location.href = (await api("connect", { toolkit: "google" })).url; } catch (e) { el.disabled = false; throw e; } });
+ACT.keyBox = (el) => { const slug = el.dataset.t, box = $(`[data-keybox="${slug}"]`);
+  box.innerHTML = `<div class="row wrap" style="margin:-2px 0 10px 46px;gap:8px"><input type="password" autocomplete="off" class="grow" style="min-width:180px" placeholder="API key of ${esc(box.dataset.label)}"><button class="btn s dark" data-a="saveKey" data-t="${slug}">Save</button><span class="muted" style="font-size:12px;flex-basis:100%">You find it here: ${esc(box.dataset.where)}. It is checked, then stored encrypted.</span></div>`; $("input", box).focus(); };
+ACT.saveKey = guard(async (el) => { const box = $(`[data-keybox="${el.dataset.t}"]`), key = $("input", box).value.trim(); if (!key) return; el.disabled = true; try { await api("connect", { toolkit: el.dataset.t, key }); } finally { el.disabled = false; } toast("Connected"); await refresh(); });
 ACT.disconnect = guard(async (el) => {
   if (!await confirmBox("Remove this connection? What it already read stays.")) return;
   // The row goes at once; it comes back if the server says no.
@@ -184,19 +195,21 @@ ACT.disconnect = guard(async (el) => {
   catch (e) { c.connections = was; if (S.page === "settings") paint(); throw e; }
   refresh().catch(() => {});
 });
-ACT.backfill = guard(async () => { const m = S.data.set.backfill_months, e = await api("backfill_estimate", { months: m }); if (!await confirmBox(`Read the past ${m} months from ${e.mailboxes} mailbox${e.mailboxes === 1 ? "" : "es"}?\n\nUp to ${e.max_messages.toLocaleString()} messages. Reading them costs about ${e.capture_credits} credits. ${e.organize_note}\n\nIt works newest month first, so the first results come in minutes.`)) return; const r = await api("run_job", { kind: "backfill", months: m }); toast("Backfill started"); watch(r.job_id); });
-ACT.loadOpts = guard(async (el) => { el.disabled = true; el.textContent = "Loading the catalog…"; S.data.opts = await api("connection_options"); paint(); });
-ACT.connectCrm = guard(async () => {
-  const slug = $("#crmPick").value, x = S.data.opts.crms.find((c) => c.slug === slug), sch = x.schemes.find((a) => a.browser) || x.schemes[0], fields = (sch?.fields || []).filter((f) => f.required !== false);
-  const box = $("#crmFields");
-  if (fields.length && !box.dataset.for) { box.dataset.for = slug; box.innerHTML = `<div class="col" style="margin-top:10px">${fields.map((f) => `<input type="text" data-cred="${esc(f.name || f.key)}" placeholder="${esc(f.displayName || f.label || f.name || f.key)}" autocomplete="off">`).join("")}<span class="muted" style="font-size:12px">These go straight to Graphed to make the connection. The CRM app does not store them.</span></div>`; return toast("Fill in the fields, then press Connect again."); }
-  const credentials = Object.fromEntries([...box.querySelectorAll("[data-cred]")].map((i) => [i.dataset.cred, i.value]));
-  const r = await api("connect", { toolkit: slug, kind: "crm", ...(sch ? { scheme: sch.scheme } : {}), ...(Object.keys(credentials).length ? { credentials } : {}) });
-  if (r.url) { window.open(r.url, "_blank", "noopener"); toast("Finish the sign-in in the new tab."); pollConns(); } else toast("Connected");
-  await refresh();
-});
-ACT.adopt = guard(async (el) => { await api("adopt_connection", { conn_id: el.dataset.id, ...(el.dataset.kind ? { kind: el.dataset.kind } : {}) }); S.data.opts = null; await refresh(); toast("Connection added"); });
-ACT.import = guard(async (el) => { const dry = !!el.dataset.dry; if (!dry && !await confirmBox("Import companies, people and deals from this CRM? The import is one run in the work log and can be undone.")) return; const r = await api("import", { connection_id: Number(el.dataset.id), dry, limit: dry ? 50 : 2000 }); toast(dry ? "Dry run started" : "Import started"); watch(r.job_id); });
+ACT.backfill = guard(async () => { const m = S.data.set.backfill_months, e = await api("backfill_estimate", { months: m }); if (!await confirmBox(`Read the past ${m} months from ${e.mailboxes} mailbox${e.mailboxes === 1 ? "" : "es"}? ${e.note} A full mailbox can take up to ${e.max_minutes < 90 ? `${e.max_minutes} minutes` : `${Math.round(e.max_minutes / 60)} hours`}, newest month first. You can close this page.`, `Read, up to ${cents(e.limit_usd)}`)) return; const r = await api("run_job", { kind: "backfill", months: m }); toast("Started"); watch(r.job_id); });
+// Spreadsheet programs save CSV in several encodings.
+async function readText(file) {
+  const b = new Uint8Array(await file.arrayBuffer());
+  if ((b[0] === 0xff && b[1] === 0xfe) || (b[0] === 0xfe && b[1] === 0xff)) return new TextDecoder(b[0] === 0xff ? "utf-16le" : "utf-16be").decode(b);
+  try { return new TextDecoder("utf-8", { fatal: true }).decode(b); } catch { return new TextDecoder("windows-1252").decode(b); }
+}
+document.addEventListener("change", guard(async (e) => {
+  if (e.target.id !== "impfile") return;
+  const files = [...e.target.files], kind = $("#impkind").value;
+  try { for (const f of files) { if (f.size > 25e6) throw new Error(`${f.name} is over 25 MB. Split it.`); const r = await api("import_file", { name: f.name, ...(kind && files.length === 1 ? { kind } : {}), text: await readText(f) }); toast(`${r.name}: ${r.rows.toLocaleString()} ${r.kind}`); } }
+  finally { await refresh(); }
+}));
+ACT.clearImport = guard(async () => { await api("clear_import"); await refresh(); });
+ACT.import = guard(async (el) => { const dry = !!el.dataset.dry; if (!dry && !await confirmBox("Import the companies, people and deals of these files? The import is one run in the work log and can be undone.")) return; const r = await api("import", { dry }); toast(dry ? "Dry run started" : "Import started"); watch(r.job_id); });
 ACT.addPrivacy = guard(async () => { const v = $("#priv").value.trim(); if (!v) return; const r = await api("add_privacy_rule", { kind: v.includes("@") ? "email" : "domain", value: v }); toast(`Added. ${r.activities_removed} stored items removed.`); await refresh(); });
 ACT.rmPrivacy = guard(async (el) => { await api("remove_privacy_rule", { id: Number(el.dataset.id) }); await refresh(); });
 ACT.addInstr = guard(async () => { const v = $("#instr").value.trim(); if (!v) return; await api("add_instruction", { text: v }); await refresh(); });
@@ -208,7 +221,7 @@ ACT.rmToken = guard(async (el) => { if (!await confirmBox("Revoke this token?"))
 (async () => {
   try { const pg = PAGES[(location.hash.replace(/^#\//, "") || "brief").split("/")[0]]; await Promise.all([reboot(), pg?.load?.(get).catch(() => {})]); await go(); prefetch(); } catch (e) { $("#app").innerHTML = `<div class="glass card" style="margin:40px;grid-column:1/-1">Could not start: ${esc(e.message)}</div>`; }
   // The employee pod stays current while a job runs.
-  setInterval(async () => { if (document.hidden || S.open || S.drag || document.querySelector(".modal, input:focus, textarea:focus, select:focus")) return; const was = JSON.stringify(S.boot.status.jobs.map((j) => [j.id, j.status])); try { await reboot(); } catch { return; } const now = JSON.stringify(S.boot.status.jobs.map((j) => [j.id, j.status])); if (was !== now) refresh(); else { const n = $(".pod .note"), j = S.boot.status.jobs.find((x) => ["queued", "running"].includes(x.status)); if (n && j) n.textContent = `${j.kind}: ${j.note || "starting"}`; } }, 8000);
+  setInterval(async () => { if (document.hidden || S.open || S.drag || document.querySelector(".modal, input:focus, textarea:focus, select:focus")) return; const was = JSON.stringify(S.boot.status.jobs.map((j) => [j.id, j.status])); try { await reboot(); } catch { return; } const now = JSON.stringify(S.boot.status.jobs.map((j) => [j.id, j.status])); if (was !== now) refresh({ keepTyped: true }); else { const n = $(".pod .note"), j = S.boot.status.jobs.find((x) => ["queued", "running"].includes(x.status)); if (n && j) n.textContent = `${j.kind}: ${j.note || "starting"}`; } }, 8000);
 })();
 
 document.addEventListener("pointerover", (e) => { const el = e.target.closest?.('[data-a="runOpen"][data-id]'); if (el) get("get_run", { id: Number(el.dataset.id) }, 60000).catch(() => {}); });

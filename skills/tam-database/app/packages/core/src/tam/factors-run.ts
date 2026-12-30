@@ -1,14 +1,14 @@
 import { sql, type Kysely } from "kysely";
-import type { Graphed } from "@graphed-inc/sdk";
+import type { Services } from "../services";
 import type { Database } from "../db/types";
-import { downloadText, storageConfigured, storageExists } from "../storage";
+import { downloadText, storageExists } from "../storage";
 import { CLASSIFY_VERSION, HIGH_INTENT, REPORT_PREFIX, factorsSetting, ingestReportDay, linkAccounts, reclassifyStored, refreshCrm, refreshRollups, syncJourney, writeVisitSignals } from "./factors";
 import { noiseReason, runGate, type GateReport } from "./factors-gate";
 import { filterJourneyDomains } from "./factors-lists";
 import { ingestPendingImpressions } from "./ad-impressions";
 
-// The daily Factors job (Graphed cron, after the cloud routine has dropped yesterday's report
-// into project storage at factors/report/<YYYY-MM-DD>.json):
+// The daily Factors job (the optional job factors-daily, after yesterday's report was put
+// into storage at factors/report/<YYYY-MM-DD>.json):
 //
 //   1 ingest   report files not ingested yet → factors_report_rows / factors_domains
 //   2 journey  paced journey syncs, in priority order: TAM accounts seen since their last sync,
@@ -39,10 +39,9 @@ const JOURNEY_TIME_BUDGET_MS = 2 * 3600_000; // leaves an hour of the 3-hour job
 
 /**
  * Report files in storage for the last `days` ET days that aren't ingested yet (or all of them with
- * `reingest`). Graphed storage has no object listing, so each day's key is probed directly.
+ * `reingest`). Each day has its own key, so they are looked up one by one.
  */
 export async function ingestPending(db: DB, opts: { reingest?: boolean; days?: number; log?: (m: string) => void } = {}) {
-  if (!storageConfigured()) return [];
   const done = new Set((await db.selectFrom("factors_report_days").select(sql<string>`to_char(day, 'YYYY-MM-DD')`.as("d")).execute()).map((r) => r.d));
   const out = [];
   for (let back = opts.days ?? 14; back >= 1; back--) {
@@ -95,7 +94,7 @@ async function journeyTargets(db: DB): Promise<string[]> {
   ])]).kept;
 }
 
-export async function runFactorsDaily(db: DB, graphed: Graphed, opts: { log?: (m: string) => void; maxJourney?: number; skipGate?: boolean } = {}): Promise<RunReport> {
+export async function runFactorsDaily(db: DB, services: Services, opts: { log?: (m: string) => void; maxJourney?: number; skipGate?: boolean } = {}): Promise<RunReport> {
   const log = opts.log ?? (() => {});
   const report: RunReport = { startedAt: new Date().toISOString(), ingested: [], journey: { attempted: 0, ok: 0, none: 0, error: 0, throttled: false, skippedForCap: 0 }, rollups: 0, visitSignals: 0, crm: 0, notes: [] };
 
@@ -107,14 +106,12 @@ export async function runFactorsDaily(db: DB, graphed: Graphed, opts: { log?: (m
   }
 
   // 1 — ingest
-  if (storageConfigured()) {
-    report.ingested = await ingestPending(db, { log });
-    try {
-      report.linkedin = (await ingestPendingImpressions(db, { log })).map((r) => ({ key: r.key, companies: r.seen, impressions: r.impressions }));
-    } catch (e) {
-      report.notes.push(`LinkedIn impressions ingest failed: ${(e as Error).message.slice(0, 200)}`);
-    }
-  } else report.notes.push("project storage not configured here — no report files ingested");
+  report.ingested = await ingestPending(db, { log });
+  try {
+    report.linkedin = (await ingestPendingImpressions(db, { log })).map((r) => ({ key: r.key, companies: r.seen, impressions: r.impressions }));
+  } catch (e) {
+    report.notes.push(`LinkedIn impressions ingest failed: ${(e as Error).message.slice(0, 200)}`);
+  }
   await linkAccounts(db);
 
   // 2 — journeys, paced and capped per day
@@ -149,13 +146,13 @@ export async function runFactorsDaily(db: DB, graphed: Graphed, opts: { log?: (m
     select domain from factors_domains where account_id is not null and web_last_visit > now() - interval '90 days'
       and (crm_checked_at is null or crm_checked_at < now() - interval '20 hours')`.execute(db);
   try {
-    report.crm = await refreshCrm(db, graphed, crmTargets.rows.map((r) => r.domain));
+    report.crm = await refreshCrm(db, crmTargets.rows.map((r) => r.domain));
   } catch (e) {
     report.notes.push(`HubSpot refresh failed: ${(e as Error).message.slice(0, 200)}`);
   }
 
   // 4 — gate
-  if (!opts.skipGate) report.gate = await runGate(db, graphed, { log });
+  if (!opts.skipGate) report.gate = await runGate(db, services, { log });
 
   report.finishedAt = new Date().toISOString();
   await db.insertInto("app_settings").values({ key: "factors_last_run", value: JSON.stringify(report) }).onConflict((oc) => oc.column("key").doUpdateSet({ value: JSON.stringify(report), updated_at: new Date() })).execute();

@@ -1,6 +1,6 @@
 import { sql, type Kysely } from "kysely";
 import type { Database } from "../db/types";
-import { downloadText, storageConfigured, storageExists } from "../storage";
+import { downloadText, storageExists } from "../storage";
 import { normalizeDomain } from "./normalize";
 
 // LinkedIn ad reach per account (optional, from a Factors report), for the ad-audience plays: who has never seen our ads,
@@ -97,7 +97,6 @@ async function record(db: DB, key: string, network: string, from: string, to: st
 
 /** Daily files for the last `days` ET days plus the one-off backfill file, each ingested once. */
 export async function ingestPendingImpressions(db: DB, opts: { days?: number; reingest?: boolean; log?: (m: string) => void } = {}) {
-  if (!storageConfigured()) return [];
   const done = new Set((await db.selectFrom("ad_impression_files").select("storage_key").execute()).map((r) => r.storage_key));
   const out: { key: string; rows: number; seen: number; impressions: number }[] = [];
   if (opts.reingest || !done.has(LINKEDIN_BACKFILL_KEY)) {

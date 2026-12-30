@@ -10,8 +10,8 @@ This is a fork of [graphed-inc/marketing-skills](https://github.com/graphed-inc/
 | `enrich-linkedin-engagers` | Monid, with one shared client: [`shared/monid.py`](shared/monid.py) |
 | `post-to-video`, `tesseract-motion` | nothing, they run on your machine |
 | `social-post` | [Zernio](https://zernio.com), through [`shared/zernio.py`](shared/zernio.py) |
-| 12 web apps (`ad-spy`, `ai-ad-studio`, `ai-marketing-agent`, `ai-search`, `ai-seo-tool`, `ai-video-editor`, `enrichment-tables`, `outbound`, `post-engagers`, `seo`, `tam-map`, `ugc-studio`) | Cloudflare and Monid, through [`shared/web`](shared/web) |
-| `ai-ad-manager`, `ai-crm`, `analytics-dashboard`, `google-ads`, `tam-database` | still the `graphed` CLI and a Graphed account. Not moved yet |
+| 15 web apps (`ad-spy`, `ai-ad-studio`, `ai-crm`, `ai-marketing-agent`, `ai-search`, `ai-seo-tool`, `ai-video-editor`, `analytics-dashboard`, `enrichment-tables`, `outbound`, `post-engagers`, `seo`, `tam-database`, `tam-map`, `ugc-studio`) | Cloudflare and Monid, through [`shared/web`](shared/web) |
+| `ai-ad-manager`, `google-ads` | still the `graphed` CLI and a Graphed account. Not moved yet |
 
 No brand is written into the moved skills. `post-to-video` reads the logo, colour and call to action from a `brand.json` you give it.
 
@@ -74,7 +74,7 @@ Each skill's description names the related skill to use instead, so your agent p
 <tr>
 <td width="33%" valign="top">
 <a href="skills/analytics-dashboard/SKILL.md"><picture><source media="(prefers-color-scheme: dark)" srcset="skills/analytics-dashboard/thumbnails/dark.webp"><img src="skills/analytics-dashboard/thumbnails/light.webp" alt="Analytics Dashboard" width="100%"></picture></a>
-<p><a href="skills/analytics-dashboard/SKILL.md"><b>Analytics Dashboard</b></a><br>Build an analytics dashboard from the data in your warehouse.</p>
+<p><a href="skills/analytics-dashboard/SKILL.md"><b>Analytics Dashboard</b></a><br>Build a dashboard of your numbers on your own Cloudflare account, from Google Analytics, Search Console, a Postgres database or a CSV file.</p>
 </td>
 <td width="33%" valign="top">
 <a href="skills/post-to-video/SKILL.md"><picture><source media="(prefers-color-scheme: dark)" srcset="skills/post-to-video/thumbnails/dark.webp"><img src="skills/post-to-video/thumbnails/light.webp" alt="Post to video" width="100%"></picture></a>
@@ -293,7 +293,7 @@ You can also call a skill directly, for example `/static-ads` or `/ugc-video`.
 - `enrich-linkedin-engagers` - One-off pull of a post's or profile's engagers with verified emails
 
 ### Analytics
-- `analytics-dashboard` - Dashboards and KPIs from your warehouse data
+- `analytics-dashboard` - Dashboards and KPIs from Google Analytics, Search Console, Postgres and CSV files
 
 ### Agents
 - `ai-marketing-agent` - An AI teammate in your Slack with your data and tools

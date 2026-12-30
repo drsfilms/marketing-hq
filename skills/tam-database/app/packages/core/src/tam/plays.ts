@@ -99,7 +99,7 @@ export const PLAYS: Play[] = [
     who: "Reps",
     channel: "Welcome-to-the-role email to the new hire + LinkedIn connect; the sequence file puts them first",
     primary: "sequence",
-    source: "GetLeads role start dates, weekly",
+    source: "Role start dates, weekly",
     filters: { money_hire_within_days: 120, sort: "hire_newest" },
   },
   {
@@ -110,7 +110,7 @@ export const PLAYS: Play[] = [
     who: "Reps",
     channel: `Personal note from their old AE or CSM: congrats + bring ${NAME} with you`,
     primary: "sequence",
-    source: "Customer buying-team contacts re-checked monthly (GetLeads)",
+    source: "Customer buying-team contacts re-checked monthly",
     filters: { champion: true, sort: "hire_newest" },
   },
   {

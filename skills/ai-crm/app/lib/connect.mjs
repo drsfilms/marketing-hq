@@ -1,18 +1,18 @@
-// Graphed connections: each rep signs in to mail, calendar and meeting notes on graphed.com; the app keeps
-// only the connection id. No OAuth tokens are stored here. The old CRM for the import is one more connection.
+// Connections: each person signs in with their own account. Google (Gmail and Calendar, read-only) through OAuth;
+// meeting notes with the API key of the person's own account there. What signs in is stored encrypted (vault.mjs) and
+// is never shown, logged or open to a query. Nothing here can send or change anything outside the CRM.
 import * as db from "./db.mjs";
-import { connections, connTool } from "./tools.mjs";
-import { low, fail, pickKey, domainOf, FREE_MAIL } from "./util.mjs";
+import * as google from "./google.mjs";
+import { NOTES } from "./notes.mjs";
+import { seal, unseal, signState, readState, vaultReady, NO_KEY } from "./vault.mjs";
+import { low, fail, domainOf, FREE_MAIL } from "./util.mjs";
 
-// What this version can read. The old-CRM list is not here: it comes from the catalog at run time.
+// What this version can read.
 export const APPS = {
-  gmail: { kind: "mail", label: "Gmail" },
-  googlecalendar: { kind: "calendar", label: "Google Calendar" },
-  granola_mcp: { kind: "notes", label: "Granola" },
-  fireflies: { kind: "notes", label: "Fireflies" },
-  fathom: { kind: "notes", label: "Fathom" },
+  gmail: { kind: "mail", label: "Gmail", google: true },
+  googlecalendar: { kind: "calendar", label: "Google Calendar", google: true },
+  ...Object.fromEntries(Object.entries(NOTES).map(([k, v]) => [k, { kind: "notes", label: v.label, where: v.where }])),
 };
-export const KIND_LABEL = { mail: "Mail", calendar: "Calendar", notes: "Meeting notes", crm: "Old CRM" };
 
 export async function member(email, name = "") {
   const e = low(email) || "you@local"; // no login header (local run): one person
@@ -39,86 +39,63 @@ export async function ours() {
   return (email) => { const e = low(email); return emails.has(e) || domains.has(domainOf(e)); };
 }
 
-// Start a sign-in. Returns { url } to open, or { active: true } when no sign-in is needed.
-export async function start({ member_id, toolkit, kind, scheme, credentials, name }) {
-  const k = kind || APPS[toolkit]?.kind;
-  if (!k) throw fail(400, `This version cannot read ${toolkit} yet.`);
-  const m = await db.byId("members", member_id);
-  const r = await connections().start({ slug: toolkit, name: name || `AI CRM · ${m?.email || "team"} · ${toolkit}`, ...(scheme ? { scheme } : {}), ...(credentials ? { credentials } : {}) });
-  const row = { member_id, kind: k, toolkit, conn_id: r.connectionId, attempt_id: r.attemptId || null, auth_url: r.authorizationUrl || null, name: APPS[toolkit]?.label || toolkit, status: r.status === "active" ? "active" : "pending", made_here: true };
-  const had = await db.one(`SELECT id FROM connections WHERE conn_id = ?`, r.connectionId);
-  const id = had ? (await db.update("connections", had.id, row), had.id) : await db.insert("connections", row);
-  if (row.status === "active") await whoIs(id);
-  return { id, url: r.authorizationUrl || null, active: row.status === "active" };
-}
-// Use a connection that already exists on the Graphed account (made in the CLI or another app).
-export async function adopt({ member_id, conn_id, kind }) {
-  const c = await connections().get(conn_id);
-  const k = kind || APPS[c.toolkit]?.kind || "crm";
+// ---------- sign-ins ----------
+const callback = (origin) => `${origin}/oauth/google/callback`;
+// What the Settings page needs to know: is Google ready, and which address must be on the OAuth client.
+export const setup = (origin) => ({ google: google.googleReady(), vault: vaultReady(), redirect: origin ? callback(origin) : null });
+export const keyOf = (c) => { const k = unseal(c.secret, `connection:${c.conn_id}`); if (!k) throw Object.assign(new Error("This sign-in cannot be read any more (TOKEN_KEY was changed). Connect it again in Settings."), { code: "SIGNED_OUT" }); return k; };
+
+async function save({ member_id, toolkit, conn_id, secret, account_email = null }) {
+  const row = { member_id, kind: APPS[toolkit].kind, toolkit, conn_id, name: APPS[toolkit].label, status: "active", account_email, secret: seal(secret, `connection:${conn_id}`), last_error: null };
   const had = await db.one(`SELECT id FROM connections WHERE conn_id = ?`, conn_id);
-  const row = { member_id, kind: k, toolkit: c.toolkit, conn_id, name: c.name || c.toolkit, status: low(c.status) === "active" ? "active" : "pending", made_here: false };
   const id = had ? (await db.update("connections", had.id, row), had.id) : await db.insert("connections", row);
-  if (row.status === "active") await whoIs(id);
-  return db.byId("connections", id);
+  google.forget(conn_id);
+  return id;
 }
-// Ask Graphed for the state of every pending sign-in.
-export async function refresh() {
-  for (const c of await db.all(`SELECT * FROM connections WHERE status = 'pending'`)) {
-    try {
-      const st = low((await connections().get(c.conn_id)).status);
-      if (st === "active") { await db.update("connections", c.id, { status: "active", auth_url: null }); await whoIs(c.id); }
-      else if (["failed", "expired", "disconnected", "revoked"].includes(st)) await db.update("connections", c.id, { status: st });
-    } catch (e) { await db.update("connections", c.id, { last_error: String(e.message).slice(0, 300) }); }
+// Google: returns { url } to open. The answer comes back to /oauth/google/callback (finishGoogle).
+// A meeting notes tool: `key` is checked with one free call and saved. Returns { active: true }.
+export async function start({ member_id, toolkit, key, origin }) {
+  if (toolkit === "google" || APPS[toolkit]?.google) {
+    if (!vaultReady()) throw fail(503, NO_KEY);
+    if (!google.googleReady()) throw fail(503, `Google is not set up yet. Make an OAuth client of the type "Web application" with the redirect address ${origin ? callback(origin) : "https://<this app>/oauth/google/callback"}, and set the secrets GOOGLE_OAUTH_CLIENT_ID and GOOGLE_OAUTH_CLIENT_SECRET.`);
+    if (!origin) throw fail(400, "Open Settings in the browser to connect Google.");
+    const m = await db.byId("members", member_id);
+    return { url: google.signInUrl({ redirect: callback(origin), state: signState(member_id), hint: /@local$/.test(m.email) ? null : m.email }) };
   }
-  return list();
+  const tool = NOTES[toolkit];
+  if (!tool) throw fail(400, `This version cannot read ${toolkit || "that"} yet.`);
+  key = String(key || "").trim();
+  if (!key) throw fail(400, `Paste the API key of ${tool.label} (${tool.where}).`);
+  if (!vaultReady()) throw fail(503, NO_KEY);
+  let account_email;
+  try { account_email = await tool.check(key); } catch (e) { throw fail(400, `${tool.label} did not accept the key. ${String(e.message).slice(0, 200)}`); }
+  return { id: await save({ member_id, toolkit, conn_id: `${toolkit}:${member_id}`, secret: key, account_email: low(account_email) || null }), active: true };
 }
-// The mailbox behind a mail connection (so we know which side of a thread is "us").
-async function whoIs(id) {
-  const c = await db.byId("connections", id);
-  if (c.toolkit !== "gmail" || c.account_email) return;
-  try {
-    const p = await connTool("gmail:GMAIL_GET_PROFILE", { user_id: "me" }, c.conn_id);
-    const email = low(pickKey(p, ["emailAddress", "email_address", "email"]) || "");
-    if (email.includes("@")) await db.update("connections", id, { account_email: email });
-  } catch (e) { await db.update("connections", id, { last_error: String(e.message).slice(0, 300) }); }
+// The person is back from Google. The state is signed and names who asked, so nobody can plant their own mailbox
+// in another person's CRM login.
+export async function finishGoogle({ member_id, query, origin }) {
+  if (readState(query.state)?.member_id !== member_id) throw fail(400, "This sign-in link is too old or belongs to another person. Press Connect again.");
+  if (query.error || !query.code) throw fail(400, query.error === "access_denied" ? "You closed the Google sign-in, so nothing was connected." : `Google said: ${String(query.error || "no code").slice(0, 80)}`);
+  let r;
+  try { r = await google.exchange(query.code, callback(origin)); }
+  catch (e) { throw fail(400, e.code === "SIGNED_OUT" ? "This sign-in was used already or took too long. Press Connect again." : e.message); }
+  if (!r.apps.length) throw fail(400, "No box was ticked on Google's page, so there is nothing to read. Press Connect again and tick Gmail, Calendar or both.");
+  if (!r.refresh || !r.email.includes("@")) throw fail(400, "Google did not give a lasting sign-in. Press Connect again.");
+  for (const toolkit of r.apps) await save({ member_id, toolkit, conn_id: `${toolkit}:${r.email}`, secret: r.refresh, account_email: r.email });
+  await db.audit((await db.byId("members", member_id)).email, "connect_google", null, null, { account: r.email, apps: r.apps });
+  return r.apps;
 }
-export const list = () => db.all(`SELECT c.id, c.kind, c.toolkit, c.name, c.status, c.account_email, c.auth_url, c.last_sync, c.last_error, c.created_at, c.member_id, m.email AS member_email
+export const list = () => db.all(`SELECT c.id, c.kind, c.toolkit, c.name, c.status, c.account_email, c.last_sync, c.last_error, c.created_at, c.member_id, m.email AS member_email
   FROM connections c LEFT JOIN members m ON m.id = c.member_id ORDER BY c.id`);
-// Remove a connection from the CRM. What it already read stays. A sign-in this app started is also signed out
-// on Graphed; one borrowed from the account (made in the CLI or another app) stays there for its other users.
-// A connection saved before made_here existed counts as ours only if Graphed has it under this app's name.
-export async function remove(id, { revoke = true } = {}) {
+// Remove a connection. What it already read stays. Google is told to end the sign-in when the last of the two (mail,
+// calendar) of that account goes; an API key can only be ended in the tool itself.
+export async function remove(id) {
   const c = await db.byId("connections", id);
   if (!c) return { ok: true, gone: true }; // a second click, or another tab removed it first
-  // ours: true = made here, false = made elsewhere, null = could not be checked (Graphed did not answer).
-  let ours = c.made_here, note = "";
-  if (revoke && c.conn_id && ours == null) ours = await connections().get(c.conn_id).then((g) => /^AI CRM · /.test(g?.name || ""), () => null);
   await db.run(`DELETE FROM connections WHERE id = ?`, id);
-  if (revoke && c.conn_id && ours) {
-    try { await connections().disconnect(c.conn_id); }
-    catch (e) { note = `Removed here, but Graphed did not confirm the sign-out (${String(e.message).slice(0, 160)}). Check your Graphed account if it still shows there.`; }
-  } else if (revoke && c.conn_id && ours === null) note = "Removed here. Graphed did not answer, so it could not be checked whether this app made it, and it was not signed out there. Check your Graphed account if it still shows there.";
-  else if (c.conn_id) note = "Removed here. It stays on your Graphed account, because it was made outside this app.";
-  return { ok: true, signed_out: !!(revoke && c.conn_id && ours && !note), note };
-}
-// CRMs in the Graphed catalog, for the import page. Nothing here names a vendor: the list is whatever the catalog holds.
-export async function crmCatalog() {
-  const out = [];
-  let cursor;
-  for (let i = 0; i < 3; i++) {
-    const r = await connections().catalog({ query: "crm", limit: 100, ...(cursor ? { cursor } : {}) });
-    out.push(...(r.toolkits || []));
-    cursor = r.nextCursor;
-    if (!cursor) break;
-  }
-  return out.filter((t) => /\bcrm\b|customer relationship|sales pipeline/i.test(`${t.name} ${t.description}`) && t.toolCount >= 10 && !/_mcp$/.test(t.slug))
-    .map((t) => ({ slug: t.slug, name: t.name, tools: t.toolCount, managed: t.managedAuth, logo: t.logo,
-      schemes: (t.authSchemes || []).map((a) => ({ scheme: a.scheme, browser: a.browser, fields: a.fields })) }))
-    .sort((a, b) => b.tools - a.tools);
-}
-// Connections on the Graphed account that this app does not use yet.
-export async function accountConnections() {
-  const mine = new Set((await db.all(`SELECT conn_id FROM connections`)).map((r) => r.conn_id));
-  const r = await connections().list();
-  return (r.connections || []).filter((c) => low(c.status) === "active" && !mine.has(c.id)).map((c) => ({ conn_id: c.id, toolkit: c.toolkit, name: c.name, readable: !!APPS[c.toolkit] }));
+  google.forget(c.conn_id);
+  if (!APPS[c.toolkit]?.google) return { ok: true, note: `Removed, and its key is deleted here. You can also delete the key in ${c.name}.` };
+  if (await db.count(`SELECT COUNT(*)::int AS n FROM connections WHERE account_email = ? AND toolkit IN ('gmail','googlecalendar')`, c.account_email)) return { ok: true, note: `Removed. The other Google connection of ${c.account_email} still works.` };
+  try { await google.revoke(keyOf(c)); return { ok: true, signed_out: true, note: "Removed, and signed out at Google." }; }
+  catch { return { ok: true, note: "Removed here, but Google did not confirm the sign-out. You can end it at myaccount.google.com/connections." }; }
 }

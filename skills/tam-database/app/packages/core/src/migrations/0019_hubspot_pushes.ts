@@ -2,7 +2,7 @@ import { Kysely, sql } from "kysely";
 
 // "Send to HubSpot" on the account page. One row per click: who sent it, which
 // HubSpot owner they chose, and what happened (company found or created, contacts added, owner set or refused). It also stops a
-// double-click from running twice, and the crm sync reads it so a just-created company keeps its new owner until the warehouse
+// double-click from running twice, and the crm sync reads it so a just-created company keeps its new owner until HubSpot's copy
 // catches up.
 export async function up(db: Kysely<unknown>): Promise<void> {
   await db.schema

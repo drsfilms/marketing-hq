@@ -91,7 +91,7 @@ export async function up(db: Kysely<unknown>): Promise<void> {
     .addColumn("trend", "text") //                        new | surging | steady | cooling | dark
     .addColumn("intent_score", "numeric", (c) => c.notNull().defaultTo(0))
     .addColumn("quality", "text", (c) => c.notNull().defaultTo("ok")) // ok | scraper | internal
-    // CRM touch state (HubSpot via the warehouse), for "not worked yet" lists
+    // CRM touch state (from HubSpot), for "not worked yet" lists
     .addColumn("crm_lifecycle", "text")
     .addColumn("crm_last_contacted", "timestamptz")
     .addColumn("crm_open_deals", "integer")

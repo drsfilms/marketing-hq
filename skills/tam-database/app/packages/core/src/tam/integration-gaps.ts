@@ -1,10 +1,9 @@
 import { sql, type Kysely } from "kysely";
-import type { Graphed } from "@graphed-inc/sdk";
 import type { Database } from "../db/types";
 import { companyDomains, hubspotTime } from "./crm-lifecycle";
 import { refreshWhyNow } from "./priority";
 import { extractIntegrationGaps, parseIntegrationGaps, parseShipped, SHIPPED_SETTING, type ShippedIntegration } from "./integrations";
-import { hcf, hubspotSchema, loadHubspotFields, hf } from "./hubspot";
+import { hcf, hf } from "./hubspot";
 
 // accounts.integration_gaps from two free sources, run by crm-daily after the deal sync:
 //   (a) the HubSpot deal property clients/hubspot.json fields.missing_integration on any deal that is not closed-won
@@ -13,8 +12,7 @@ import { hcf, hubspotSchema, loadHubspotFields, hf } from "./hubspot";
 // clears a stale gap. Joins follow the two-equi-join rule (by company id and by domain in memory, never
 // `domain = x or x = any(aliases)` in SQL).
 
-const HUBSPOT_SCHEMA = hubspotSchema();
-const truthy = (v: unknown) => v === true || v === 1 || v === "1" || v === "true";
+const truthy = (v: string | null) => v === "true" || v === "1";
 
 export interface GapSyncReport {
   deals: number;
@@ -26,25 +24,18 @@ export interface GapSyncReport {
   unparsed: string[];
 }
 
-export async function syncIntegrationGaps(db: Kysely<Database>, graphed: Graphed, opts: { log?: (m: string) => void } = {}): Promise<GapSyncReport> {
+export async function syncIntegrationGaps(db: Kysely<Database>, opts: { log?: (m: string) => void } = {}): Promise<GapSyncReport> {
   const log = opts.log ?? (() => {});
   type Row = {
-    deal: string; field: string; won: unknown; lost: unknown; lost_at: string | null; close: string | null; created: string | null;
+    deal: string; field: string; won: string | null; lost: string | null; lost_at: string | null; close: string | null; created: string | null;
     company: string; dom: string | null; web: string | null; extra: string | null;
   };
-  await loadHubspotFields(graphed);
-  const { results } = await graphed.warehouse.query<Row>(
-    `select toString(d.deal_id) as deal, ${hcf("deal", "missing_integration", "d.")} as field,
-       d.property_hs_is_closed_won as won, d.property_hs_is_closed_lost as lost,
-       toString(d.property_hs_v_2_date_entered_closedlost) as lost_at, toString(d.property_closedate) as close, toString(d.property_createdate) as created,
-       toString(c.id) as company, c.property_domain as dom, c.property_website as web, ${hf("company", "property_hs_additional_domains", "c.")} as extra
-     from ${HUBSPOT_SCHEMA}.deal d
-     join (select distinct deal_id, company_id from ${HUBSPOT_SCHEMA}.deal_company) dc on dc.deal_id = d.deal_id
-     join ${HUBSPOT_SCHEMA}.company c on c.id = dc.company_id
-     where coalesce(d._fivetran_deleted, false) = false and coalesce(c._fivetran_deleted, false) = false
-       and ${hcf("deal", "missing_integration", "d.")} is not null and ${hcf("deal", "missing_integration", "d.")} <> ''`,
-  );
-  if (results.length === 0) throw new Error("no HubSpot deals with an integration-missing value came back from the warehouse; refusing to clear integration gaps");
+  const field = sql.raw(hcf("missing_integration", "d"));
+  const { rows: results } = await sql<Row>`select d.id as deal, ${field} as field, ${sql.raw(hf("hs_is_closed_won", "d"))} as won, ${sql.raw(hf("hs_is_closed_lost", "d"))} as lost,
+      ${sql.raw(hf("hs_v2_date_entered_closedlost", "d"))} as lost_at, ${sql.raw(hf("closedate", "d"))} as close, ${sql.raw(hf("createdate", "d"))} as created,
+      c.id as company, ${sql.raw(hf("domain", "c"))} as dom, ${sql.raw(hf("website", "c"))} as web, ${sql.raw(hf("hs_additional_domains", "c"))} as extra
+    from hs_deal d join hs_link l on l.from_type = 'deal' and l.from_id = d.id join hs_company c on c.id = l.company_id
+    where ${field} <> ''`.execute(db);
 
   type Hit = { slugs: string[]; at: number };
   const now = Date.now();
@@ -112,6 +103,9 @@ export async function syncIntegrationGaps(db: Kysely<Database>, graphed: Graphed
       gapAt.push(nextAt);
     }
   }
+  // No deal at all while accounts carry gaps: the deals were not read. Deals without the field are fine.
+  if (gapText.includes("") && !results.length && !(await db.selectFrom("hs_deal").select("id").limit(1).executeTakeFirst()))
+    throw new Error("no HubSpot deals are stored; refusing to clear integration gaps");
   for (let i = 0; i < ids.length; i += 5000) {
     await sql`update accounts a set integration_gaps = coalesce(string_to_array(nullif(v.g, ''), ','), '{}'::text[]), integration_gap_at = v.at
       from unnest(${ids.slice(i, i + 5000)}::bigint[], ${gapText.slice(i, i + 5000)}::text[], ${gapAt.slice(i, i + 5000)}::timestamptz[]) as v(id, g, at)

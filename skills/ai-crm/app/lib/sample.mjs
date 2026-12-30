@@ -244,20 +244,20 @@ export async function loadSample({ member = null } = {}) {
   // Ten days of spend, so the budget page has a history to show.
   for (let d = 9; d >= 1; d--) {
     const at = new Date(Date.now() - d * 864e5);
-    for (const [what, credits, floor] of [["capture mail", 2.4 + (d % 3) * 0.3, true], ["organize", 24 + ((d * 7) % 9), true], ["brief", 0.4, true], ["rescue draft", 9 + ((d * 5) % 12), false], ["meeting prep", d % 2 ? 8.5 : 0, false], ["signals", 4 + (d % 4) * 1.5, false]])
-      if (credits) await db.query(`INSERT INTO ledger (run_id, what, credits, floor, at) VALUES (?,?,?,?,?)`, run_id, what, credits, floor, at);
+    for (const [what, usd, floor] of [["organize", 0.06 + ((d * 7) % 9) / 100, true], ["brief", 0.0004, true], ["rescue draft", 0.05 + ((d * 5) % 12) / 200, false], ["meeting prep", d % 2 ? 0.041 : 0, false], ["signals", 0.02 + (d % 4) * 0.015, false]])
+      if (usd) await db.query(`INSERT INTO ledger (run_id, what, usd, floor, at) VALUES (?,?,?,?,?)`, run_id, what, usd, floor, at);
   }
   // Today's plan, with the first pieces of work already done.
   await plan();
-  const done = async (job, domain, credits, fn) => {
+  const done = async (job, domain, usd, fn) => {
     const w = await db.one(`SELECT w.* FROM work_items w WHERE w.day = CURRENT_DATE AND w.job = ? AND w.status = 'planned' AND ((w.tbl = 'deals' AND w.rec_id IN (SELECT d.id FROM deals d JOIN companies c ON c.id = d.company_id WHERE c.domain = ?))
       OR (w.tbl = 'people' AND w.rec_id IN (SELECT p.id FROM people p JOIN companies c ON c.id = p.company_id WHERE c.domain = ?)) OR (w.tbl = 'activities' AND w.rec_id IN (SELECT a.id FROM activities a JOIN companies c ON c.id = a.company_id WHERE c.domain = ?))) LIMIT 1`, job, domain, domain, domain);
     if (!w) return;
     const result = await fn(w);
-    await db.run(`UPDATE work_items SET status = 'done', result = ?::jsonb, credits = ?, run_id = ?, done_at = now() WHERE id = ?`, JSON.stringify(result || {}), credits, run_id, w.id);
-    await db.query(`INSERT INTO ledger (run_id, what, credits, floor) VALUES (?,?,?,false)`, run_id, { rescue: "rescue draft", meeting_prep: "meeting prep", lead_response: "lead response" }[job], credits);
+    await db.run(`UPDATE work_items SET status = 'done', result = ?::jsonb, usd = ?, run_id = ?, done_at = now() WHERE id = ?`, JSON.stringify(result || {}), usd, run_id, w.id);
+    await db.query(`INSERT INTO ledger (run_id, what, usd, floor) VALUES (?,?,?,false)`, run_id, { rescue: "rescue draft", meeting_prep: "meeting prep", lead_response: "lead response" }[job], usd);
   };
-  await done("rescue", "harborfl.com", 3.1, async (w) => {
+  await done("rescue", "harborfl.com", 0.026, async (w) => {
     const d = await db.byId("deals", w.rec_id), p = await db.one(`SELECT * FROM people WHERE email = 'luis.ortega@harborfl.com'`);
     const id = await mailDraft({ kind: "rescue", deal_id: d.id, company_id: d.company_id, person_id: p.id, member_id: member?.id, to: p.email, subject: "Re: Security questionnaire?", thread_id: `sample-t-${d.company_id}`, run_id, work_item_id: w.id,
       why: "We promised the security questionnaire by Wednesday and Luis asked for it two days ago. Their change freeze starts on the 20th.",
@@ -266,7 +266,7 @@ export async function loadSample({ member = null } = {}) {
     await step(run_id, "Harbor Freight Lines: draft to Luis Ortega (overdue security questionnaire)", "deals", d.id);
     return { draft_id: id, to: p.email };
   });
-  await done("meeting_prep", "meridiandental.com", 4.2, async (w) => {
+  await done("meeting_prep", "meridiandental.com", 0.043, async (w) => {
     const m = await db.byId("activities", w.rec_id);
     const brief = { headline: "Lock the rollout dates so legal has no reason to slow the signature.", where_we_are: "Tom (CFO) said on the last call he will sign this month. The revised order form with a March 1 start for the second DC went out the next day and is with their legal team.",
       people: [{ name: "Priya Raman", note: "Champion. Her drivers picked up the app in a day during the pilot." }, { name: "Tom Becker", note: "CFO, signs. Cares about the March start for DC 2." }],
@@ -276,7 +276,7 @@ export async function loadSample({ member = null } = {}) {
     await step(run_id, `Meridian Dental Supply: brief ready for "${m.subject}"`, "companies", m.company_id);
     return { headline: brief.headline };
   });
-  await done("lead_response", "bluepeaklogistics.com", 3.6, async (w) => {
+  await done("lead_response", "bluepeaklogistics.com", 0.031, async (w) => {
     const p = await db.byId("people", w.rec_id);
     await setField("companies", p.company_id, "fit", 86, { by: "employee", run_id, proof: "3PL with 40 docks · operations director · asks for live dock status (a core use)", confidence: 0.6 });
     await db.update("companies", p.company_id, { fit_reasons: ["3PL with 40 docks: inside the size that buys", "The sender is a director of operations", "Asks for live dock status, a core use"] });

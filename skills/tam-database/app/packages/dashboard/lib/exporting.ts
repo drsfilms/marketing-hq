@@ -6,7 +6,7 @@ import { getSegment } from "@app/core/tam/segments";
 
 /**
  * Shared by the UI export route and the API export route. Reads only; records the snapshot.
- * The UI (behind the Graphed login) sees everything; an API key passes its scopes as includeContacts / allowCustomers.
+ * The UI (behind the app's login) sees everything; an API key passes its scopes as includeContacts / allowCustomers.
  */
 export async function exportResponse(params: URLSearchParams, requestedBy: string, access: { includeContacts?: boolean; allowCustomers?: boolean } = {}): Promise<Response> {
   const includeContacts = access.includeContacts ?? true;
