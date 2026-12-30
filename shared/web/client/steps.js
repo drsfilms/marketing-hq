@@ -356,6 +356,26 @@ export function newlyFunded({ domains, since }) {
   ];
 }
 
+/**
+ * Companies that raised money since a day ("2026-12-01"), nobody named in advance →
+ * { companies: [{ domain, name, stage, date, usd, country, employees, industry, title, url }], more }. The first source
+ * gives 100 a page for $0.026; the backup reads the news ($0.055) and knows the article instead of the round.
+ */
+export const fundedCompanies = ({ since, countries = [], page = 1 }) => [
+  { provider: "apollo", endpoint: "/mixed_companies/search", maxCost: cost(0.026), query: {
+    page, per_page: 100, "latest_funding_date_range[min]": since, ...(countries.length && { "organization_locations[]": countries }),
+  }, pick: (o) => {
+    if (!Array.isArray(o?.organizations) && !Array.isArray(o?.accounts)) unreadable(o, "organizations");
+    const companies = list([...(o.organizations || []), ...(o.accounts || [])], (c) => ({ ...apolloRow(c), stage: c.latest_funding_stage, date: day(first(c, "latest_funding_round_date", "latest_funding_date")), usd: num(c.latest_funding_amount) }), "domain");
+    return { companies, more: Number(first(o, "pagination.total_pages")) > page };
+  } },
+  { provider: "akta", endpoint: "/v1/news", maxCost: cost(0.055), query: { type_list: ["CM01"], start_date: since, limit: 100, offset: (page - 1) * 100, full_text: false, group_articles: true }, pick: (o) => {
+    if (!Array.isArray(o?.data)) unreadable(o, "data");
+    const rows = o.data.flatMap((a) => (a.company_mentions || []).filter((c) => c.is_primary && c.website).map((c) => clean({ domain: domainOf(c.website), name: c.name, date: day(a.published_date), title: a.title, url: a.url })));
+    return { companies: [...new Map(rows.map((r) => [r.domain, r])).values()], more: o.data.length === 100 };
+  } },
+];
+
 /** A LinkedIn company page → { name, description, tagline, industry, employees, size, followers, founded, headquarters, website, url } */
 export function linkedinCompany(url) {
   const pick = (o) => {
@@ -443,6 +463,34 @@ function clayJobs(o) {
   return /job.?openings|openings/i.test(Object.keys(o || {}).concat(Object.keys(o?.data || {}), Object.keys(o?.result || {})).join()) ? [] : unreadable(o, "job openings");
 }
 
+/** Visits a month, from every channel → { visits, organic }. `organic: true` is the backup's: visits from Google alone. */
+export const siteVisits = (domain) => [
+  { provider: "everyinfra", endpoint: "/similarweb/site_traffic", body: { keyword: domainOf(domain) }, maxCost: cost(0.000639), pick: (o) => {
+    const r = Array.isArray(o) ? o[0] : first(o, "results.0", "data.0", "items.0", "data") || o;
+    if (!r || !("monthly_visit_count" in r)) unreadable(o, "monthly_visit_count");
+    return r.monthly_visit_count === null ? null : { visits: num(r.monthly_visit_count) };
+  } },
+  { ...siteTraffic(domain)[0], pick: (o) => { const t = siteTraffic(domain)[0].pick(o); return t && { visits: t.traffic, organic: true }; } },
+];
+
+/** An Instagram account → { username, name, followers, following, posts, verified, private, business, category, website } */
+export function instagramProfile(handle) {
+  const pick = (o) => {
+    const u = first(o, "data.user", "user", "data", "profile") || (Array.isArray(o) ? o[0] : o);
+    const followers = first(u, "edge_followed_by.count", "follower_count", "followers_count", "followersCount", "followers");
+    if (followers === undefined) unreadable(o, "followers");
+    return clean({
+      username: first(u, "username") || handle, name: first(u, "full_name", "fullName"), followers: num(followers), following: num(first(u, "edge_follow.count", "following_count", "followsCount", "following")),
+      posts: num(first(u, "edge_owner_to_timeline_media.count", "media_count", "post_count", "postsCount", "posts_count")), verified: first(u, "is_verified", "verified"), private: first(u, "is_private", "private"),
+      business: first(u, "is_business_account", "is_business"), category: first(u, "category_name", "category", "business_category_name"), website: first(u, "external_url", "externalUrl", "website"),
+    });
+  };
+  return [
+    { provider: "everyinfra", endpoint: "/instagram/profile", body: { username: handle, with_recent_posts: false }, maxCost: cost(0.000556), pick },
+    { provider: "scrapecreators", endpoint: "/instagram/profile", query: { handle, trim: true }, maxCost: cost(0.00188), pick },
+  ];
+}
+
 /** Open jobs of a company → [{ title, url, city, region, date }] */
 export function jobs({ domain, days = 45, titles = [], limit = 10 }) {
   const row = (r) => ({ title: first(r, "title", "job_title"), url: first(r, "url", "source_url", "apply_url", "final_url"), city: first(r, "city", "locations.0.city"), region: first(r, "state", "region", "locations.0.region"), date: day(first(r, "posted_at", "date_posted", "last_seen_at")) });
@@ -477,7 +525,20 @@ const person = (r) => {
     domain: domainOf(first(r, "company_domain", "companyDomain", "company_website", "job_company_website", "employer.website", "employer.domain", "company.website", "company.domain") || first(job, "company_website", "company.website", "company.domain")),
     industry: first(r, "company_industry", "job_company_industry", "employer.industry", "company.industry", "industry"), companySize: first(r, "company_size", "job_company_size", "employer.headcount", "employer.size", "company.size", "company_headcount"),
     location: typeof place === "object" ? first(place, "name", "country") : place,
+    started: month(first(r, "job_start_date", "current_job_start_date", "started_at") ?? first(job, "start_date", "startDate", "started_at", "starts_at")),
   };
+};
+// "2026-03-01", "2026-03", "Mar 2026" or { year, month } → "2026-03". A year alone says too little.
+const MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+const month = (v) => {
+  if (v && typeof v === "object") {
+    const m = Number(v.month) || MONTHS.indexOf(String(v.month || "").slice(0, 3).toLowerCase()) + 1;
+    return v.year && m ? `${v.year}-${String(m).padStart(2, "0")}` : month(v.text ?? v.date);
+  }
+  const text = String(v ?? ""), iso = /^(\d{4})-(\d{2})/.exec(text), words = /([a-z]{3})[a-z]*\.?\s+(\d{4})/i.exec(text);
+  if (iso) return `${iso[1]}-${iso[2]}`;
+  const m = words ? MONTHS.indexOf(words[1].toLowerCase()) + 1 : 0;
+  return m ? `${words[2]}-${String(m).padStart(2, "0")}` : undefined;
 };
 const link = (u) => (u ? (/^https?:/.test(u) ? u : `https://${String(u).replace(/^\/+/, "")}`) : undefined);
 const people = (o) => list(first(o, "profiles", "people", "results", "data.people", "data.profiles", "data.data", "data", "contacts") ?? (["profiles", "people", "results", "data"].some((k) => Array.isArray(o?.[k])) ? [] : undefined), person, "name");
@@ -485,27 +546,30 @@ export const LEVELS = ["cxo", "director", "entry", "manager", "owner", "partner"
 
 /**
  * People by employer, title, level and country, without email addresses →
- * [{ name, firstName, lastName, title, seniority, linkedin, company, domain, industry, companySize, location }]
+ * [{ name, firstName, lastName, title, seniority, linkedin, company, domain, industry, companySize, location, started }]
  *
- * domains and titles are lists; `levels` are from LEVELS; `countries` are full names ("United States"); `sizes` like
+ * `started` is the month they started this job ("2026-03"), when known; `startedWithin` keeps those of the last n
+ * months, so that a sweep for new hires pays only for new hires. domains and titles are lists; `levels` are from LEVELS; `countries` are full names ("United States"); `sizes` like
  * "11-50"; `about` is anything else, in plain English. Billed per person returned ($0.0019, backup $0.002).
  */
-export function findPeople({ domains = [], titles = [], levels = [], countries = [], sizes = [], about = "", limit = 10 }) {
+export function findPeople({ domains = [], titles = [], levels = [], countries = [], sizes = [], about = "", startedWithin, limit = 10 }) {
   const size = Math.min(limit, 100);
   const sites = domains.map(domainOf).filter(Boolean);
   const filters = {
     ...(titles.length && { job_title: titles }), ...(levels.length && { job_title_levels: levels }), ...(countries.length && { location_country: countries.map((c) => c.toLowerCase()) }),
     ...(sizes.length && { job_company_size: sizes }), ...(sites.length && { job_company_website: sites.map((value) => ({ status: "include", value })) }),
+    ...(startedWithin && { job_start_date: startedWithin }),
   };
   const sentence = [
     titles.length ? titles.join(" or ") : levels.length ? `${levels.join(" or ")} level people` : "People", about,
     sites.length && `working at ${sites.join(" or ")}`, countries.length && `in ${countries.join(" or ")}`, sizes.length && `at companies with ${sizes.join(" or ")} employees`,
+    startedWithin && `who started this job in the last ${startedWithin} months`,
   ].filter(Boolean).join(" ");
   const ask = (body, label) => ({ provider: "fuseai", endpoint: "/people/search", label, body: { ...body, size }, maxCost: cost(0.001875 * size), pick: people });
   return [
     ...(about || !has(filters) ? [] : [ask({ filters }, "filters")]),
     ask({ query: sentence.slice(0, 2000) }, "words"),
-    ...(sites.length === 1 ? [{
+    ...(sites.length === 1 && !startedWithin ? [{
       provider: "outbound.dev", endpoint: "/companies/people", body: { company: { domain: sites[0] }, limit: Math.min(size, 25), ...(levels.length && { filters: { job_title_levels: levels } }) },
       maxCost: cost(0.002 * Math.min(size, 25)), pick: (o) => (o?.status === "not_found" ? [] : people(o).map((p) => ({ ...p, company: p.company || o.company?.name, domain: p.domain || sites[0] }))),
     }] : []),
@@ -525,7 +589,7 @@ export const previewPeople = ({ domains = [], titles = [], countries = [], limit
   pick: (o) => list(o?.people, (r) => ({ apolloId: r.id, firstName: r.first_name, lastName: r.last_name_obfuscated, title: r.title, company: r.organization?.name }), "apolloId"),
 }];
 
-/** A LinkedIn profile → { firstName, lastName, headline, about, location, followers, title, company, companyLinkedin, url, raw } */
+/** A LinkedIn profile → { firstName, lastName, headline, about, location, followers, title, company, companyLinkedin, started, url, raw } */
 export function linkedinProfile(url) {
   const pick = (o) => {
     if (o?.found === false) return null;
@@ -534,7 +598,7 @@ export function linkedinProfile(url) {
     const job = p.currentPosition?.[0] || p.experience?.[0] || {};
     return clean({
       firstName: p.firstName, lastName: p.lastName, headline: p.headline, about: p.about, location: first(p, "location.linkedinText", "location.text", "location"), followers: num(p.followerCount),
-      title: first(job, "position", "title"), company: job.companyName, companyLinkedin: job.companyLinkedinUrl, url: p.linkedinUrl || url, raw: p,
+      title: first(job, "position", "title"), company: job.companyName, companyLinkedin: job.companyLinkedinUrl, started: month(first(job, "startDate", "start_date", "started_at")), url: p.linkedinUrl || url, raw: p,
     });
   };
   // The cheap source does not know every profile, so its "not found" is checked with a better one.

@@ -13,7 +13,7 @@ export class CallError extends Error {
 
 export function http(url: string, options: {
   method?: string; body?: Record<string, unknown> | URLSearchParams; headers?: Record<string, string>; key?: string; tries?: number; who: string;
-  hints?: Record<number, string>; until?: number;
+  hints?: Record<number, string>; until?: number; unanswered?: () => void;
 }): Promise<any>;
 
 export interface Endpoint {

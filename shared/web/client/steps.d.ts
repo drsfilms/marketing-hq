@@ -40,6 +40,7 @@ export interface NextPage { provider: string; page?: number; cursor?: string }
 export interface CompanyPage { companies: FoundCompany[]; next: NextPage | null; total?: number }
 export function findCompanies(o: { query: string; countries?: string[]; min?: number; max?: number; limit?: number; next?: NextPage | null }): Route<CompanyPage>[];
 export function filterCompanies(o: { keywords?: string[]; sizes?: string[]; locations?: string[]; next?: NextPage | null }): Route<CompanyPage>[];
+export function fundedCompanies(o: { since: string; countries?: string[]; page?: number }): Route<{ companies: Array<Partial<Company> & { domain: string; date?: string; usd?: number; title?: string; url?: string }>; more: boolean }>[];
 export function newlyFunded(o: { domains: string[]; since: string }): Route<Array<{ domain: string; date?: string; title?: string; url?: string }>>[];
 export interface LinkedinCompany {
   name: string; description?: string; tagline?: string; industry?: string; employees?: number; size?: string; followers?: number; founded?: number;
@@ -49,6 +50,8 @@ export function linkedinCompany(url: string): Route<LinkedinCompany>[];
 export function techStack(domain: string): Route<string[]>[];
 export interface Round { date?: string; stage?: string; usd?: number; investors: string[]; valuation?: number; url?: string }
 export function funding(domain: string): Route<Round[] | null>[];
+export function siteVisits(domain: string): Route<{ visits: number; organic?: true } | null>[];
+export function instagramProfile(handle: string): Route<{ username: string; followers: number; name?: string; following?: number; posts?: number; verified?: boolean; private?: boolean; business?: boolean; category?: string; website?: string }>[];
 export function siteTraffic(domain: string): Route<{ keywords?: number; traffic?: number; trafficValue?: number; top3?: number; top10?: number; visits?: number; rank?: number } | null>[];
 export interface Job { title: string; url?: string; city?: string; region?: string; date?: string }
 export function jobs(o: { domain: string; days?: number; titles?: string[]; limit?: number }): Route<Job[]>[];
@@ -56,14 +59,14 @@ export function apolloJobs(id: string): Route<Job[]>[];
 
 export interface Person {
   name: string; firstName?: string; lastName?: string; title?: string; seniority?: string; linkedin?: string; company?: string; domain?: string;
-  industry?: string; companySize?: string | number; location?: string;
+  industry?: string; companySize?: string | number; location?: string; started?: string;
 }
 export const LEVELS: string[];
-export function findPeople(o: { domains?: string[]; titles?: string[]; levels?: string[]; countries?: string[]; sizes?: string[]; about?: string; limit?: number }): Route<Person[]>[];
+export function findPeople(o: { domains?: string[]; titles?: string[]; levels?: string[]; countries?: string[]; sizes?: string[]; about?: string; startedWithin?: number; limit?: number }): Route<Person[]>[];
 export function previewPeople(o: { domains?: string[]; titles?: string[]; countries?: string[]; limit?: number }): Route<Array<{ apolloId: string; firstName?: string; lastName?: string; title?: string; company?: string }>>[];
 export interface Profile {
   firstName: string; lastName?: string; headline?: string; about?: string; location?: string; followers?: number; title?: string; company?: string;
-  companyLinkedin?: string; url: string; raw: any;
+  companyLinkedin?: string; started?: string; url: string; raw: any;
 }
 export function linkedinProfile(url: string): Route<Profile | null>[];
 
