@@ -599,9 +599,7 @@ async function createAdGroup({ campaignId, name, type, cpcBidMicros }) {
 }
 
 // Recreate keyword criteria on the new ad group (positive + negative), one batched
-// mutate. Match type + negative flag preserved. Positive keywords ship ENABLED
-// (they can't serve while the ad group + ads are PAUSED, so PAUSED-ing them too
-// would just be extra clicks at activation); negatives carry no status.
+// mutate. Keep the source status for positive keywords. Negatives carry no status.
 async function createKeywords(adGroupId, keywords) {
   const ops = (keywords || [])
     .filter((k) => k && k.text)
@@ -617,7 +615,7 @@ async function createKeywords(adGroupId, keywords) {
   if (!ops.length) return { created: 0, resourceNames: [] };
   const out = await mutate("adGroupCriteria", ops);
   const resourceNames = (out.results || []).map((r) => r.resourceName).filter(Boolean);
-  return { created: resourceNames.length, resourceNames };
+  return { created: ops.length, resourceNames };
 }
 
 // --- clone orchestrators -----------------------------------------------------

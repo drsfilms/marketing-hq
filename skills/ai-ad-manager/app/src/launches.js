@@ -8,7 +8,7 @@ const meta = require("./meta");
 const google = require("./google");
 const reddit = require("./reddit");
 const storage = require("./storage");
-const {live:ads,group,missing} = require("./targets");
+const {live:ads,group,missing,needsSetup} = require("./targets");
 
 function locked(id,fn) {
   return exclusive("launch-"+id,async()=>{
@@ -84,6 +84,7 @@ async function finish(l,actor,result) {
   const any=results.some(r=>r.state==="ok");
   const status=results.some(r=>r.state==="unknown")?"unknown":dry?"approved":any?"pushed":"failed";
   const errors=results.filter(r=>!r.dryRun && r.state!=="ok").map(r=>r.target+" — "+(r.error||"Not sent"));
+  if (any && needsSetup(l.package)) errors.unshift("Audience and cap not set");
   if (l.parent_id && !dry) errors.push(...await replace(l));
   const error=errors.length ? (any?"partial: ":"")+errors.join(" | ") : null;
   const launch=await save(l,status,{error});
@@ -122,12 +123,41 @@ function copies(l,result) {
   if (keywords && result.createdKeywordCount) record(keywords,"ok");
 }
 
+// Save the paused set and its setup separately. A repair starts at the first gap.
+async function finishMetaCopy(l,id,opts) {
+  const p=l.package;
+  if (opts && !meta.live()) return {dryRun:true};
+  if (needsSetup(p)) {
+    const setup=p.results.find(r=>r.target==="setup");
+    try {
+      await meta.setupAdSet(id,p.setupPatch);
+    } catch(e) {
+      if (e.code==="LEASE_LOST") throw e;
+      fail(setup,e);
+      return {};
+    }
+    record(setup,"ok");
+    await save(l,"pushing");
+  }
+  const ids=missing(l).map(r=>r.sourceAdId);
+  if (!ids.length) return {};
+  return opts ? meta.copyMissingAds(ids,id,{...opts,heldIds:ads(l).map(r=>r.adId)})
+    : meta.copyAdsIntoAdSet(ids,id);
+}
+
 async function push(l) {
   const p=l.package;
   if (group(p)) {
     const clone=p.type==="clone_adset"?meta.duplicateAdSet:google.duplicateAdGroup;
     const result=await writes.track({targetId:"container"},()=>clone(p));
     copies(l,result);
+    if (p.type==="clone_adset" && !result.dryRun) {
+      await save(l,"pushing");
+      const children=await finishMetaCopy(l,result.adId);
+      copies(l,children);
+      Object.assign(result,children);
+      result.appliedRules={...result.appliedRules,createdAds:ads(l).length};
+    }
     return result;
   }
   const saveVideos=async metaVideos=>{
@@ -182,9 +212,8 @@ function approveLaunch(id,actor,hash,banned) {
       result=await writes.track({account:p.account,launchId:id},()=>push(l));
     } catch(e) {
       if (!group(p) || e.code==="LEASE_LOST") throw e;
-      const container=p.results[0];
-      fail(container,e);
-      if (e.newAdSetId) container.adId=e.newAdSetId;
+      if (p.results[0].state==="ok") throw e;
+      fail(p.results[0],e);
     }
     await save(l,"pushing");
     return finish(l,actor,result);
@@ -201,11 +230,12 @@ async function repair(l,opts,actor) {
   try {
     result=await writes.track({launchId:l.id,account:l.package.account},()=>l.channel==="google"
       ? google.duplicateAdGroup(l.package,{existingGroup:l.external_id,missing:new Set(todo.map(r=>r.target))})
-      : meta.copyMissingAds(todo.map(r=>r.sourceAdId),l.external_id,opts));
+      : finishMetaCopy(l,l.external_id,opts));
     copies(l,result);
   } catch(e) {
     if (e.code==="LEASE_LOST") throw e;
-    fail(todo[0],e);
+    const target=todo.find(r=>r.state!=="ok");
+    if (target) fail(target,e);
     await finish(l,actor);
     throw e;
   }

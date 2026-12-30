@@ -68,7 +68,8 @@ A revision pauses the old ad in each target that succeeded. Check warnings for o
 Queue Reddit writes in Approvals too. Review the account, method, path and body.
 
 Retry only failed or unsent targets. This includes dry runs and partial launches. For a clone that already
-has a group or ad set, use **Copy missing ads**. Check unknown sends first. Enter the confirmed id for a
+has a group or ad set, use **Finish the copy**. This applies the approved Meta audience and cap before copying
+ads. History shows which retry covers each target. Check unknown sends first. Enter the confirmed id for a
 created ad or copy in Settings. An uploaded image, video or creative still needs an ad. Reviewing a successful
 revision can pause its old ad.
 

@@ -150,7 +150,7 @@ async function push(pkg) {
   const token=await module.exports.accessToken();
   const result=await require("./actions").send("reddit",account,"manual",path,{method,body},
     ()=>request(method,path,body,token));
-  return {adId:result.data?.id,dryRun:false};
+  return {adId:method==="POST"?result.data?.id:null,dryRun:false};
 }
 async function request(method,path,payload,token) {
   const res = await fetch(`${API}${path}`, {

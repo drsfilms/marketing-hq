@@ -12,7 +12,9 @@ Express and `bin/` use CommonJS. The Google Ads agent is TypeScript. The image r
 - Change launch state only through `db.transition`. Compare the card hash in the claim. Use the returned package,
   including stored media hashes and Google clone content. Keep Reddit writes in this queue. Track each action
   against its launch and target. Initialize every target before sending. Use `finish` in `src/launches.js` after
-  delivery, review and recovery. Never retry an unknown result or copy a successful target twice.
+  delivery, review, recovery and repair. Keep the Meta ad set copy and its setup separate. Save setup before
+  copying any ads. Check retry coverage for the whole chain in the insert transaction. Never retry an unknown
+  result or copy a successful target twice.
 - Use the first covered day for both spend and deals. Preserve Meta history for retired objects. Use the ad
   account currency for spend and caps. Compare HubSpot amounts with spend only when both currency codes match.
   Read Meta archives for every period. Keep missing objects and skip daily deletes after a list failure.

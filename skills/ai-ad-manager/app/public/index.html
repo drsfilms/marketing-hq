@@ -1412,10 +1412,11 @@
       <td class="l"><span class="pill">${esc(l.channel==="google"?"Google":l.channel==="reddit"?"Reddit":"Meta")}</span></td>
       <td class="l">${l.status==="pushed" && histFailed(l).length
             ? `<span class="pill" style="background:#f5c26b;color:#3a2a00" title="Some items failed. Check the errors.">partial · ${histFailed(l).length} of ${l.package.results.length} incomplete</span>`
-            : `<span class="pill">${esc(l.status)}</span>`}</td>
+            : `<span class="pill">${esc(l.status)}</span>`}
+        ${Object.entries(l.covered||{}).map(([target,id])=>`<div class="sub">${esc(target)} · retry #${esc(id)}</div>`).join("")}</td>
       <td class="l">${l.external_id?`<span class="pill">${esc(l.external_id)}</span>`:"—"}${l.error?`<div class="sub err" style="max-width:520px" title="${esc(l.error)}">${esc(l.error.slice(0,120))}${l.error.length>120?"…":""}</div>`:""}</td>
       <td style="white-space:nowrap">${(["clone_adset","clone_adgroup"].includes(l.package.type) && l.external_id && l.package.results.some(r=>r.state!=="ok"))
-            ? `<button class="btn" ${l.status!=="pushed"?'disabled title="Review the interrupted copy first"':""} onclick="copyMissing(${l.id})">Copy missing ads</button> `:""}${canRetry(l)
+            ? `<button class="btn" ${l.status!=="pushed"?'disabled title="Review the interrupted copy first"':""} onclick="copyMissing(${l.id})">Finish the copy</button> `:""}${canRetry(l)
             ? `<button class="btn primary" onclick="retryLaunch(${l.id})">Retry</button> `:""}${l.can_delete?`<button class="btn danger" onclick="del(${l.id})">Delete</button>`:""}</td></tr>`).join("");
 
     loadLaunched();
@@ -1435,8 +1436,11 @@
     const r = Array.isArray((l.package||{}).results) ? l.package.results : [];
     return r.filter(x=>["failed","not_sent"].includes(x.state));
   }
+  function available(l){
+    return histFailed(l).filter(r=>!l.covered?.[r.target]);
+  }
   function canRetry(l){
-    return ["failed","rejected","approved","pushed"].includes(l.status) && histFailed(l).length>0 &&
+    return ["failed","rejected","approved","pushed"].includes(l.status) && available(l).length>0 &&
       !(l.package.type && l.external_id) && !l.package.results.some(r=>r.state==="unknown");
   }
   async function retryLaunch(id){
@@ -1444,7 +1448,7 @@
     if (!l) return;
     const p = l.package||{};
     const isClone = /^clone_/.test(p.type||"");
-    const failed=histFailed(l);
+    const failed=available(l);
     const targets=isClone ? histTargets(l) : failed;
     const pickable=!isClone && targets.length>1;
     const rows=pickable ? targets.map(t=>`<label class="ck"><input type="checkbox" class="retryCk"
@@ -2492,7 +2496,7 @@
         // Status pill: MIXED (some live, some paused) gets its own colour cue.
         const stLabel = a.multi && up ? `${a.liveStatus} · ${a.activeCount}/${a.adCount} live` : (a.liveStatus||"—");
         const st = a.liveError
-          ? `<span class="pill" title="${esc(a.liveError)}">status?</span>`
+          ? `<span class="pill">${esc(a.liveError)}</span>`
           : `<span class="pill"${up==="MIXED"?' style="background:#f3e6c0;color:#6b5310"':''}>${esc(stLabel)}</span>`;
         // Multi-target: list each ad set + its live status as a small breakdown.
         const breakdown = a.multi && Array.isArray(a.targets) && a.targets.length
@@ -2934,10 +2938,10 @@
       const rr=d.result||{};
       if(rr.dryRun) alert("Approved (dry-run) — nothing pushed.");
       else if(shown.channel==="reddit") alert("Reddit accepted the request."+(rr.adId?" Id "+rr.adId:""));
-      else if(rr.createdAdIds) {
+      else if(rr.createdAdIds || d.launch.package.type==="clone_adset") {
         const container=rr.newAdGroupId?"ad group "+rr.newAdGroupId:"ad set "+rr.adId;
         const keywords=rr.createdKeywordCount?" · "+rr.createdKeywordCount+" keywords":"";
-        alert("Created PAUSED "+container+keywords+"\nAd ids "+(rr.createdAdIds.join(", ")||"none"));
+        alert("Created PAUSED "+container+keywords+"\nAd ids "+((rr.createdAdIds||[]).join(", ")||"none"));
       } else {
         const state=paused || d.launch.package.paused || d.launch.package.type==="clone_ad" ? "PAUSED" : "LIVE";
         alert("Created "+state+" · Ad id "+d.launch.external_id);
@@ -2945,10 +2949,8 @@
     }
     loadApprovals();
   }
-  // Retry only the ads a partial clone failed to copy (already-present ads are
-  // skipped server-side, so this is safe to click more than once).
   async function copyMissing(id){
-    if(!confirm("Copy the missing items into the existing clone?\n\nAds already there are skipped. New ones land PAUSED.")) return;
+    if(!confirm("Finish the copy? Meta applies any missing audience and cap settings first.\n\nAds already there are skipped. New ones land PAUSED.")) return;
     const btn=event&&event.target; if(btn){btn.disabled=true;btn.textContent="⏳ Copying…";}
     try{
       const r=await fetch(`/api/launch/${id}/copy-missing-ads`,{method:"POST"}); const d=await r.json();
@@ -2956,6 +2958,7 @@
       else{
         const rr=d.result||{};
         if (rr.dryRun) return alert("Dry run. No ads were copied.");
+        if (d.warning) return alert(d.warning);
         alert(`Copied ${(rr.createdAdIds||[]).length} ad(s) · already there ${(rr.alreadyPresent||[]).length}`
           +(rr.adErrors?`\n\n⚠️ still failing:\n`+rr.adErrors.map(e=>`• ${e.sourceAdId}: ${e.userTitle||e.error}${e.subcode?` (subcode ${e.subcode})`:""}`).join("\n"):""));
       }

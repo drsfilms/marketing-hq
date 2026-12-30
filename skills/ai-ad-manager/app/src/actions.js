@@ -43,7 +43,8 @@ async function recover() {
 }
 
 function creates(a) {
-  return a.source==="reddit" || a.path==="interrupted launch" ||
+  if (a.source==="reddit") return a.payload?.method==="POST";
+  return a.path==="interrupted launch" ||
     /\/(ads|copies)$/.test(a.path) || (["adGroups:mutate","adGroupAds:mutate"].includes(a.path) && !!a.payload?.[0]?.create);
 }
 
@@ -54,42 +55,44 @@ function createdId(a) {
   return id ? String(id) : null;
 }
 
+// Only the operation for this target can complete it. Uploads and creatives
+// still leave an ad to send.
+function settleTarget(l,r,a,confirmedId) {
+  const {record}=require("./launches");
+  if (["sending","unknown"].includes(a.status))
+    return record(r,"unknown",null,"Check "+a.path+" in the account");
+  if (a.status!=="applied") return record(r,"failed",null,"Failed at "+a.path);
+  if (r.target==="setup") {
+    const container=l.package.results.find(t=>t.target==="container");
+    if (container?.state==="ok" && a.path===String(container.adId)) return record(r,"ok");
+  } else if (r.target==="keywords") {
+    if (a.path==="adGroupCriteria:mutate") return record(r,"ok");
+  } else if (a.source==="reddit" && !creates(a)) {
+    return record(r,"ok");
+  } else if (creates(a)) {
+    const id=confirmedId || createdId(a);
+    return id ? record(r,"ok",String(id)) : record(r,"unknown",null,"Confirm the created id");
+  }
+  record(r,"failed",null,"Interrupted at "+a.path);
+}
+
 async function recoverLaunch(l) {
   if (l.status!=="pushing") return;
   const {finish,record,save}=require("./launches");
   const results=l.package.results;
   const {rows}=await pool.query("SELECT * FROM ad_actions WHERE launch_id=$1 AND target_id IS NOT NULL ORDER BY id DESC",[l.id]);
   for (const r of results) {
-    const targetRows=rows.filter(a=>a.target_id===r.target);
-    const a=targetRows[0];
-    if (!a || r.state==="ok") continue;
-    // The new ad set already exists when its targeting is patched.
-    if (r.target==="container") {
-      const copied=targetRows.find(a=>a.status==="applied" && creates(a));
-      if (copied) {
-        r.adId=createdId(copied);
-        if (a.status==="applied" && r.adId) {
-          record(r,"ok",r.adId);
-          continue;
-        }
-      }
-    }
-    if (["sending","unknown"].includes(a.status)) {
-      record(r,"unknown",r.adId,"Check "+a.path+" in the account");
-    } else if (a.status==="applied" && creates(a)) {
-      const id=createdId(a);
-      if (id) record(r,"ok",id);
-      else record(r,"unknown",null,"Confirm the created id");
-    } else record(r,"failed",r.adId,"Interrupted at "+a.path);
+    const a=rows.find(a=>a.target_id===r.target);
+    if (a && r.state!=="ok") settleTarget(l,r,a);
   }
   if (results.every(r=>r.state==="not_sent" && !r.dryRun))
     record(results[0],"unknown",null,"Push interrupted. Check the account.");
   await ownedTransaction(async tx=>{
     const r=results.find(t=>t.state==="unknown");
-    if (r) await tx.query(`INSERT INTO ad_actions(source,account,scope,path,status,launch_id,target_id)
-      SELECT $1,$2,'manual','interrupted launch','unknown',$3,$4
+    if (r) await tx.query(`INSERT INTO ad_actions(source,account,scope,path,status,launch_id,target_id,payload)
+      SELECT $1,$2,'manual','interrupted launch','unknown',$3,$4,$5
       WHERE NOT EXISTS(SELECT FROM ad_actions WHERE launch_id=$3 AND status IN ('sending','unknown'))
-      ON CONFLICT DO NOTHING`,[l.channel,l.package.account,l.id,r.target]);
+      ON CONFLICT DO NOTHING`,[l.channel,l.package.account,l.id,r.target,{method:l.package.method}]);
     await save(l,"pushing",{},tx);
   });
   return finish(l,"recovery");
@@ -105,7 +108,7 @@ async function outstanding() {
     AND NOT EXISTS (SELECT FROM ad_actions WHERE negative_id=n.id AND status IN ('unknown','sending'))`);
   return [
     ...launches.rows.map(l=>({id:"launch-"+l.id,launch_id:l.id,source:l.channel,path:"interrupted launch",
-      status:"unknown",account:l.package.account,results:l.package.results})),
+      status:"unknown",account:l.package.account,payload:{method:l.package.method},results:l.package.results})),
     ...negatives.rows.map(n=>({...n,id:"negative-"+n.id,source:"google",path:"interrupted negative",status:"unknown"})),
     ...rows,
   ].map(a=>({...a,requiresId:Boolean(a.launch_id && creates(a))}));
@@ -138,7 +141,7 @@ async function review(id,{status,adId},actor) {
     await require("./database").transaction(settle);
     return [{id}];
   }
-  const {locked,record,save,finish}=require("./launches");
+  const {locked,save,finish}=require("./launches");
   return locked(a.launch_id,async l=>{
     if (l.status==="pushing") throw Error("Push still in progress");
     const pause=a.target_id?.startsWith("pause:");
@@ -151,13 +154,9 @@ async function review(id,{status,adId},actor) {
         return;
       }
       if (r) {
-        if (r.target==="container" && r.adId && status==="applied" && !creates(a)) {
-          // The earlier copy supplied this id. Only the patch was in doubt.
-          record(r,"ok",r.adId);
-        } else if (status==="applied" && creates(a)) {
-          if (!adId || !(a.source==="reddit"?/^[\w-]+$/:/^\d+$/).test(adId)) throw Error("Enter the confirmed ad id");
-          record(r,"ok",String(adId));
-        } else record(r,"failed",r.adId,status==="failed"?"Marked failed after review":"Setup completed without creating the ad");
+        if (status==="applied" && creates(a) &&
+            (!adId || !(a.source==="reddit"?/^[\w-]+$/:/^\d+$/).test(adId))) throw Error("Enter the confirmed ad id");
+        settleTarget(l,r,{...a,status},adId);
       }
       await save(l,"pushing",{},tx);
     });
@@ -179,9 +178,24 @@ async function sendLocked(source, account, scope, path, body, call, budgetBefore
   const sync = require("./sync");
   if (source !== "reddit") await sync.requireFresh(source, scope);
   if (scope === "core") await sync.requireFresh("hubspot");
-  if (source==="meta" && /^\d+/.test(path)) {
-    const object = await require("./platforms").meta.get(path.split("/")[0],{fields:"account_id"});
-    if ("act_"+object.account_id !== account) throw new Error("Meta object belongs to another account");
+  if (source==="meta") {
+    let destination=body?.adset_id;
+    if (/^\d+/.test(path)) {
+      const object=await require("./platforms").meta.get(path.split("/")[0],{fields:"account_id"});
+      if ("act_"+object.account_id !== account) throw new Error("Meta object belongs to another account");
+      if (body?.status==="ACTIVE") destination=path;
+    }
+    if (destination) {
+      // The process can die after logging the copy id but before saving it on the launch.
+      const {rows}=await pool.query(`SELECT l.external_id,a.result FROM launches l
+        LEFT JOIN ad_actions a ON l.external_id IS NULL AND a.launch_id=l.id
+          AND a.target_id='container' AND a.path LIKE '%/copies' AND a.status='applied'
+        WHERE l.channel='meta' AND l.package->>'type'='clone_adset'
+          AND (l.external_id=$1 OR (l.external_id IS NULL AND l.status='pushing'))
+          AND NOT (l.package->'results' @> '[{"target":"setup","state":"ok"}]')`,[String(destination)]);
+      if (rows.some(row=>(row.external_id || createdId(row))===String(destination)))
+        throw Error("Audience and cap not set. Finish the copy first.");
+    }
   }
   const {launchId,targetId,negativeId} = context.getStore() || {};
   const unresolved=await pool.query(`SELECT FROM launches WHERE channel=$1 AND package->>'account'=$2
@@ -197,7 +211,7 @@ async function sendLocked(source, account, scope, path, body, call, budgetBefore
     // Check after preflight reads and the audit insert, immediately before sending.
     await assertLeases();
     const result = await call();
-    await settle("applied",source==="reddit" ? {ok:true} : result);
+    await settle("applied",source==="reddit" ? {id:result.data?.id} : result);
     return result;
   } catch (e) {
     const unknown = e.sent !== false;

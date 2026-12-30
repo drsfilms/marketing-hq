@@ -1698,9 +1698,27 @@ async function copyAdsIntoAdSet(adIds, destAdSetId, { attempts = 3, version, res
   return { copies,createdAdIds:copies.map(c=>c.adId), adErrors, rebuilt: rebuilt.length ? rebuilt : undefined };
 }
 
+function setupPatch(pkg) {
+  const {targeting}=normalizePositionsForWrite(pkg.sourceTargeting);
+  return {
+    name:pkg.newName, status:"PAUSED", ...spendPatch(pkg),
+    targeting:{
+      ...targeting,
+      custom_audiences:pkg.includeAudiences.map(a=>({id:a.id})),
+      excluded_custom_audiences:(pkg.excludeAudiences || []).map(a=>({id:a.id})),
+      targeting_automation:{...targeting.targeting_automation,advantage_audience:0},
+    },
+  };
+}
+
+async function setupAdSet(id,patch) {
+  if (!patch || !id) throw Error("Missing ad set or approved setup");
+  return writes.track({targetId:"setup"},()=>graphPost(String(id),patch));
+}
+
 async function duplicateAdSet(pkg, opts = {}) {
-  // forceDryRun lets the UI preview the exact tree (using live READS of the
-  // source targeting) WITHOUT any write, even when the actuator is armed live.
+  // Preview the approved setup. During delivery the caller saves the copy id
+  // before applying this patch or sending any ads.
   const isLive = live() && !opts.forceDryRun;
   const sourceId = pkg.sourceAdSetId;
   if (!sourceId) throw new Error("clone needs a sourceAdSetId");
@@ -1718,14 +1736,6 @@ async function duplicateAdSet(pkg, opts = {}) {
   // Placement lists Meta hands back can be invalid to write back verbatim — patch
   // in any missing companion positions before we PATCH (see normalizePositionsForWrite).
   const { targeting: srcTargeting, added: placementFixes } = normalizePositionsForWrite(rawSrcTargeting);
-  const newTargeting = {
-    ...srcTargeting,
-    custom_audiences: include.map((a) => ({ id: a.id })),
-    excluded_custom_audiences: exclude.map((a) => ({ id: a.id })),
-    // GUARD: never let Meta expand the audience beyond what was chosen.
-    targeting_automation: { ...(srcTargeting.targeting_automation || {}), advantage_audience: 0 },
-  };
-
   // PRE-FLIGHT: make the SOURCE's placement list writable before copying, or
   // /copies is rejected before anything exists (subcode 2490392).
   // Placements only — the source keeps its own audiences, budget, automation.
@@ -1735,7 +1745,8 @@ async function duplicateAdSet(pkg, opts = {}) {
 
   const copyBody = { deep_copy: false, status_option: "PAUSED" };
   if (pkg.targetCampaignId) copyBody.campaign_id = pkg.targetCampaignId;
-  const patchBody = { name: pkg.newName, targeting: newTargeting, status: "PAUSED", ...spendPatch(pkg) };
+  const patchBody = pkg.setupPatch;
+  if (!patchBody) throw Error("Missing approved setup");
 
   const appliedRules = {
     op: "clone_adset",
@@ -1785,51 +1796,32 @@ async function duplicateAdSet(pkg, opts = {}) {
     (Array.isArray(copied.ad_object_ids) && copied.ad_object_ids[0]);
   if (!newAdSetId) throw new Error(`ad set copy returned no id: ${JSON.stringify(copied)}`);
 
-  // 2) rename + swap audiences + guard + optional spend cap.
-  // Step 1 already created a real (PAUSED, unnamed-copy) ad set on Meta, so a
-  // failure here would otherwise leave an invisible orphan: carry the id out on
-  // the error so the launch records it and the operator knows what to clean up.
-  try {
-    await graphPost(`${newAdSetId}`, patchBody);
-  } catch (e) {
-    e.newAdSetId = newAdSetId;
-    e.message = `${e.message} — the copied ad set ${newAdSetId} EXISTS (paused, still named "<source> - Copy", audiences NOT swapped): finish it by hand or delete it before retrying`;
-    throw e;
-  }
-
-  // 3) copy the checked ads into the new ad set (each lands PAUSED)
-  const { copies, createdAdIds, adErrors, rebuilt } = await copyAdsIntoAdSet(adIds, newAdSetId);
-
   return {
-    dryRun: false,
-    adId: newAdSetId, // stored as the launch's external_id (the new ad set)
-    adSetId: newAdSetId,
-    copies,createdAdIds,
-    adErrors: adErrors.length ? adErrors : undefined,
-    rebuilt,
-    plan: appliedRules,
-    payloads: { ...payloads, patchAdSet: { edge: newAdSetId, body: patchBody } },
-    appliedRules: { ...appliedRules, newAdSetId, createdAds: createdAdIds.length },
+    dryRun:false, adId:newAdSetId, adSetId:newAdSetId, plan:appliedRules,
+    payloads:{...payloads,patchAdSet:{edge:newAdSetId,body:patchBody}},
+    appliedRules:{...appliedRules,newAdSetId},
   };
 }
 
 // Finish a clone that landed the ad set but not all of its ads. Re-copies only
 // the package ads that AREN'T already in the destination (matched on the source
 // ad's name, since Meta appends " - Copy" to copies) so it's safe to run twice.
-async function copyMissingAds(adIds, destAdSetId, { version, limit } = {}) {
+async function copyMissingAds(adIds, destAdSetId, { version, limit, heldIds=[] } = {}) {
   const [dest, sources] = await Promise.all([
     listAdsInAdSet(destAdSetId,true),
     Promise.all(adIds.map((id) => adCreativeShape(id).catch(() => ({ adId: id, name: null })))),
   ]);
-  const present = new Map(
-    dest.map((a) => [String(a.name || "").replace(/\s+-\s+Copy(\s+\d+)?$/i, "").trim(),a.id])
-  );
+  const used = new Set(heldIds.map(String));
   const already = [];
   const todo = [];
   for (const s of sources) {
     const base = String(s.name || "").trim();
-    if (base && present.has(base)) already.push({ sourceAdId:s.adId,adId:present.get(base),name:s.name });
-    else todo.push(s.adId);
+    const match = base && dest.find(a=>a.id && !used.has(String(a.id)) &&
+      String(a.name || "").replace(/\s+-\s+Copy(\s+\d+)?$/i, "").trim()===base);
+    if (match) {
+      used.add(String(match.id));
+      already.push({sourceAdId:s.adId,adId:match.id,name:s.name});
+    } else todo.push(s.adId);
   }
   // `limit` exists to prove a repair on one ad before committing the whole batch.
   const batch = limit ? todo.slice(0, Number(limit)) : todo;
@@ -1907,7 +1899,7 @@ module.exports = {
   listAdsInAdSet,
   listCustomAudiences,
   listSavedAudiences,
-  duplicateAdSet,
+  duplicateAdSet, setupPatch, setupAdSet, copyAdsIntoAdSet,
   pagesInfo,
   instagramInfo,
   placementPlan,

@@ -1905,8 +1905,7 @@ app.get("/api/launch/:id/preview", async (req, res) => {
 });
 
 // --- Clone repair: copy the ads a partial clone left behind ------------------
-// For a pushed clone_adset launch whose ad set exists but is missing ads. Only
-// copies what isn't already there, so it's safe to re-run until the count matches.
+// Finish an existing clone under the same lease as approval.
 const withLaunch = fn => (req,res)=>exclusive("launch-"+Number(req.params.id),
   ()=>writes.track({launchId:Number(req.params.id)},()=>fn(req,res))).catch(e=>res.status(409).json({error:e.message}));
 app.post("/api/launch/:id/copy-missing-ads", withLaunch(async (req, res) => {
@@ -2010,7 +2009,7 @@ app.post("/api/launch/:id/retry", withLaunch(async (req, res) => {
       }
     }
     const retry=await db.createRetry(id,{targets:requested,patch:refresh});
-    if (!retry) return res.status(409).json({error:"Review unknown results first. Only failed or unsent targets can be retried."});
+    if (!retry) return res.status(409).json({error:"No targets available. Check existing retries and unknown results."});
     const targets=retry.package.targets || [{adSetId:retry.ad_set_id}];
     await db.addEvent(retry.id, {
       actor: whoIs(req),
@@ -2034,6 +2033,7 @@ app.post("/api/launch/:id/retry", withLaunch(async (req, res) => {
     }
     res.status(201).json({ launch: retry, retryOf: id, targets, actuatorLive: actuatorFor(retry.channel).live() });
   } catch (err) {
+    if (err.message.endsWith(" already running")) return res.status(409).json({error:err.message});
     console.error("/api/launch/:id/retry failed:", err.message);
     res.status(502).json({ error: err.message });
   }
@@ -2074,7 +2074,7 @@ app.get("/api/launched", async (_req, res) => {
         !activeCount ? "PAUSED" : activeCount===targets.length ? "ACTIVE" : "MIXED";
       return {id:l.id,channel:l.channel,name:p.name||p.newName,target:p.newName||p.adSetName||p.adGroupName||l.ad_set_id,
         externalId:l.external_id,parentId:l.parent_id,multi:targets.length>1,adCount:targets.length,targets,activeCount,
-        clone:!!p.type?.startsWith("clone_"),liveStatus,liveError:liveStatus?null:"Refresh ad status",link:targets[0]?.link};
+        clone:!!p.type?.startsWith("clone_"),liveStatus,liveError:require("./targets").needsSetup(p)?"Audience and cap not set":liveStatus?null:"Refresh ad status",link:targets[0]?.link};
     });
     res.json({ launched, actuatorLive: meta.live() });
   } catch (err) {
@@ -2096,6 +2096,8 @@ async function setLaunchedStatus(id, status, res) {
   if (launch.package.account && launch.package.account !== config.account(launch.channel))
     return res.status(409).json({error:"Switch back to the account used for this launch"});
   if (launch.channel==="reddit" || !["pushed","unknown"].includes(launch.status)) return res.status(409).json({error:"No live ads"});
+  if (status==="ACTIVE" && require("./targets").needsSetup(launch.package))
+    return res.status(409).json({error:"Audience and cap not set. Finish the copy first."});
   const targets=launches.ads(launch);
   const group=["clone_adset","clone_adgroup"].includes(launch.package.type);
   if (!targets.length && !group) return res.status(409).json({error:"No known ad id"});

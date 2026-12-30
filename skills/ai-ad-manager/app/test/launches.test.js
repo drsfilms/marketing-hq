@@ -268,8 +268,10 @@ test("Approval and delivery",async t=>{
     assert.ok(next.launch.package.results.every(r=>r.state==="not_sent" && !r.dryRun));
   });
   await t.test("Copy review keeps missing clone targets and repairs only those ads",async t=>{
-    const l=await stage({type:"clone_adset",sourceTargeting:{},sourceAdSetId:"1",adIds:["31","32"]});
-    t.mock.method(api,"duplicateAdSet",async()=>{
+    const l=await stage({type:"clone_adset",sourceTargeting:{},sourceAdSetId:"1",newName:"Copy",includeAudiences:[{id:"8"}],adIds:["31","32"]});
+    t.mock.method(api,"duplicateAdSet",async()=>({adId:"40"}));
+    t.mock.method(meta,"post",async edge=>{assert.equal(edge,"40");return {success:true};});
+    t.mock.method(api,"copyAdsIntoAdSet",async()=>{
       await actions.track({targetId:"31"},()=>actions.send("meta","act_11","manual","31/copies",{},async()=>{
         throw Object.assign(Error("Lost"),{sent:null});
       })).catch(e=>assert.equal(e.sent,null));
@@ -290,8 +292,10 @@ test("Approval and delivery",async t=>{
     assert.deepEqual(require("../src/launches").ads(out.launch).map(a=>a.adId),["41","42"]);
   });
   await t.test("Meta clone controls include its new ad set and clone copy cannot be revised",async t=>{
-    t.mock.method(api,"duplicateAdSet",async()=>({adId:"42",adSetId:"42",createdAdIds:["43"],copies:[{sourceAdId:"21",adId:"43"}],dryRun:false}));
-    const p=await stage({type:"clone_adset",sourceTargeting:{},sourceAdSetId:"1",adIds:["21"]});
+    t.mock.method(api,"duplicateAdSet",async()=>({adId:"42",adSetId:"42"}));
+    t.mock.method(meta,"post",async edge=>{assert.equal(edge,"42");return {success:true};});
+    t.mock.method(api,"copyAdsIntoAdSet",async()=>({createdAdIds:["43"],copies:[{sourceAdId:"21",adId:"43"}],dryRun:false}));
+    const p=await stage({type:"clone_adset",sourceTargeting:{},sourceAdSetId:"1",newName:"Copy",includeAudiences:[{id:"8"}],adIds:["21"]});
     const {launch}=await approve(p);
     assert.equal(launch.ad_set_id,"42");
     const calls=[];
@@ -421,11 +425,149 @@ test("Approval and delivery",async t=>{
       await actions.review(a.id,{status:"failed"},"tester");
     }
   });
+
+  await t.test("Launch settlement by target and send outcome",async t=>{
+    const clone=()=>stage({type:"clone_adset",sourceTargeting:{},sourceAdSetId:"1",newName:"Copy",
+      includeAudiences:[{id:"8"}],dailySpendCap:5000,adIds:["31"]});
+    const get=id=>({id,name:"Same",account_id:"11",targeting:{}});
+    t.mock.method(meta,"get",async id=>get(id));
+    for (const lost of ["1/copies","42","refused"]) await t.test("Finish a copy after "+lost,async t=>{
+      const calls=[];
+      let repair=false;
+      t.mock.method(meta,"post",async (edge,body)=>{
+        calls.push([edge,body]);
+        if(!repair && (edge===lost || edge==="42" && lost==="refused"))
+          throw Object.assign(Error("Interrupted"),{sent:lost==="refused"?false:null});
+        if(repair && lost==="refused" && edge==="42")
+          throw Object.assign(Error("Lost setup during repair"),{sent:null});
+        if(edge==="1/copies") return {copied_adset_id:"42"};
+        if(edge==="42") return {success:true};
+        return {copied_ad_id:"43"};
+      });
+      const l=await clone();
+      assert.equal(l.package.results.find(r=>r.target==="setup").state,"not_sent");
+      await approve(l,lost==="refused"?200:502);
+      if(lost!=="refused") await review(l,{status:lost==="42"?"failed":"applied",adId:"42"});
+      const partial=await db.getLaunch(l.id);
+      assert.equal(partial.external_id,"42");
+      assert.match(partial.error,/Audience and cap not set/);
+      assert.deepEqual(partial.package.results.map(r=>r.state),["ok",lost==="1/copies"?"not_sent":"failed","not_sent"]);
+      await post(path(l)+"/resume",{},409);
+      for(const [edge,body] of [["31/copies",{adset_id:"42"}],["act_11/ads",{adset_id:"42",status:"ACTIVE"}],["42",{status:"ACTIVE"}]])
+        await assert.rejects(actions.send("meta","act_11","manual",edge,body,async()=>({})),/Audience and cap/);
+      calls.length=0;
+      repair=true;
+      if(lost==="refused"){
+        const interrupted=await post(path(l)+"/copy-missing-ads",{},502);
+        assert.equal(interrupted.launch.status,"unknown");
+        await post(path(l)+"/copy-missing-ads",{},409);
+        assert.deepEqual(calls.map(c=>c[0]),["42"]);
+        await review(l,{status:"applied"});
+      }
+      const out=await post(path(l)+"/copy-missing-ads",{});
+      assert.deepEqual(calls.map(c=>c[0]),["42","31/copies"]);
+      assert.deepEqual(calls[0][1],l.package.setupPatch);
+      assert.equal(calls[0][1].targeting.targeting_automation.advantage_audience,0);
+      assert.equal(calls[0][1].daily_spend_cap,5000);
+      assert.ok(out.launch.package.results.every(r=>r.state==="ok"));
+    });
+    await t.test("A retry holds targets across branches until rejection or failure",async()=>{
+      const root=await stage({targets:three});
+      await post(path(root)+"/reject",{});
+      const first=await db.createRetry(root.id,{targets:[three[0]]});
+      const second=(await post(path(root)+"/retry",{},201)).launch;
+      assert.deepEqual(second.package.targets,three.slice(1));
+      await post(path(root)+"/retry",{},409);
+      await post(path(first)+"/reject",{});
+      const race=await Promise.allSettled([db.createRetry(root.id),db.createRetry(first.id)]);
+      for(const r of race) if(r.status==="rejected") assert.match(r.reason.message,/already running/);
+      const winners=race.map(r=>r.value).filter(Boolean);
+      assert.equal(winners.length,1);
+      const child=winners[0];
+      assert.deepEqual(child.package.targets,[three[0]]);
+      await db.transition(child.id,["pending_approval"],"failed");
+      const next=await db.createRetry(first.id);
+      const results=next.package.results;
+      for (const [status,state] of [["pushing","not_sent"],["unknown","unknown"],["pushed","ok"]]) {
+        results[0].state=state;
+        const current=await db.getLaunch(next.id);
+        await db.transition(next.id,[current.status],status,{hash:current.hash,results});
+        assert.equal(await db.createRetry(root.id),null);
+        const card=(await db.listLaunches()).find(l=>l.id===root.id);
+        assert.equal(card.covered["1"],next.id);
+      }
+    });
+    await t.test("One matching destination ad can fill only one missing target",async t=>{
+      t.mock.method(meta,"all",async()=>[get("45"),get("44")]);
+      t.mock.method(meta,"post",async edge=>({copied_ad_id:"new-"+edge}));
+      const out=await api.copyMissingAds(["31","32"],"42",{heldIds:["44"]});
+      assert.deepEqual(out.copies.map(a=>a.adId),["45","new-32/copies"]);
+    });
+    const keywords=()=>db.createLaunch({channel:"google",adSetId:"1",package:{
+      type:"clone_adgroup",snapshot:{ads:[],keywords:[{text:"term"}]}}});
+    const reddit=method=>()=>db.createLaunch({channel:"reddit",adSetId:"t2_test",package:{method,channel:"reddit"}});
+    const pause=async()=>{
+      const parent=await stage({});
+      await db.transition(parent.id,["pending_approval"],"pushed",{results:[{...parent.package.results[0],state:"ok",adId:"123"}]});
+      return db.createRevision(parent.id,{});
+    };
+    const cases=[
+      [clone,"container","1/copies","42"],
+      [clone,"setup","42"],
+      [clone,"setup","99"],
+      [stage,"1","act_11/ads","900"],
+      [keywords,"keywords","adGroupCriteria:mutate"],
+      [reddit("POST"),"t2_test","/ad_accounts/t2_test/ads","t2_new"],
+      [reddit("PATCH"),"t2_test","/ads/123"],
+      [reddit("DELETE"),"t2_test","/ads/123"],
+      [pause,"pause:1","123"],
+    ];
+    for(const [build,target,edge,id] of cases) {
+      for(const phase of ["before","applied","failed","lost-applied","lost-failed"]) {
+        await t.test(target+" "+edge+" "+phase,async t=>{
+          const l=await build(),results=l.package.results;
+          t.after(async()=>{await pool.query("UPDATE ad_actions SET status='failed' WHERE launch_id=$1 AND status IN ('sending','unknown')",[l.id]);});
+          const isPause=target.startsWith("pause:");
+          const pauses=[];
+          t.mock.method(api,"setAdStatus",async id=>{pauses.push(id);return {};});
+          if(isPause || ["setup","keywords"].includes(target)) Object.assign(results[0],{state:"ok",adId:"42"});
+          await db.transition(l.id,["pending_approval"],"pushing",{hash:l.hash,results});
+          const lost=phase.startsWith("lost");
+          if(phase!=="before") await pool.query(`INSERT INTO ad_actions(source,account,scope,path,payload,status,result,launch_id,target_id)
+            VALUES ($1,$2,'manual',$3,$4,$5,$6,$7,$8)`,[l.channel,l.package.account,edge,
+              target==="setup"?l.package.setupPatch:{method:l.package.method},lost?"sending":phase,lost?{}:{id},l.id,target]);
+          if(target==="container" && phase==="applied")
+            await assert.rejects(actions.send("meta","act_11","manual","42",{status:"ACTIVE"},async()=>({})),/Audience and cap/);
+          await actions.recover();
+          if(lost) {
+            const a=(await actions.outstanding()).find(a=>a.launch_id===l.id && a.status==="unknown");
+            assert.equal(a.requiresId,!!id);
+            await actions.review(a.id,{status:phase.slice(5),adId:id},"tester");
+          }
+          await actions.recover();
+          const done=await db.getLaunch(l.id);
+          const ok=phase.endsWith("applied") && !(target==="setup" && edge==="99");
+          if(isPause){
+            assert.deepEqual(pauses,phase==="before"?["123"]:[]);
+            assert.equal((await db.getLaunch(l.parent_id)).status,ok||phase==="before"?"superseded":"pushed");
+            if(phase.endsWith("failed")) assert.match(done.error,/Old ad 123/);
+          } else {
+            const r=done.package.results.find(r=>r.target===target);
+            const before=["setup","keywords"].includes(target)?"not_sent":"unknown";
+            assert.equal(r.state,phase==="before"?before:ok?"ok":"failed");
+            if(ok) assert.equal(r.adId,id||null);
+            if(target==="setup" && !ok) await post(path(l)+"/resume",{},409);
+            if(phase==="before" && before==="unknown") await review(l,{status:"failed"});
+          }
+        });
+      }
+    }
+  });
 });
 
 test("Unsaved fields block approval. Setup uses existing page elements",async()=>{
   const page=fs.readFileSync("public/index.html","utf8");
-  const code=page.slice(page.indexOf("  async function act(id"),page.indexOf("  // Retry only the ads"));
+  const code=page.slice(page.indexOf("  async function act(id"),page.indexOf("  async function copyMissing("));
   let warning;
   await vm.runInNewContext(code+";act(1,'approve')",{document:{querySelector:()=>({dataset:{hash:"x",saved:"{}"}})},
     fields:()=>({headline:"changed"}),alert:s=>warning=s});
@@ -435,7 +577,7 @@ test("Unsaved fields block approval. Setup uses existing page elements",async()=
 
 test("The approval message shows the created ids and status",async()=>{
   const page=fs.readFileSync("public/index.html","utf8");
-  const code=page.slice(page.indexOf("  async function act(id"),page.indexOf("  // Retry only the ads"));
+  const code=page.slice(page.indexOf("  async function act(id"),page.indexOf("  async function copyMissing("));
   for (const paused of [true,false]) {
     const messages=[];
     await vm.runInNewContext(code+";act(1,'approve')",{

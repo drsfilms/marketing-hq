@@ -64,7 +64,7 @@ days at the next sync. Account settings shows the first covered day, including d
 The app reads ad reports in periods of up to 14 days. Subsequent syncs read 14 days of
 impression share and 30 days of reports that include conversions. HubSpot gets a full read daily and a 15-minute overlap on incremental reads.
 Each ad report period runs in a transaction. Every Meta period includes archived campaigns and ads.
-A missing object keeps its history. An omitted day drops out only if the same period includes the object
+If every row for a Meta ad disappears from the answer, the app deliberately keeps its imported days. An omitted day drops out only if the same period includes the object
 and all object lists succeeded in that sync. Current objects keep a history of changes to watched settings.
 An error marks that report stale while the rest continue. A day follows the ad account's time zone. Year-to-date and
 longer ranges start at the first covered day if it falls inside the range. Spend, deals and revenue use that same
@@ -94,8 +94,14 @@ checks file hashes and reuses a Meta video id only for the same key. Google clon
 pins and keyword status. Pause and Resume also control a cloned group or ad set.
 
 Reject only a pending launch. Delete only an unsent one. Retry creates a new approval card for failed or unsent targets.
-It works after a rejection, failure, dry run or partial push. Resolve every unknown first. For an existing cloned
-group or ad set, **Copy missing ads** fills the gaps in place. Stage a new clone to change its copy.
+It works after a rejection, failure, dry run or partial push. Resolve every unknown first. History names the retry
+that covers each target. Pending, in-progress and successful retries keep their targets, even across later retries.
+A rejected or failed retry frees them.
+
+For an existing cloned group or ad set, **Finish the copy** fills the gaps in place. Meta creates a paused ad
+set first. The app saves the approved name, audiences, audience expansion setting and spend limits together.
+Until Meta applies those settings, the app blocks copying ads into the set and resuming it. Finish the copy
+applies any missing settings first. Stage a new clone to change its copy.
 
 Each target starts as `not_sent` and can become `ok`, `failed` or `unknown`. Approval shows the ids and whether
 the ads started live or paused. A revision pauses each old ad after its replacement succeeds. This also applies
@@ -121,7 +127,8 @@ landing pages, headlines, descriptions and total daily budget cap before enablin
 The app blocks writes when required reports are missing, failed or older than 12 hours. It records the action before
 sending. A lost answer blocks more writes to the account. Check the platform, including the object id, status and time.
 In Account settings mark the action applied or failed only after confirming the result. Enter the confirmed id
-when an ad or copy was created. Confirming an upload or creative leaves the target failed and ready to retry.
+when an ad or copy was created. For Reddit, only POST needs an id. Google keyword batches and Meta setup
+need no id. Confirming an upload or creative leaves the target failed and ready to retry.
 Reviewing a revision can pause old ads. An interrupted launch or core negative without an open action has its own
 review in Settings. Unsent negatives go back to pending.
 The next sync, status check or send marks an interrupted send unknown once its lease is free. Jobs have no automatic retries. `/health` shows the locks and

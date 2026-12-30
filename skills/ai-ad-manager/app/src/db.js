@@ -1,7 +1,7 @@
 "use strict";
 
 // Data access for the launch queue + audit trail (schema in src/migrate.js).
-const { pool } = require("./database");
+const { pool, exclusive, ownedTransaction } = require("./database");
 const delivery = require("./targets");
 const { badStorageKey } = require("./guards");
 const enabled = () => true;
@@ -18,25 +18,36 @@ function metaTags(pkg,id) {
   }));
 }
 
-async function createLaunch({channel,adSetId,package:input,parentId=null,retryOf=null}) {
+async function createLaunch(input) {
+  return insertLaunch(await prepareLaunch(input),pool);
+}
+
+async function prepareLaunch({channel,adSetId,package:input,parentId=null,retryOf=null}) {
   const config = require("./config_store");
   const pkg = {...input,account:input.account || config.account(channel)};
   if (pkg.account !== config.account(channel)) throw Error("Switch back to the original account");
   delete pkg.results;
+  if (!retryOf) delete pkg.retryRoot;
   if (channel==="meta") {
     await require("./storage").stage(pkg);
     pkg.currency = config.currency(channel);
-    if (!pkg.type) pkg.urlTags=metaTags(pkg,adSetId);
-    if (pkg.type==="clone_adset") require("./meta").spendPatch(pkg);
-    if (pkg.type==="clone_adset" && !pkg.sourceTargeting)
-      pkg.sourceTargeting=await require("./meta").rawTargeting(pkg.sourceAdSetId);
+    if (pkg.type==="clone_adset") {
+      const meta=require("./meta");
+      pkg.sourceTargeting ??= await meta.rawTargeting(pkg.sourceAdSetId);
+      pkg.setupPatch=meta.setupPatch(pkg);
+    }
   }
   if (channel==="google" && !pkg.type)
     pkg.utm=await require("./google").tracking(pkg);
   if (channel==="google" && pkg.type?.startsWith("clone_") && !pkg.snapshot)
     pkg.snapshot = await require("./google").snapshot(pkg);
+  return {channel,adSetId,pkg,parentId,retryOf};
+}
+
+async function insertLaunch({channel,adSetId,pkg,parentId,retryOf},db) {
+  if (channel==="meta" && !pkg.type) pkg.urlTags=metaTags(pkg,adSetId);
   pkg.results=delivery.initial(pkg,adSetId);
-  const {rows} = await pool.query(`INSERT INTO launches(channel,status,ad_set_id,package,parent_id,retry_of)
+  const {rows} = await db.query(`INSERT INTO launches(channel,status,ad_set_id,package,parent_id,retry_of)
     VALUES ($1,'pending_approval',$2,$3,$4,$5) RETURNING ${launchColumns}`,
     [channel,adSetId,pkg,parentId,retryOf]);
   return rows[0];
@@ -45,9 +56,27 @@ async function createLaunch({channel,adSetId,package:input,parentId=null,retryOf
 const unsent = `status IN ('pending_approval','rejected','approved','failed','draft') AND external_id IS NULL
   AND NOT EXISTS (SELECT FROM ad_actions WHERE launch_id=launches.id)`;
 
+// A retry of a retry and a second click on the original share one family.
+const root = l => String(l.package.retryRoot || l.id);
+async function coverage(launches,db) {
+  const roots=[...new Set(launches.map(root))];
+  const {rows}=await db.query(`SELECT id,package->>'retryRoot' AS root,r->>'target' AS target
+    FROM launches CROSS JOIN LATERAL jsonb_array_elements(package->'results') r
+    WHERE retry_of IS NOT NULL AND package->>'retryRoot'=ANY($1::text[])
+      AND (status IN ('pending_approval','pushing','unknown') OR r->>'state'='ok'
+        OR (package->>'type' IN ('clone_adset','clone_adgroup') AND external_id IS NOT NULL))`,[roots]);
+  for (const l of launches) {
+    const missing=delivery.missing(l);
+    l.covered=Object.fromEntries(rows.filter(r=>r.root===root(l) && r.id!==l.id &&
+      missing.some(t=>t.target===r.target)).map(r=>[r.target,r.id]));
+  }
+}
+
 async function listLaunches(status) {
-  return (await pool.query(`SELECT ${launchColumns}, (${unsent}) AS can_delete FROM launches
+  const launches=(await pool.query(`SELECT ${launchColumns}, (${unsent}) AS can_delete FROM launches
     WHERE ($1::text IS NULL OR status=$1) ORDER BY created_at DESC LIMIT 100`,[status||null])).rows;
+  await coverage(launches,pool);
+  return launches;
 }
 
 async function getLaunch(id,db=pool) {
@@ -126,13 +155,23 @@ async function createRetry(sourceId,{targets,patch}={}) {
     if (remaining.length!==ids.size) return null;
   }
   if (!remaining.length) return null;
-  const pkg = {...src.package,...patch,retryOf:Number(sourceId)};
+  const pkg = {...src.package,...patch,retryOf:Number(sourceId),retryRoot:root(src)};
   delete pkg.videoCheck;
   if (pkg.metaVideos) pkg.metaVideos = Object.fromEntries(Object.entries(pkg.metaVideos)
     .filter(([size,v])=>v?.key && v.key===pkg.videoKeys?.[size] && v.state!=="error"));
-  delivery.restrict(pkg,remaining);
-  return createLaunch({channel:src.channel,adSetId:remaining[0].adSetId || src.ad_set_id,
+  // Read media and tracking before opening a database transaction.
+  const retry=await prepareLaunch({channel:src.channel,adSetId:remaining[0].adSetId || src.ad_set_id,
     package:pkg,parentId:src.parent_id,retryOf:sourceId});
+  return exclusive("retry-"+root(src),()=>ownedTransaction(async tx=>{
+    const current=await getLaunch(sourceId,tx);
+    if (!current || current.hash!==src.hash || current.status!==src.status) return null;
+    await coverage([current],tx);
+    const free=remaining.filter(r=>!current.covered[r.target]);
+    if (!free.length || (delivery.group(pkg) && free.length!==remaining.length)) return null;
+    delivery.restrict(retry.pkg,free);
+    retry.adSetId=free[0].adSetId || src.ad_set_id;
+    return insertLaunch(retry,tx);
+  }));
 }
 
 // --- Creative library --------------------------------------------------------
