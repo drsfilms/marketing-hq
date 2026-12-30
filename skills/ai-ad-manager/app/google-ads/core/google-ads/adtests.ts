@@ -1,7 +1,8 @@
+import {snapshot} from "./client";
 import type { AdsClient } from "./client";
 import type { ClientConfig } from "./types";
 import { campaignId, testingActions } from "./types";
-import { quoteNumericId } from "./warehouse";
+import { quoteNumericId } from "./reports";
 
 // Landing-page and ad-copy tests per ad group. Each Testers ad group launches with 3 RSAs:
 //   A = proven page + angle 1, B = challenger page + angle 1, C = proven page + angle 2
@@ -53,10 +54,10 @@ type Row = {
   };
 };
 
-const isoDaysAgo = (days: number) => new Date(Date.now() - days * 86_400_000).toISOString().slice(0, 10);
+const isoDaysAgo = snapshot.isoDaysAgo;
 
 export async function getAdTests(
-  ads: Pick<AdsClient, "search">,
+  ads: Pick<AdsClient, "search" | "report">,
   client: ClientConfig,
   campaign: "testing" | "winners",
   lookbackDays = client.ad_tests.lookback_days,
@@ -66,12 +67,12 @@ export async function getAdTests(
   const key = quoteNumericId(id, "campaign id");
   const range = `segments.date BETWEEN '${isoDaysAgo(lookbackDays)}' AND '${isoDaysAgo(0)}'`;
   const [structure, metrics, actions] = await Promise.all([
-    ads.search<Row>(`SELECT ad_group.id, ad_group.name, ad_group.status, ad_group_ad.ad.id, ad_group_ad.status,
+    ads.report ? ads.report<Row>("ads",{ids:[key],start:isoDaysAgo(lookbackDays),end:isoDaysAgo(0)}) : ads.search<Row>(`SELECT ad_group.id, ad_group.name, ad_group.status, ad_group_ad.ad.id, ad_group_ad.status,
         ad_group_ad.ad.final_urls, ad_group_ad.ad.responsive_search_ad.headlines, ad_group_ad.ad.responsive_search_ad.descriptions
       FROM ad_group_ad WHERE campaign.id = ${key} AND ad_group_ad.status != 'REMOVED' AND ad_group.status != 'REMOVED'`),
-    ads.search<Row>(`SELECT ad_group_ad.ad.id, metrics.impressions, metrics.clicks, metrics.cost_micros, metrics.conversions
+    ads.report ? ads.report<Row>("adDays",{ids:[key],start:isoDaysAgo(lookbackDays),end:isoDaysAgo(0)}) : ads.search<Row>(`SELECT ad_group_ad.ad.id, metrics.impressions, metrics.clicks, metrics.cost_micros, metrics.conversions
       FROM ad_group_ad WHERE campaign.id = ${key} AND ad_group_ad.status != 'REMOVED' AND ${range}`),
-    ads.search<Row>(`SELECT ad_group_ad.ad.id, segments.conversion_action_name, metrics.all_conversions
+    ads.report ? ads.report<Row>("adConversions",{ids:[key],start:isoDaysAgo(lookbackDays),end:isoDaysAgo(0)}) : ads.search<Row>(`SELECT ad_group_ad.ad.id, segments.conversion_action_name, metrics.all_conversions
       FROM ad_group_ad WHERE campaign.id = ${key} AND ad_group_ad.status != 'REMOVED' AND ${range} AND metrics.all_conversions > 0`),
   ]);
   const fallbackName = client.signals.fallback_action.toLowerCase();

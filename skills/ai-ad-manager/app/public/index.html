@@ -7,7 +7,7 @@
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4/dist/chart.umd.min.js"></script>
   <style>
     :root {
-      /* Graphed registry house style (tam-map, enrichment-tables): zinc neutrals, orange #ff7700, ink #131316. */
+      /*  registry house style (tam-map, enrichment-tables): zinc neutrals, orange #ff7700, ink #131316. */
       color-scheme: light;
       --ink:#131316; --paper:#f4f4f5; --card:#ffffff; --accent:#ff7700; --accent-hover:#ff9933; --accent-soft:#fff4ea;
       --line:#e4e4e7; --muted:#71717a; --sidebar:#fafafa; --sidebar-ink:#3f3f46; --ring:rgba(255,119,0,.35);
@@ -405,7 +405,7 @@
 <body>
   <div class="app">
     <aside>
-      <div class="brand"><span class="logo"><svg class="i" viewBox="0 0 24 24"><path d="m3 11 18-5v12L3 14v-3z"/><path d="M11.6 16.8a3 3 0 1 1-5.8-1.6"/></svg></span><span><b>AI Ad Manager</b><small>Graphed warehouse</small></span></div>
+      <div class="brand"><span class="logo"><svg class="i" viewBox="0 0 24 24"><path d="m3 11 18-5v12L3 14v-3z"/><path d="M11.6 16.8a3 3 0 1 1-5.8-1.6"/></svg></span><span><b>AI Ad Manager</b><small> synced reports</small></span></div>
       <nav id="nav">
         <div class="sec">Channels</div>
         <a href="#meta"      data-view="meta"><svg class="i" viewBox="0 0 24 24"><rect x="3" y="12" width="4" height="9" rx="1"/><rect x="10" y="7" width="4" height="14" rx="1"/><rect x="17" y="3" width="4" height="18" rx="1"/></svg> Meta Ads</a>
@@ -420,6 +420,7 @@
         <a href="#pauser"    data-view="pauser"><svg class="i" viewBox="0 0 24 24"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg> Pause engine</a>
         <a href="#gagent"    data-view="gagent"><svg class="i" viewBox="0 0 24 24"><path d="M12 8V4H8"/><rect x="4" y="8" width="16" height="12" rx="2"/><path d="M2 14h2M20 14h2M15 13v2M9 13v2"/></svg> Google Ads agent</a>
         <div class="sec">Settings</div>
+        <a href="/settings.html">Account settings</a>
         <a href="#connections" data-view="connections"><svg class="i" viewBox="0 0 24 24"><path d="M9 17H7A5 5 0 0 1 7 7h2"/><path d="M15 7h2a5 5 0 1 1 0 10h-2"/><path d="M8 12h8"/></svg> Connections</a>
       </nav>
       <div class="spacer"></div>
@@ -453,7 +454,7 @@
 
         <div class="card">
           <h2>Pipeline &amp; revenue <span class="pill">HubSpot</span></h2>
-          <p class="cardsub"><span id="roiBasis">Attribution by the HubSpot source fields set in <code>clients/sources.json</code>.</span> Pipeline by create date · qualified by qualified date · revenue &amp; win rate by close date.</p>
+          <p class="cardsub"><span id="roiBasis">Attribution by the HubSpot source fields set in <code>Settings</code>.</span> Pipeline by create date · qualified by qualified date · revenue &amp; win rate by close date.</p>
           <section class="tiles" id="roiTiles"></section>
         </div>
 
@@ -483,14 +484,14 @@
       <section id="connectionsView" hidden>
         <div class="head">
           <div><h1>Connections</h1>
-            <div class="sub">Sign in to Meta Ads and Google Ads once on graphed.com. Graphed keeps the login; this app keeps only which connection and ad account to use. Reports keep reading the warehouse.</div></div>
+            <div class="sub">Check access with a read, then choose an account. Store keys on the Worker.</div></div>
           <button class="btn" onclick="loadConnections(true)">Refresh</button>
         </div>
         <div id="cnError" class="err" hidden></div>
         <div class="cn-grid" id="cnCards"></div>
         <div class="card">
           <h2>Writes stay off until you turn them on</h2>
-          <p class="cardsub">Connecting lets the app read live state and makes writes possible. Nothing changes in an ad account until the locks are on: <code>ACTUATOR_LIVE</code> and <code>PAUSER_LIVE</code> for Meta, <code>writes.enabled</code> and <code>apply_enabled</code> for Google Ads (README → Turning on writes).</p>
+          <p class="cardsub">Check the switches in Settings before approving a change.</p>
           <div id="cnLocks" class="muted" style="font-size:13px">Checking…</div>
         </div>
       </section>
@@ -499,8 +500,8 @@
       <section id="cloneView" hidden>
         <div class="head">
           <div><h1>Clone Meta ad set <span id="clMode" class="mode">—</span></h1>
-            <div class="sub">Duplicate a proven ad set, swap the audience, pick which ads come along. Lands <strong>PAUSED</strong> for review — always. Reads live from Meta — ad sets you build in Ads Manager appear here.</div></div>
-          <button class="btn" onclick="loadClone()" title="Re-read ad sets + audiences live from Meta">↻ Refresh</button>
+            <div class="sub">Duplicate a proven ad set, swap the audience, pick which ads come along. Lands <strong>PAUSED</strong> for review — always. Uses synced Meta data — ad sets you build in Ads Manager appear here.</div></div>
+          <button class="btn" onclick="loadClone()" title="Refresh ad sets and audiences">↻ Refresh</button>
         </div>
         <div id="clError" class="err" hidden></div>
 
@@ -531,7 +532,7 @@
               <div class="picklist" id="clInclude">Loading audiences…</div>
 
               <label style="margin-top:14px">Exclusion audiences</label>
-              <p class="hint">Your standing exclusion audiences (clients/sources.json) are pre-checked.</p>
+              <p class="hint">Your standing exclusion audiences (Settings) are pre-checked.</p>
               <div class="picklist" id="clExclude"></div>
             </div>
           </div>
@@ -556,7 +557,7 @@
         <div class="head">
           <div><h1>Clone Google Ads <span id="gclMode" class="mode">—</span></h1>
             <div class="sub">Google has no copy API — this reads the source and re-creates it. Clone a single ad, or a whole ad group with its ads + keywords, into wherever you pick. Lands <strong>PAUSED</strong> for review — always. Reads live from Google — campaigns you build there appear here.</div></div>
-          <button class="btn" onclick="loadGClone()" title="Re-read campaigns live from Google Ads">↻ Refresh</button>
+          <button class="btn" onclick="loadGClone()" title="Refresh synced campaigns">↻ Refresh</button>
         </div>
         <div id="gclError" class="err" hidden></div>
 
@@ -636,11 +637,11 @@
         <div id="apCards"></div>
 
         <div class="card">
-          <h2>Launched ads <span class="pill">live</span></h2>
-          <p class="cardsub">Ads pushed live across Meta &amp; Google. A creative launched into several ad sets shows as one row — <b>Pause all / Resume all</b> flips every ad set at once (per-ad-set status is listed under the target). <b>Edit copy</b> creates a new version and pauses this one when approved — ad text can't be edited in place on either platform.</p>
+          <h2>Launched ads <button class="btn" onclick="refreshLaunched()">Refresh status</button></h2>
+          <p class="cardsub">Status comes from the last ad sync. Refresh before making changes. A creative launched into several ad sets shows as one row — <b>Pause all / Resume all</b> flips every ad set at once (per-ad-set status is listed under the target). <b>Edit copy</b> creates a new version and pauses this one when approved — ad text can't be edited in place on either platform.</p>
           <div id="launchedEmpty" class="muted" style="font-size:13px;">No launched ads yet.</div>
           <div class="tblwrap"><table id="launchedTable" hidden>
-            <thead><tr><th>#</th><th class="l">Channel</th><th class="l">Ad name</th><th class="l">Target</th><th class="l">Live status</th><th class="l">Ad id</th><th>Actions</th></tr></thead>
+            <thead><tr><th>#</th><th class="l">Channel</th><th class="l">Ad name</th><th class="l">Target</th><th class="l">Synced status</th><th class="l">Ad id</th><th>Actions</th></tr></thead>
             <tbody id="launchedRows"></tbody>
           </table></div>
           <div id="reviseBox"></div>
@@ -696,7 +697,7 @@
 
         <div class="card">
           <h2>Protected by guardrails <span class="pill" id="pzSparedPill">—</span></h2>
-          <p class="cardsub">The guardrails that stop this engine being harmful. <b>Any ad with a conversion is untouchable</b> — CTR does not predict conversion, and a low-CTR ad can be the account's best converter. Also protected: ads inside the new-ad grace window, the last ad in an ad set, and every ad in a non-delivering ad set.</p>
+          <p class="cardsub">The guardrails that stop this engine being harmful. <b>Any ad with a conversion is untouchable</b> — CTR does not predict conversion, and a low-CTR ad can be the account's best converter. The engine also keeps ads whose creation date is missing or earlier than the first synced day.</p>
           <div class="tblwrap"><table id="pzSparedTable">
             <thead><tr><th class="l">Ad</th><th class="l">Ad set</th><th class="l">Guardrail</th><th class="l">Why it was kept</th></tr></thead>
             <tbody id="pzSparedRows"></tbody>
@@ -714,11 +715,11 @@
         </div>
       </section>
 
-      <!-- GOOGLE ADS AGENT VIEW (Graphed google-ads plugin: daily Testers → Winners loop) -->
+      <!-- GOOGLE ADS AGENT VIEW ( google-ads plugin: daily Testers → Winners loop) -->
       <section id="gagentView" hidden>
         <div class="head">
           <div><h1>Google Ads agent <span id="gaMode" class="mode">—</span></h1>
-            <div class="sub">Only the two automated campaigns: <b id="gaTestName">Testers</b> tests phrase keywords, and a search term that earns a goal conversion under the CPA bar moves to <b id="gaWinName">Graphed - Winners</b> as its own exact-match keyword. The agent runs daily at 8am ET and never writes to any other campaign.</div></div>
+            <div class="sub">Only the two automated campaigns: <b id="gaTestName">Testers</b> tests phrase keywords, and a search term that earns a goal conversion under the CPA bar moves to <b id="gaWinName"> - Winners</b> as its own exact-match keyword. The agent runs daily at 8am ET and never writes to any other campaign.</div></div>
           <div class="ranges" id="gaTabs">
             <button data-tab="overview" aria-pressed="true">Overview</button>
             <button data-tab="changes" aria-pressed="false">Changes <span id="gaPendingCount"></span></button>
@@ -738,7 +739,7 @@
               <button data-range="30" aria-pressed="true">30 days</button>
               <button data-range="90">90 days</button>
             </div>
-            <div class="muted" style="font-size:12px" id="gaAsOf">Loading live from Google Ads…</div>
+            <div class="muted" style="font-size:12px" id="gaAsOf">Loading Google Ads reports…</div>
           </div>
 
           <div class="card" id="gaToday" style="margin-top:14px"></div>
@@ -787,7 +788,7 @@
           <div class="arow">
             <div class="card acol" style="flex:1.6">
               <h2>Daily spend &amp; clicks</h2>
-              <p class="cardsub">Testers and Winners only, live from Google Ads. Today is a partial day.</p>
+              <p class="cardsub">Testers and Winners only, from synced Google Ads reports. Today is a partial day.</p>
               <canvas id="gaChart" height="130"></canvas>
             </div>
             <div class="card acol">
@@ -801,12 +802,12 @@
         <div id="gaRules" hidden>
           <div class="card">
             <h2>Rules the agent runs by</h2>
-            <p class="cardsub">From <code>clients/google-ads/client.config.json</code>. Changing a number here is a config change + deploy, never a prompt.</p>
+            <p class="cardsub">Edit thresholds in Account settings.</p>
             <div id="gaRuleGrid" class="meta-grid"></div>
           </div>
           <div class="card">
             <h2>Serving health</h2>
-            <p class="cardsub">Recent impressions vs the 7-day baseline (warehouse). If both campaigns drop, the agent writes nothing and flags it.</p>
+            <p class="cardsub">Recent impressions vs the 7-day baseline (synced reports). If both campaigns drop, the agent writes nothing and flags it.</p>
             <div id="gaHealth"></div>
           </div>
           <div class="card">
@@ -822,7 +823,7 @@
         <div id="gaSetup" hidden>
           <div class="card">
             <h2>Before live management <span class="pill" id="gaSetupPill">—</span></h2>
-            <p class="cardsub">Checked live against the Google Ads account every time this tab opens. Live writes stay off until every row passes.</p>
+            <p class="cardsub">Check the live account and review each issue before enabling writes.</p>
             <div class="tblwrap"><table>
               <thead><tr><th class="l" style="width:26px"></th><th class="l">Check</th><th class="l">Found</th><th class="l">What to do</th></tr></thead>
               <tbody id="gaSetupRows"></tbody>
@@ -841,7 +842,7 @@
         <div id="gaChanges" hidden>
           <div class="card">
             <h2>Changes</h2>
-            <p class="cardsub">Everything the agent changed in Testers and Winners. It makes these moves on its own; <b>budget increases</b> wait here for your approval. <b>Undo</b> reverses a change in Google Ads right away. The daily digest links here.</p>
+            <p class="cardsub">Everything the agent changed in Testers and Winners. Budget increases and removals of negatives added outside the app wait here for approval. <b>Undo</b> reverses a change in Google Ads right away. The daily digest links here.</p>
             <div id="gaChangeConfirm"></div>
             <div class="tblwrap"><table>
               <thead><tr><th class="l">When</th><th class="l">Change</th><th class="l">Why</th><th class="l">Status</th><th></th></tr></thead>
@@ -871,7 +872,7 @@
       <section id="libraryView" hidden>
         <div class="head">
           <div><h1>Creative library</h1>
-            <div class="sub">Every creative the creative generator produced. Review, make quick edits (ask Claude or click any text), and push to Meta (goes through the approval gate). Nothing here is live until you push it.</div></div>
+            <div class="sub">Every creative the creative generator produced. Review, make quick edits (ask for an edit or click any text), and push to Meta (goes through the approval gate). Nothing here is live until you push it.</div></div>
           <div class="ranges" id="libFilters">
             <button data-f="all" aria-pressed="true">All</button>
             <button data-f="stored">New</button>
@@ -953,6 +954,12 @@
   const int = n => (Math.round(Number(n)||0)).toLocaleString();
   const ratio = n => (Number(n)||0).toFixed(2);
   const esc = s => (s ?? "").toString().replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+  function safeUrl(value) {
+    try {
+      const u=new URL(value,location.origin);
+      return ["https:","http:"].includes(u.protocol) ? esc(u.href) : "#";
+    } catch { return "#"; }
+  }
   const fmt = (v,f) => f==="usd"?usd(v):f==="ratio"?ratio(v):f==="int"?int(v):(v??"—");
   const cssVar = k => getComputedStyle(document.body).getPropertyValue(k).trim();
 
@@ -963,7 +970,7 @@
   const GUARDRAILS = [
     "Advantage+ audience expansion OFF", "Dynamic creative OFF", "No end date",
     "Website + offline events ON", "Language: English", "Geo: US + CA",
-    "Conversion: the counted Meta conversion (clients/sources.json)",
+    "Conversion: the counted Meta conversion (Settings)",
   ];
 
   //// ---- routing ----
@@ -1024,22 +1031,10 @@
     } catch (e) { err.hidden=false; err.textContent = "Could not load data: " + e.message; }
   }
 
-  // The Graphed Meta source can stop syncing while still reporting "ready". The
-  // server only fills missing days from the Meta API when META_LIVE_FILL=true.
   function renderFreshness(f) {
     const box = document.getElementById("chFresh");
-    box.hidden = !(f && (f.stale || f.archiveMissing));
-    if (box.hidden) return;
-    if (!f.stale) {
-      box.textContent = "Older Meta history is unavailable (the archive source no longer answers), so this range starts later than asked.";
-      return;
-    }
-    const through = f.warehouseThrough || "never";
-    box.textContent = f.liveFrom
-      ? `Warehouse Meta sync is stale (last day ${through}). ${f.liveFrom} onward is pulled live from the Meta API. Reconnect the Meta source in Graphed to clear this.`
-      : f.liveFillEnabled
-        ? `Warehouse Meta sync is stale (last day ${through}) and the live Meta fill failed${f.liveError ? ": " + f.liveError : ""}. Numbers stop at ${through}.`
-        : `Warehouse Meta data runs through ${through}. Numbers stop there until the Graphed Meta source syncs (no Meta API fallback).`;
+    box.hidden = !f?.stale;
+    box.textContent = "Data is stale. Last day: " + (f?.through || "none") + ". Sync in Settings.";
   }
 
   function renderTiles(d) {
@@ -1092,7 +1087,7 @@
       const anyTouch = roi.mode === "any";
       document.getElementById("roiBasis").innerHTML = anyTouch
         ? `Any-touch attribution: <strong>${esc(roi.channelDetail)}</strong> in the source or first-source field (influenced, so not additive with other channels).`
-        : "First-touch attribution (the first-source field in clients/sources.json).";
+        : "First-touch attribution (the first-source field in Settings).";
       document.getElementById("dealsSub").textContent = anyTouch
         ? `Deals with ${roi.channelDetail} in any lead source (detail 1 or first detail 1). Includes deals created (create date), qualified (qualified date) or won/lost (close date) in the selected timeframe.`
         : "Deals whose first touch is this channel. Includes deals created (create date), qualified (qualified date) or won/lost (close date) in the selected timeframe.";
@@ -1119,7 +1114,7 @@
       if (!rows.length) { body.innerHTML = `<tr><td class="l" colspan="9">No deals sourced in this timeframe.</td></tr>`;
         document.getElementById("dealsFoot").textContent = ""; return; }
       body.innerHTML = rows.map(d => `<tr>
-        <td class="l"><a href="${esc(d.url)}" target="_blank" rel="noopener">${esc(d.name)||"(unnamed)"} ↗</a></td>
+        <td class="l">${d.url ? `<a href="${safeUrl(d.url)}" target="_blank" rel="noopener">${esc(d.name)||"(unnamed)"} ↗</a>` : esc(d.name)||"(unnamed)"}</td>
         <td>${usd(d.amount)}</td>
         <td class="l">${esc(d.stage)||"—"}</td>
         <td class="l">${esc(d.owner)||"—"}</td>
@@ -1197,7 +1192,7 @@
       const ads = d.ads || [];
       if (!ads.length) { adsBox.innerHTML = '<div class="foot">This ad set has no ads to copy.</div>'; return; }
       adsBox.innerHTML = ads.map(a => `<label class="adopt"><input type="checkbox" data-adid value="${esc(a.id)}" checked/>
-        ${a.thumbnail ? `<img src="${esc(a.thumbnail)}" alt=""/>` : `<span style="width:46px;height:46px;border-radius:8px;background:var(--line);flex:none"></span>`}
+        ${a.thumbnail ? `<img src="${safeUrl(a.thumbnail)}" alt=""/>` : `<span style="width:46px;height:46px;border-radius:8px;background:var(--line);flex:none"></span>`}
         <span><div class="an">${esc(a.name)}</div><div class="as">${esc(a.effectiveStatus || a.status || "")}${a.headline ? " · " + esc(a.headline) : ""}</div></span></label>`).join("");
     } catch (e) { adsBox.innerHTML = `<div class="err">Could not load ads: ${esc(e.message)}</div>`; }
   }
@@ -1590,7 +1585,7 @@
     if (c.built) acts.push(`<button class="btn ${c.status!=="pushed"||launchFailed?"primary":""}" onclick="pushCreative(${c.id})">${c.status==="pushed"?(launchFailed?"Push to Meta again":"Push again"):"Push to Meta"}</button>`);
     if (hasImage && !isVideo) acts.push(`<button class="btn" onclick="openEditor(${c.id})">Edit</button>`);
     if (c.launch_id) acts.push(`<a class="btn" href="#approvals">Launch #${c.launch_id} ↗</a>`);
-    if (c.design_url) acts.push(`<a class="btn" href="${esc(c.design_url)}" target="_blank" rel="noopener">Design ↗</a>`);
+    if (c.design_url) acts.push(`<a class="btn" href="${safeUrl(c.design_url)}" target="_blank" rel="noopener">Design ↗</a>`);
     acts.push(`<button class="btn danger" onclick="delCreative(${c.id})">Delete</button>`);
     return `<div class="lcard" data-id="${c.id}">
       ${thumb}
@@ -1814,7 +1809,7 @@
             <button data-s="all" aria-pressed="false">All 3</button>
             <span class="ed-hint" id="edHint"></span>
             <span class="ed-tabs" id="edTools" style="margin:0">
-              <button data-t="comment" aria-pressed="true" title="Click the ad to pin a comment for Claude">Comment</button>
+              <button data-t="comment" aria-pressed="true" title="Click the ad to pin a comment for the editor">Comment</button>
               <button data-t="text" aria-pressed="false" title="Click any text and type over it">Edit text</button>
             </span>
           </div>
@@ -1822,9 +1817,9 @@
         </div>
         <div class="ed-right">
           <h4>Comments on the ad</h4>
-          <div class="muted" id="edPinsEmpty" style="font-size:12.5px">Click anywhere on the ad to pin a comment. Claude applies each one to all 3 sizes.</div>
+          <div class="muted" id="edPinsEmpty" style="font-size:12.5px">Click anywhere on the ad to pin a comment. the editor applies each one to all 3 sizes.</div>
           <div class="ed-pins" id="edPins"></div>
-          <h4>Or ask Claude</h4>
+          <h4>Or ask for an edit</h4>
           <div class="ed-ask"><textarea id="edAsk" placeholder="e.g. Change the button to “Book a demo”, make the headline shorter, swap the green pill to amber"></textarea></div>
           <div class="ed-row"><button class="btn primary" id="edApply">Apply</button>
             <button class="btn" id="edUndo" title="Undo">↶ Undo</button><button class="btn" id="edRedo" title="Redo">↷ Redo</button>
@@ -1865,11 +1860,11 @@
     edPush("Original");
     const mode = document.getElementById("edMode");
     mode.textContent = ed.mode==="html" ? "editable source · all 3 sizes" : "image edit";
-    mode.title = ed.mode==="html" ? "Edits change the ad's source HTML; Save re-renders all 3 sizes" : "This older creative has no source HTML, so Claude edits each image directly";
+    mode.title = ed.mode==="html" ? "Edits change the ad's source HTML; Save re-renders all 3 sizes" : "This older creative has no source HTML, so the editor edits each image directly";
     // Image-only ads have no text to type into — comments are the only tool.
     if (ed.mode==="image") document.getElementById("edTools").hidden = true;
     edHint();
-    if (ed.mode==="image") edLog(`<b>Older ad (no source file).</b> Claude edits each size as an image: about 1–2 minutes and ~$0.31 per change. Image AI can slip on small text elsewhere (a digit or a letter can change), so check every size before you save.`);
+    if (ed.mode==="image") edLog(`<b>Older ad (no source file).</b> The editor edits each size as an image for up to $1 per edit. Image AI can slip on small text elsewhere (a digit or a letter can change), so check every size before you save.`);
     edRender();
   }
 
@@ -1962,7 +1957,7 @@
     ed = null;
   }
 
-  // History of whole states (source/images + copy) so Undo covers Claude and typing alike.
+  // History of whole states (source/images + copy) so Undo covers the editor and typing alike.
   function edCopy() {
     const o = {}; document.querySelectorAll("#edBg [data-copy]").forEach(el => { o[el.dataset.copy] = el.value; }); return o;
   }
@@ -2067,7 +2062,7 @@
     const t0 = Date.now();
     try {
       if (ed.mode==="html") {
-        edBusy("Claude is editing…");
+        edBusy("the editor is editing…");
         const r = await fetch(`/api/creatives/${ed.id}/edit/ai`, {method:"POST", headers:{"Content-Type":"application/json"},
           body:JSON.stringify({ html:ed.html, copy:edCopy(), instruction, comments })});
         const d = await r.json().catch(()=>({}));
@@ -2075,7 +2070,7 @@
         ed.html = d.html;
         Object.entries(d.copy||{}).forEach(([k,v]) => { const el = document.querySelector(`#edBg [data-copy="${k}"]`); if (el) el.value = v; });
         ed.dirty = true; box.value = ""; ed.pins = []; edPinsList();
-        edPush(`Claude: ${d.summary}`);
+        edPush(`the editor: ${d.summary}`);
       } else {
         edBusy("Editing images… about 1–2 minutes");
         const r = await fetch(`/api/creatives/${ed.id}/edit/image`, {method:"POST", headers:{"Content-Type":"application/json"},
@@ -2264,7 +2259,7 @@
       <div class="sthumb">${thumb}${vid}${novel}</div>
       <div class="sbody">
         <div class="sbrand">${esc(r.brand || r.source_name || "Unknown brand")}
-          ${r.permalink?`<a href="${esc(r.permalink)}" target="_blank" rel="noopener" style="font-size:11px;font-weight:400">open ↗</a>`:""}</div>
+          ${r.permalink?`<a href="${safeUrl(r.permalink)}" target="_blank" rel="noopener" style="font-size:11px;font-weight:400">open ↗</a>`:""}</div>
         ${x.mechanic?`<div class="smech"><b>${esc(x.mechanic)}</b>${x.focal_element?` — ${esc(x.focal_element)}`:""}</div>`:
           `<div class="smech muted" style="font-size:11px">Awaiting structural extraction</div>`}
         ${x.why_it_works?`<div class="smech muted" style="font-size:11px">${esc(String(x.why_it_works).slice(0,150))}</div>`:""}
@@ -2333,8 +2328,6 @@
     el.style.color = isErr ? "#b23" : "";
   }
 
-  // Browser → presigned PUT → object storage. Bytes never round-trip through the
-  // app, so there's no body-size limit to trip over.
   async function uploadSwipeBlob(blob, name) {
     const contentType = blob.type || "image/png";
     const up = await fetch("/api/reference/upload-url", {
@@ -2343,8 +2336,20 @@
     });
     if (!up.ok) throw new Error((await up.json().catch(()=>({}))).error || up.statusText);
     const { key, uploadUrl } = await up.json();
-    const put = await fetch(uploadUrl, { method:"PUT", headers:{"Content-Type":contentType}, body:blob });
-    if (!put.ok) throw new Error("upload failed ("+put.status+")");
+    const put = async (suffix,body,type=contentType) => {
+      const r = await fetch(uploadUrl+suffix,{ method:"PUT",headers:{"Content-Type":type},body });
+      if (!r.ok) throw new Error("Upload failed ("+r.status+")");
+      return r.json();
+    };
+    const chunk = 16*1024*1024;
+    if (blob.size <= chunk) await put("",blob);
+    else {
+      const { id } = await put("?op=start");
+      const parts = [], ref = "&id="+encodeURIComponent(id);
+      for (let pos=0;pos<blob.size;pos+=chunk)
+        parts.push(await put("?op=part"+ref+"&n="+(parts.length+1),blob.slice(pos,pos+chunk)));
+      await put("?op=join"+ref,JSON.stringify({parts}),"application/json");
+    }
     const isVideo = contentType.startsWith("video");
     // Pre-rated good: the reviewer only pastes ads they like. Extraction happens in Friday's run.
     const create = await fetch("/api/references", {
@@ -2481,6 +2486,14 @@
   }
 
   //// ---- launched ads (live management table) ----
+  async function refreshLaunched() {
+    try {
+      const response = await fetch("/api/launched/refresh", {method:"POST"});
+      const data = await response.json();
+      if (!data.ok) alert(data.errors?.join(", ") || data.error || "Could not refresh status");
+    } catch { alert("Could not refresh status"); }
+    await loadLaunched();
+  }
   async function loadLaunched() {
     const wrap = document.getElementById("launchedRows");
     const empty = document.getElementById("launchedEmpty");
@@ -2500,18 +2513,18 @@
         // Multi-target: list each ad set + its live status as a small breakdown.
         const breakdown = a.multi && Array.isArray(a.targets) && a.targets.length
           ? `<div class="muted" style="font-size:11px;margin-top:4px;line-height:1.5">`+
-            a.targets.map(t=>`${t.link?`<a href="${esc(t.link)}" target="_blank" rel="noopener">`:""}${esc(t.adSetName||t.adId)}${t.link?" ↗</a>":""} — ${esc((t.status||t.error||"?"))}`).join("<br>")+
+            a.targets.map(t=>`${t.link?`<a href="${safeUrl(t.link)}" target="_blank" rel="noopener">`:""}${esc(t.adSetName||t.adId)}${t.link?" ↗</a>":""} — ${esc((t.status||t.error||"?"))}`).join("<br>")+
             `</div>`
           : "";
         const idCell = a.multi
           ? `<span class="pill">${a.adCount} ad${a.adCount===1?"":"s"}</span>`
           : (a.link
-            ? `<a href="${esc(a.link)}" target="_blank" rel="noopener">${esc(a.externalId)} ↗</a>`
+            ? `<a href="${safeUrl(a.link)}" target="_blank" rel="noopener">${esc(a.externalId)} ↗</a>`
             : esc(a.externalId||"—"));
         // For a multi row, ACTIVE or MIXED → offer Pause-all; all-paused → Resume-all.
         const canPause = up==="ACTIVE" || up==="MIXED";
         const verb = a.multi ? (canPause?"Pause all":"Resume all") : (up==="ACTIVE"?"Pause":"Resume");
-        const toggle = canPause
+        const toggle = !up ? "" : canPause
           ? `<button class="btn" onclick="setLive(${a.id},'pause',${a.multi?a.adCount:1})">${verb}</button>`
           : `<button class="btn" onclick="setLive(${a.id},'resume',${a.multi?a.adCount:1})">${verb}</button>`;
         return `<tr>
@@ -2535,7 +2548,8 @@
     const d = await r.json().catch(()=>({}));
     if (!r.ok) { alert(verb+" failed: "+(d.error||r.statusText)); }
     else if (d.partial) { alert(`${verb} applied to ${d.changed}/${d.total} ads. Some failed — check the breakdown after refresh.`); }
-    loadLaunched();
+    if (d.changed) await refreshLaunched();
+    else if (d.dryRun) alert("Preview only. No ads changed.");
   }
 
   // Edit copy = versioned replace. Prefill from the live ad's package, POST to
@@ -2578,7 +2592,6 @@
   }
 
   // Thumbnails of exactly what this launch will push. Storage-backed KEYS (the
-  // current path) are served through the app so the presigned URL is minted fresh;
   // legacy raw URLs render directly.
   // NB braces are load-bearing: the old one-line `if (…) for (…) if (…) …; else if`
   // chain bound every else to the INNER if, so any package without `images` fell
@@ -2625,7 +2638,7 @@
       return `Meta processing${v.progress!=null?` ${v.progress}%`:""}…`;
     };
     const vids = SIZES.filter(k => (p.videoKeys||{})[k]).map(k =>
-      `<div class="thumb"><video src="${esc(storageUrl(p.videoKeys[k]))}" controls preload="metadata" playsinline></video>${label[k]} · ${esc(state(k))}</div>`);
+      `<div class="thumb"><video src="${safeUrl(storageUrl(p.videoKeys[k]))}" controls preload="metadata" playsinline></video>${label[k]} · ${esc(state(k))}</div>`);
     const c = p.videoCheck;
     const check = c ? (c.ok
         ? `<div class="hint">✓ Meta preview check passed ${esc(String(c.at||"").slice(0,16).replace("T"," "))}.</div>`
@@ -2647,7 +2660,7 @@
     if (!imgs.length && p.imageUrl) imgs.push(["image", p.imageUrl]);
     if (!imgs.length) return '<div class="foot">No image attached.</div>';
     return '<div class="thumbs">'+imgs.map(([k,u]) =>
-      `<div class="thumb"><a href="${esc(u)}" target="_blank"><img src="${esc(u)}" alt="${k}"/></a>${k}</div>`).join("")+'</div>';
+      `<div class="thumb"><a href="${safeUrl(u)}" target="_blank"><img src="${safeUrl(u)}" alt="${k}"/></a>${k}</div>`).join("")+'</div>';
   }
   // Meta ad-set context (audiences / optimization / geo).
   function audLines(a) {
@@ -2966,6 +2979,7 @@
   };
   const PZ_GUARDS = {
     has_conversions: "has conversions",
+    incomplete_history: "incomplete history",
     new_ad_grace: "new-ad grace",
     last_active_in_ad_set: "last ad in ad set",
     ad_set_not_delivering: "ad set not delivering",
@@ -2997,9 +3011,9 @@
     // The mode chip is the single most important thing on this page: it answers
     // "can this thing actually touch my ads right now?" Both locks must be open —
     // PAUSER_LIVE alone does nothing if the Meta actuator is still in dry-run.
-    const armed = Boolean(c.live && d.actuatorLive);
+    const armed = Boolean(c.live && d.actuatorLive && !t.dataStale);
     const chip = document.getElementById("pzMode");
-    chip.textContent = armed ? "ARMED" : c.live ? "ACTUATOR OFF" : "DRY-RUN";
+    chip.textContent = t.dataStale ? "BLOCKED" : armed ? "ARMED" : "DRY-RUN";
     chip.className = "mode " + (armed ? "live" : "dry");
     document.getElementById("pzCapPill").textContent = `cap ${c.activeCap} · floor $${c.minAdSetSpend14}/14d`;
     document.getElementById("pzCountPill").textContent =
@@ -3137,7 +3151,7 @@
     else if (gaTab==="setup") loadGASetup();
     else loadGASessions(params.get("run"));
   }
-  // ---- Changes tab: applied changes (Undo) + budget increases waiting for approval ----
+  // ---- Changes and pending approvals ----
   // Slack links land on #gagent?tab=changes&undo=<id> (or &approve=<id>): the row is
   // highlighted and a one-tap confirm appears. Nothing fires on page load alone.
   const GA_STATE = {
@@ -3202,7 +3216,7 @@
 
   function gaFail(e) { const el = document.getElementById("gaError"); el.hidden = false; el.textContent = "Could not load: " + e.message; }
 
-  // ---- Overview: the two agent campaigns, live from Google Ads (/api/gads-agent/program) ----
+  // ---- Overview: the two agent campaigns, from synced Google Ads reports (/api/gads-agent/program) ----
   let gaProg = null, gaTermView = "all", gaTermLimit = 25, gaRangeKey = "30";
   const gaPath = u => (u||"").replace(/^https?:\/\/[^/]+/, "") || "/";
   const pct = (a, b) => b ? `${(a/b*100).toFixed(1)}%` : "—";
@@ -3229,7 +3243,7 @@
   async function loadGAProgram(range) {
     gaRangeKey = ["since","7","30","90"].includes(range) ? range : "30";
     document.querySelectorAll("#gaRange button").forEach(b => b.setAttribute("aria-pressed", b.dataset.range===gaRangeKey));
-    document.getElementById("gaAsOf").textContent = "Loading live from Google Ads…";
+    document.getElementById("gaAsOf").textContent = "Loading Google Ads reports…";
     const q = gaRangeKey==="since" ? "since=restart" : "days=" + gaRangeKey;
     try {
       const d = await (await fetch("/api/gads-agent/program?" + q)).json();
@@ -3242,11 +3256,11 @@
       document.getElementById("gaTestName").textContent = document.getElementById("gaKwCamp").textContent = c.testingName;
       document.getElementById("gaWinName").textContent = document.getElementById("gaWinCamp").textContent = c.winnersName;
       const w = d.window;
-      document.getElementById("gaAsOf").textContent = `${shortDay(w.start)} – ${shortDay(w.end)} (${w.days} days, today partial) · live from Google Ads · loaded ${timeOf(Date.now())}`;
+      document.getElementById("gaAsOf").textContent = `${shortDay(w.start)} – ${shortDay(w.end)} (${w.days} days, today partial) · from synced Google Ads reports · loaded ${timeOf(Date.now())}`;
       const notes = [];
       if (c.paused) notes.push(`<b>The agent is paused:</b> ${esc(c.paused)}`);
-      if (!d.available) notes.push(`<b>Live Google Ads data unavailable</b> (${esc(d.reason)}). Showing the run history only.`);
-      if (d.errors?.length) notes.push(`<b>Some live reads failed</b>, so parts of this page may be empty:<br>${d.errors.map(esc).join("<br>")}`);
+      if (!d.available) notes.push(`<b>Google Ads data unavailable</b> (${esc(d.reason)}). Showing the run history only.`);
+      if (d.errors?.length) notes.push(`<b>Some reports failed</b>, so parts of this page may be empty:<br>${d.errors.map(esc).join("<br>")}`);
       document.getElementById("gaBanner").innerHTML = notes.map(n => `<div class="modal-note warn" style="margin:0 0 12px">${n}</div>`).join("");
       const pend = d.timeline.days?.flatMap(x => x.changes).filter(x => x.canApprove).length || 0;
       document.getElementById("gaPendingCount").textContent = pend ? `(${pend})` : "";
@@ -3375,7 +3389,7 @@
             <div class="num">${num1(g.stats.conversions)} · ${num1(g.stats.plg)}</div>
             <div>${meter}</div></summary>
           <div class="ga-gbody">
-            ${g.pages.length ? `<div class="entstrip" style="margin-top:10px"><span class="muted">Lands on</span>${g.pages.map(u => `<a class="entpill" style="text-decoration:none" target="_blank" rel="noopener" href="${esc(u)}">${esc(gaPath(u))}</a>`).join("")}</div>` : ""}
+            ${g.pages.length ? `<div class="entstrip" style="margin-top:10px"><span class="muted">Lands on</span>${g.pages.map(u => `<a class="entpill" style="text-decoration:none" target="_blank" rel="noopener" href="${safeUrl(u)}">${esc(gaPath(u))}</a>`).join("")}</div>` : ""}
             <h3>Keywords</h3>
             <div class="tblwrap"><table><thead><tr><th class="l">Keyword</th><th class="l">Serving</th><th>Impr</th><th>Clicks</th><th>CTR</th><th>CPC</th><th>Spend</th><th>Conv</th><th>PLG</th></tr></thead><tbody>
               ${g.keywords.map(k => `<tr><td class="l">${esc(k.text)}${mt(k.matchType)}${k.qualityScore ? ` <span class="muted" style="font-size:11px">QS ${k.qualityScore}</span>` : ""}</td><td class="l">${servingLabel(k)}</td>
@@ -3528,8 +3542,8 @@
       const notes = [];
       if (!c.campaigns.testing.id || !c.campaigns.winners.id)
         notes.push(`<b>Campaigns not configured yet.</b> Every write refuses until both campaign ids are set — see the <a href="#gagent?tab=setup">Setup</a> tab.`);
-      if (d.warehouse.stale) notes.push(`<b>Warehouse is ${Math.round(d.warehouse.lagHours)}h behind.</b> The agent will not write until it is under ${d.warehouse.staleHours}h.`);
-      if (d.warehouse.error) notes.push(`<b>Warehouse error:</b> ${esc(d.warehouse.error)}`);
+      if (d.reports.stale) notes.push(`<b>Sync is ${Math.round(d.reports.lagHours)}h behind.</b> The agent will not write until it is under ${d.reports.staleHours}h.`);
+      if (d.reports.error) notes.push(`<b>Sync error:</b> ${esc(d.reports.error)}`);
       if (c.nameListNote) notes.push(esc(c.nameListNote));
       document.getElementById("gaBanner").innerHTML = notes.map(n => `<div class="modal-note warn" style="margin:0 0 12px">${n}</div>`).join("");
 
@@ -3622,26 +3636,6 @@
     } catch (e) { gaFail(e); }
   }
 
-  //// ---- connections (Graphed Meta Ads / Google Ads sign-in) ----
-  const CN_COVERS = {
-    meta: [
-      "Ad sets, campaigns, audiences and ads for the clone builder",
-      "Pause and resume ads (pause engine, approvals)",
-      "Copy an ad set and its ads, swap the audience, rename",
-      "Upload videos for video ads",
-      "Launch new image and video ads (a paused copy of an ad of the same format, with the new creative)",
-      "Bring new images into the ad account",
-      "Fix an ad's UTM tags (a copy with the new tags; the old ad is paused)",
-      `<span class="gap">Not through the connection: an ad set spend cap on a clone. That step uses META_ACCESS_TOKEN when it is set; the campaign budget works without it.</span>`,
-    ],
-    google: [
-      "Campaigns, ad groups, ads and keywords (GAQL search)",
-      "Launch and pause responsive search ads, add keywords and ad groups",
-      "Apply approved negative keywords (core campaigns)",
-      "The Testers → Winners agent's changes",
-    ],
-  };
-  let cnPoll = null;
   async function cnJson(url, opts) {
     const r = await fetch(url, opts);
     const d = await r.json().catch(() => ({}));
@@ -3651,91 +3645,43 @@
   const cnPost = (url, body) => cnJson(url, { method:"POST", headers:{ "Content-Type":"application/json" }, body: JSON.stringify(body || {}) });
 
   async function loadConnections() {
-    const err = document.getElementById("cnError"); err.hidden = true;
+    const cards = document.getElementById("cnCards");
+    cards.textContent = "Checking access…";
     try {
-      const [{ providers }, avail] = await Promise.all([
-        cnJson("/api/connections"),
-        cnJson("/api/connections/available").catch(() => ({ meta: [], google: [] })),
-      ]);
-      document.getElementById("cnCards").innerHTML = ["meta","google"].map(p => cnCard(p, providers[p], avail[p] || [])).join("");
-      for (const p of ["meta","google"]) if (providers[p].connected) cnLoadAccounts(p, providers[p].account);
-      const pending = Object.values(providers).some(x => x.status === "pending");
-      clearTimeout(cnPoll);
-      if (pending && state.view === "connections") cnPoll = setTimeout(loadConnections, 3000);
-      if (!pending) loadStatus();
-    } catch (e) { err.textContent = e.message; err.hidden = false; }
-    try {
-      const l = await cnJson("/api/launches");
-      document.getElementById("cnLocks").innerHTML = l.actuatorLive
-        ? `<span class="pill" style="background:#fef2f2;color:#e7000b">ACTUATOR_LIVE is on</span> Approved Meta launches and Google Ads changes write to the accounts.`
-        : `<span class="pill">Writes off</span> Approvals and the agents produce dry runs only.`;
-    } catch {}
-  }
-  function cnCard(p, x, avail) {
-    const logo = p === "meta" ? "M" : "G";
-    const state = x.status === "pending" ? ["wait","Waiting for sign-in"]
-      : x.connected && x.account ? ["on","Connected"]
-      : x.connected ? ["wait","Pick an account"]
-      : ["","Not connected"];
-    const covers = `<ul class="cn-list">${CN_COVERS[p].map(c => `<li>${c}</li>`).join("")}</ul>`;
-    let body;
-    if (x.status === "pending") {
-      body = `<div class="cn-kv">Finish signing in on the tab that opened. This page checks every few seconds.</div>
-        <div class="cn-row">${x.authUrl ? `<a class="btn primary" href="${esc(x.authUrl)}" target="_blank" rel="noopener">Open sign-in again</a>` : ""}
-        <button class="btn" onclick="cnRemove('${p}')">Cancel</button></div>`;
-    } else if (x.connected) {
-      body = `<div class="cn-kv">Connection <b>${esc(x.connectionName || x.connectionId)}</b>${x.source === "env" ? " (from the service env)" : ""}</div>
-        <label for="cnAcct-${p}" style="margin:2px 0 0">${p === "meta" ? "Ad account" : "Customer account"}</label>
-        <div class="cn-row"><select id="cnAcct-${p}"><option value="">Loading accounts…</option></select>
-          <button class="btn primary" onclick="cnSaveAccount('${p}')">Save</button></div>
-        <div class="cn-row">${x.source === "app" ? `<button class="btn danger" onclick="cnRemove('${p}')">Disconnect</button>` : ""}</div>`;
-    } else {
-      const reuse = avail.length ? `<div class="cn-kv" style="margin-top:4px">Or use one already on this Graphed account:</div>
-        <div class="cn-row"><select id="cnUse-${p}">${avail.map(a => `<option value="${esc(a.id)}">${esc(a.name)}</option>`).join("")}</select>
-          <button class="btn" onclick="cnUse('${p}')">Use</button></div>` : "";
-      body = `<div class="cn-row"><button class="btn primary" onclick="cnStart('${p}')">Connect ${esc(x.label)}</button></div>${reuse}`;
-    }
-    return `<div class="card">
-      <div class="cn-top"><span class="cn-logo">${logo}</span><h2 class="grow">${esc(x.label)}</h2><span class="cn-state ${state[0]}">${state[1]}</span></div>
-      ${x.lastError ? `<div class="err" style="padding:0">${esc(x.lastError)}</div>` : ""}
-      ${body}
-      <div><h3 style="margin:6px 0 4px">Runs through this connection</h3>${covers}</div>
-    </div>`;
-  }
-  async function cnLoadAccounts(p, current) {
-    const sel = document.getElementById(`cnAcct-${p}`); if (!sel) return;
-    try {
-      const { accounts } = await cnJson(`/api/connections/${p}/accounts`);
-      const has = accounts.some(a => a.id === current);
-      sel.innerHTML = (current ? "" : `<option value="">Pick an account…</option>`) +
-        (current && !has ? `<option value="${esc(current)}" selected>${esc(current)}</option>` : "") +
-        accounts.map(a => `<option value="${esc(a.id)}"${a.id === current ? " selected" : ""}>${esc(a.name)}${a.name !== a.id ? ` · ${esc(a.id)}` : ""}</option>`).join("");
-    } catch (e) { sel.innerHTML = `<option value="${esc(current || "")}">${esc(current || "Could not list accounts")}</option>`; sel.title = e.message; }
-  }
-  async function cnStart(p) {
-    // Open the tab first (inside the click) so the browser does not block it, then point it at the sign-in.
-    const tab = window.open("about:blank", "_blank");
-    try {
-      const r = await cnPost(`/api/connections/${p}/start`);
-      if (r.url && tab) tab.location = r.url; else if (tab) tab.close();
-    } catch (e) { if (tab) tab.close(); alert(e.message); }
-    loadConnections();
-  }
-  async function cnUse(p) {
-    const id = document.getElementById(`cnUse-${p}`).value;
-    try { await cnPost(`/api/connections/${p}/use`, { connectionId: id }); } catch (e) { alert(e.message); }
-    loadConnections();
-  }
-  async function cnSaveAccount(p) {
-    const sel = document.getElementById(`cnAcct-${p}`); if (!sel.value) return;
-    try { await cnPost(`/api/connections/${p}/account`, { account: sel.value, name: sel.selectedOptions[0].textContent.split(" · ")[0] }); }
-    catch (e) { alert(e.message); }
-    loadConnections();
-  }
-  async function cnRemove(p) {
-    if (!confirm("Disconnect? A sign-in made here is also signed out on Graphed.")) return;
-    try { const r = await cnPost(`/api/connections/${p}/remove`); if (r.note) alert(r.note); } catch (e) { alert(e.message); }
-    loadConnections();
+      const {providers} = await cnJson("/api/connections");
+      cards.replaceChildren();
+      for (const [key,label] of Object.entries({google:"Google Ads",meta:"Meta",hubspot:"HubSpot",reddit:"Reddit"})) {
+        const p = providers[key], card = document.createElement("div");
+        card.className = "card";
+        card.innerHTML = "<h2>"+label+"</h2><p>"+(!p.configured ? "Not connected" : p.ok ? "Read successful" : "Check permissions")+"</p>";
+        const details=document.createElement("p");
+        details.textContent=Object.entries(p.secrets).map(([name,set])=>name+(set?" set":" missing")).join(" · ");
+        card.append(details);
+        if (p.missingFields?.length) {
+          const warning=document.createElement("p");
+          warning.textContent="Missing HubSpot properties: "+p.missingFields.join(", ")+". Check the field names in Settings.";
+          card.append(warning);
+        }
+        if (key==="reddit" && p.configured && !p.ok) card.innerHTML += '<a href="/api/reddit/connect">Sign in to Reddit</a>';
+        if (p.accounts.length) {
+          const select = document.createElement("select"), save = document.createElement("button");
+          for (const a of p.accounts) select.add(new Option((a.name || "")+" "+a.id, a.id,false,a.id===p.account));
+          save.className="btn"; save.textContent="Save";
+          save.onclick=async () => {
+            try { await cnPost("/api/connections/"+key+"/account",{account:select.value}); await loadConnections(); loadStatus(); }
+            catch(e) { alert(e.message); }
+          };
+          card.append(select,save);
+          if (p.account) {
+            const hint=document.createElement("p");
+            hint.textContent="Changing accounts turns off the related write switches. Sync before enabling them again.";
+            card.append(hint);
+          }
+        }
+        cards.append(card);
+      }
+      document.getElementById("cnLocks").textContent = (await cnJson("/health")).actuatorLive ? "Deployment allows writes" : "Deployment blocks writes";
+    } catch(e) { cards.textContent=e.message; }
   }
 
   //// ---- sidebar status ----

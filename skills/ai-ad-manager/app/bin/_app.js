@@ -1,54 +1,52 @@
 "use strict";
 
-// Shared by the bin/ scripts: the URL of your deployed AI Ad Manager web service.
-// There is no default: set APP_URL to your own service, e.g.
-//   APP_URL=https://svc-xxxxxxxxxxxx.graphed.cloud node bin/stage-launch.js …
-// (`graphed services list` shows it).
+const fs = require("node:fs");
+const { execFileSync } = require("node:child_process");
 
-function appUrl({ optional = false } = {}) {
-  const url = String(process.env.APP_URL || "").trim().replace(/\/+$/, "");
-  if (!url && !optional) {
-    console.error(
-      "✗ APP_URL is not set. Point it at your AI Ad Manager service, e.g.\n" +
-        "    APP_URL=https://svc-xxxxxxxxxxxx.graphed.cloud node bin/<script>.js …\n" +
-        "  Find the URL with `graphed services list`."
-    );
-    process.exit(2);
+function appUrl({ optional } = {}) {
+  if (optional && !process.env.APP_URL) return null;
+  if (!process.env.APP_URL) throw new Error("Set APP_URL");
+  const url = new URL(process.env.APP_URL);
+  if (url.protocol !== "https:" || url.username || url.password) throw new Error("Use an HTTPS app URL");
+  return url.origin;
+}
+
+async function request(method, path, body, type = "application/json") {
+  const url = new URL(path, appUrl());
+  if (url.origin !== appUrl()) throw new Error("Unexpected upload host");
+  const { CF_ACCESS_CLIENT_ID:id, CF_ACCESS_CLIENT_SECRET:secret } = process.env;
+  if (!id || !secret) throw new Error("Set both Cloudflare Access service token variables");
+  const response = await fetch(url, { method, body, redirect:"error", headers:{
+    "CF-Access-Client-Id":id, "CF-Access-Client-Secret":secret, "Content-Type":type,
+  } });
+  if (!response.ok) throw new Error(method+" "+url.pathname+" failed ("+response.status+")");
+  return response.json();
+}
+
+async function sendFile(path, file, type) {
+  const size = 16 * 1024 * 1024;
+  if (!type.startsWith("video/") && fs.statSync(file).size <= size) return request("PUT",path,fs.readFileSync(file),type);
+  const { id } = await request("PUT",path+"?op=start",undefined,type);
+  const parts = [], suffix = "&id="+encodeURIComponent(id);
+  for await (const chunk of fs.createReadStream(file,{highWaterMark:size})) {
+    parts.push(await request("PUT",path+"?op=part"+suffix+"&n="+(parts.length+1),chunk,type));
   }
-  return url;
+  return request("PUT",path+"?op=join"+suffix,JSON.stringify({parts}));
 }
 
-// The brand's site from clients/sources.json — the default ad destination.
-function brandSite() {
-  try {
-    return require("../src/sources").brand.site || null;
-  } catch {
-    return null;
-  }
+// Keep the existing scripts synchronous. Credentials stay out of arguments.
+function call(method,path,body) {
+  return JSON.parse(execFileSync(process.execPath,[__filename],{
+    input:JSON.stringify({method,path,body}),encoding:"utf8",maxBuffer:64*1024*1024,
+  }));
 }
-
-// Private scratch folder for one run: mkdtemp (0700, owner only) in the OS temp
-// dir, removed when the process exits. Cookie jars hold the Graphed session, so
-// they must never sit world-readable in a shared /tmp.
-const _tmpDirs = [];
-function privateTmpDir(prefix = "ai-ad-manager") {
-  const fs = require("fs");
-  const os = require("os");
-  const path = require("path");
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), `${prefix}-`));
-  fs.chmodSync(dir, 0o700);
-  if (!_tmpDirs.length) {
-    const clean = () => { for (const d of _tmpDirs) { try { fs.rmSync(d, { recursive: true, force: true }); } catch { /* best effort */ } } };
-    process.on("exit", clean);
-    for (const sig of ["SIGINT", "SIGTERM"]) process.on(sig, () => { clean(); process.exit(130); });
-  }
-  _tmpDirs.push(dir);
-  return dir;
+if (require.main === module) {
+  const { method,path,body } = JSON.parse(fs.readFileSync(0,"utf8"));
+  const result = method === "upload" ? sendFile(path,body.file,body.type) : request(method,path,JSON.stringify(body));
+  result.then(data=>process.stdout.write(JSON.stringify(data))).catch(e=>{ console.error(e.message); process.exitCode=1; });
 }
-
-// A cookie-jar path inside a fresh private scratch folder (see privateTmpDir).
-function cookieJar(prefix) {
-  return require("path").join(privateTmpDir(prefix), "cookies.txt");
-}
-
-module.exports = { appUrl, brandSite, privateTmpDir, cookieJar };
+let settings;
+const config = () => settings ||= call("GET","/api/config");
+module.exports = { appUrl, call, config, get:path=>call("GET",path), post:(path,body)=>call("POST",path,body),
+  upload:(path,file,type)=>call("upload",path,{file,type}),
+  brandSite:()=>appUrl({optional:true}) ? config().sources.brand.site : null };

@@ -1,20 +1,12 @@
 import { getDb } from "../db/index";
-import { createAdsClient, type AdsClient } from "./client";
-import { loadClientConfig } from "./config";
-import { liveBudgets, rebalanceBudgets } from "./writes";
+import { snapshot, createAdsClient, type AdsClient } from "./client";
+import { dashboardConfig, loadClientConfig } from "./config";
+import { liveBudgets, rebalanceBudgets, removeNegative } from "./writes";
 import { campaignId, primaryActions, testingActions, writesEnabled, type ClientConfig } from "./types";
-import { quoteNumericId, schemaFromClient, warehouseQuery } from "./warehouse";
+import { quoteNumericId, schemaFromClient, reportsQuery } from "./reports";
 
-// The agent makes every Testers/Winners move on its own EXCEPT budget
-// increases, which wait for human approval. Every applied change is listed in
-// the daily Testers digest with an Undo link that opens
-// the ad manager's Changes tab (public/index.html, #gagent?tab=changes).
-//
-//   listChanges      Changes tab: applied / pending / undone writes
-//   undoChange       reverse one applied write
-//   approveChange    apply a pending budget increase
-//   rejectChange     drop a pending budget increase
-//   digestData       everything the Slack post needs (bin/gagent-report.js)
+import { getServingHealth } from "./health";
+import { budgetCapExceeded, type WriteResult } from "./guards";
 
 type ActionRow = {
   id: string;
@@ -84,7 +76,7 @@ export function describeChange(client: ClientConfig, row: ActionRow): string {
     case "add_negative":
       return `Added negative \`${i.term}\` (${String(i.matchType ?? "").toLowerCase()}) to ${campaignLabel(client, i.campaign)}`;
     case "remove_negative":
-      return `Removed negative \`${d.term ?? i.resourceName}\` from ${campaignLabel(client, i.campaign)}`;
+      return `${row.review_status==="pending" ? "Remove" : "Removed"} negative \`${d.term ?? i.resourceName}\` from ${campaignLabel(client, i.campaign)}`;
     case "pause_ad":
       return `Paused ad ${i.adId}${d.headline1 ? ` ("${d.headline1}")` : ""}${d.finalUrl ? ` → ${String(d.finalUrl).replace(/^https?:\/\//, "")}` : ""} in ${campaignLabel(client, i.campaign)}`;
     case "pause_ad_group":
@@ -101,23 +93,25 @@ export function describeChange(client: ClientConfig, row: ActionRow): string {
   }
 }
 
-async function actionsSince(clientKey: string, days: number): Promise<ActionRow[]> {
+async function actionsSince(client: ClientConfig, days: number): Promise<ActionRow[]> {
   return (await getDb()
     .selectFrom("google_ads_actions")
     .selectAll()
-    .where("client_key", "=", clientKey)
+    .where("client_key", "=", client.client_key)
+    .where("customer_id","=",cid(client))
     .where("created_at", ">=", new Date(Date.now() - days * 86_400_000))
     .orderBy("created_at", "desc")
     .execute()) as unknown as ActionRow[];
 }
 
-async function getAction(id: string, clientKey: string): Promise<ActionRow | undefined> {
+async function getAction(id: string, client: ClientConfig): Promise<ActionRow | undefined> {
   if (!/^[0-9a-f-]{36}$/i.test(id)) return undefined;
   return (await getDb()
     .selectFrom("google_ads_actions")
     .selectAll()
     .where("id", "=", id)
-    .where("client_key", "=", clientKey)
+    .where("client_key", "=", client.client_key)
+    .where("customer_id","=",cid(client))
     .executeTakeFirst()) as unknown as ActionRow | undefined;
 }
 
@@ -142,8 +136,8 @@ function view(client: ClientConfig, row: ActionRow) {
 }
 
 export async function listChanges(days = 30) {
-  const client = loadClientConfig();
-  const rows = await actionsSince(client.client_key, days);
+  const client = dashboardConfig();
+  const rows = await actionsSince(client, days);
   const changes = rows.filter((r) => changeState(r) !== null).map((r) => view(client, r));
   return {
     writesEnabled: writesEnabled(client),
@@ -221,7 +215,7 @@ function undoOperations(client: ClientConfig, row: ActionRow): unknown[] {
     case "rebalance_budgets": {
       const p = rec(d.previous);
       const b = rec(d.budgetResources);
-      if (!b.testing || !b.winners || p.testingDaily == null) throw new Error("this budget change predates undo support");
+      if (!b.testing || !b.winners || p.testingDaily == null || p.winnersDaily == null) throw new Error("this budget change predates undo support");
       return [
         { campaignBudgetOperation: { update: { resourceName: b.testing, amountMicros: Math.round(Number(p.testingDaily) * 1_000_000) }, updateMask: "amount_micros" } },
         { campaignBudgetOperation: { update: { resourceName: b.winners, amountMicros: Math.round(Number(p.winnersDaily) * 1_000_000) }, updateMask: "amount_micros" } },
@@ -234,7 +228,7 @@ function undoOperations(client: ClientConfig, row: ActionRow): unknown[] {
 
 export async function undoChange(id: string) {
   const client = loadClientConfig();
-  const row = await getAction(id, client.client_key);
+  const row = await getAction(id, client);
   if (!row) return { ok: false, status: 404, error: "change not found" };
   const state = changeState(row);
   if (state === "undone") return { ok: true, already: true, summary: describeChange(client, row) };
@@ -243,6 +237,22 @@ export async function undoChange(id: string) {
   }
   const ops = undoOperations(client, row);
   const ads = await adsOrThrow(client);
+  let budgetBefore;
+  if (row.tool==="rebalance_budgets") {
+    const detail=rec(res(row).detail), original=rec(detail.previous), applied=rec(detail.proposed);
+    budgetBefore = { testingDaily:Number(applied.testingDaily), winnersDaily:Number(applied.winnersDaily) };
+    const ids=[campaignId(client,"testing"),campaignId(client,"winners")];
+    if (!ids[0] || !ids[1]) return {ok:false,status:409,error:"Campaigns changed"};
+    const current=await liveBudgets(ads,[ids[0],ids[1]]);
+    for (const [i,role] of ["testing","winners"].entries()) {
+      const key=role+"Daily";
+      const now=current.find(r=>r.campaignId===ids[i]);
+      if (!now || now.resourceName!==rec(detail.budgetResources)[role] || now.daily!==Number(applied[key]) || !Number.isFinite(Number(original[key])))
+        return {ok:false,status:409,error:"Budgets changed since this action"};
+    }
+    if (budgetCapExceeded(Number(original.testingDaily),Number(original.winnersDaily),0,client.budget.max_total_daily_budget))
+      return {ok:false,status:409,error:"Restoring the budgets would exceed the cap"};
+  }
   // An undo is a write like any other: with writes.enabled off it is only
   // validated (validateOnly) and the change stays applied.
   if (!writesEnabled(client)) {
@@ -254,7 +264,7 @@ export async function undoChange(id: string) {
       error: "writes.enabled is false in the Google Ads client config — the undo was validated only, nothing changed in Google Ads.",
     };
   }
-  const out = await ads.mutate(ops, false);
+  const out = await ads.mutate(ops, false, budgetBefore);
   await getDb()
     .updateTable("google_ads_actions")
     .set({ undone_at: new Date(), undo_result: { resourceNames: out.resourceNames, by: "dashboard" } })
@@ -265,34 +275,43 @@ export async function undoChange(id: string) {
 
 export async function approveChange(id: string) {
   const client = loadClientConfig();
-  const row = await getAction(id, client.client_key);
+  const row = await getAction(id, client);
   if (!row) return { ok: false, status: 404, error: "change not found" };
   if (row.review_status !== "pending") return { ok: false, status: 409, error: `this change is ${changeState(row)}, not pending` };
+  const health = await getServingHealth(client);
+  const campaign = rec(row.input).campaign;
+  const affected = row.tool === "remove_negative" && (campaign === "testing" || campaign === "winners")
+    ? [health[campaign]] : [health.testing,health.winners];
+  if (affected.some(c => !c.healthy)) return {ok:false,status:409,error:"Serving health dropped. Check the account before approving."};
+  if (row.tool==="remove_negative") {
+    const i=rec(row.input);
+    if (i.campaign!=="testing" && i.campaign!=="winners") return {ok:false,status:409,error:"Invalid campaign"};
+    const result=await removeNegative(await adsOrThrow(client),client,{
+      campaign:i.campaign,resourceName:String(i.resourceName),approved:true,dryRun:!writesEnabled(client),
+    });
+    return finishApproval(client,row,result);
+  }
   if (row.tool !== "rebalance_budgets") return { ok: false, status: 400, error: `${row.tool} has no approval path` };
   const d = rec(res(row).detail);
   const prev = rec(d.previous);
   const next = rec(d.proposed);
   const ads = await adsOrThrow(client);
-  // Refuse a stale proposal: if someone moved the budgets since the agent
-  // proposed this, the "from" numbers a human approved are no longer true.
-  const testing = campaignId(client, "testing");
-  const winners = campaignId(client, "winners");
-  const live = await liveBudgets(ads, [testing!, winners!]);
-  const now = (cid2: string | null) => Math.round((live.find((l) => l.campaignId === cid2)?.daily ?? 0) * 100) / 100;
-  if (Math.abs(now(testing) - Number(prev.testingDaily)) > 0.01 || Math.abs(now(winners) - Number(prev.winnersDaily)) > 0.01) {
-    return {
-      ok: false,
-      status: 409,
-      error: `budgets changed since this was proposed (now Testers ${money(now(testing))}, Winners ${money(now(winners))}). Reject it; the agent will re-propose if it still makes sense.`,
-    };
-  }
+  const resources = rec(d.budgetResources);
   const result = await rebalanceBudgets(ads, client, {
     testingDaily: Number(next.testingDaily),
     winnersDaily: Number(next.winnersDaily),
     dryRun: !writesEnabled(client),
     approved: true,
+    expected:{
+      testingDaily:Number(prev.testingDaily), winnersDaily:Number(prev.winnersDaily),
+      testing:resources.testing, winners:resources.winners,
+    },
   });
-  if (!result.ok || !result.applied) return { ok: false, status: 502, error: result.error ?? result.blocked ?? "not applied", result };
+  return finishApproval(client,row,result);
+}
+
+async function finishApproval(client:ClientConfig,row:ActionRow,result:WriteResult) {
+  if (!result.ok || !result.applied) return { ok: false, status: result.blocked ? 409 : 502, error: result.error ?? result.blocked ?? "not applied", result };
   await getDb()
     .updateTable("google_ads_actions")
     .set({ review_status: "approved", resolved_at: new Date(), result })
@@ -303,7 +322,7 @@ export async function approveChange(id: string) {
 
 export async function rejectChange(id: string) {
   const client = loadClientConfig();
-  const row = await getAction(id, client.client_key);
+  const row = await getAction(id, client);
   if (!row) return { ok: false, status: 404, error: "change not found" };
   if (row.review_status !== "pending") return { ok: false, status: 409, error: `this change is ${changeState(row)}, not pending` };
   await getDb()
@@ -322,12 +341,12 @@ type StatRow = { cid: string; d: string; impr: number; clk: number; spend: numbe
 async function campaignDaily(client: ClientConfig, ids: string[], fromDate: string): Promise<StatRow[]> {
   const schema = schemaFromClient(client);
   if (!schema || !ids.length) return [];
-  const list = ids.map((id) => `'${quoteNumericId(id)}'`).join(", ");
-  const out = await warehouseQuery(`SELECT toString(id) AS cid, toString(toDate(date)) AS d,
+  const list = ids.map(id => quoteNumericId(id));
+  const out = await reportsQuery(`SELECT id AS cid, date::text AS d,
       sum(impressions) AS impr, sum(clicks) AS clk, sum(cost_micros) / 1e6 AS spend, sum(conversions) AS conv
     FROM ${schema}.campaign_stats
-    WHERE toString(id) IN (${list}) AND toDate(date) >= toDate('${fromDate.replace(/[^0-9-]/g, "")}')
-    GROUP BY cid, d`);
+    WHERE id  = ANY($1::text[]) AND date >= $2::date
+    GROUP BY cid, d`, [list,fromDate]);
   return (out.results as Record<string, unknown>[]).map((r) => ({
     cid: String(r.cid),
     d: String(r.d),
@@ -353,7 +372,7 @@ function isoDay(offset: number, from: string): string {
 }
 
 export async function digestData() {
-  const client = loadClientConfig();
+  const client = dashboardConfig();
   const db = getDb();
   const latest = await db
     .selectFrom("google_ads_runs")
@@ -369,6 +388,7 @@ export async function digestData() {
         .selectFrom("google_ads_actions")
         .selectAll()
         .where("client_key", "=", client.client_key)
+        .where("customer_id","=",cid(client))
         .where("created_at", ">=", new Date(new Date(latest.started_at).getTime() - 20 * 3_600_000))
         .orderBy("created_at", "asc")
         .execute()) as unknown as ActionRow[])
@@ -378,6 +398,7 @@ export async function digestData() {
     .selectFrom("google_ads_actions")
     .selectAll()
     .where("client_key", "=", client.client_key)
+    .where("customer_id","=",cid(client))
     .where("review_status", "=", "pending")
     .orderBy("created_at", "asc")
     .execute()) as unknown as ActionRow[];
@@ -392,13 +413,14 @@ export async function digestData() {
   const testing = campaignId(client, "testing");
   const winners = campaignId(client, "winners");
   const watch = dg?.watch_campaigns ?? [];
-  const asOfRow = await warehouseQuery(`SELECT toString(max(toDate(date))) AS d FROM ${schemaFromClient(client)}.campaign_stats`);
-  // Last COMPLETE day: the warehouse carries a partial row for today, which
+  const asOfRow = await reportsQuery(`SELECT complete_day::text AS d FROM sync_state JOIN ad_accounts USING(source,account)
+    WHERE source='google' AND report='campaignDays'`);
+  // Last COMPLETE day: the reports carries a partial row for today, which
   // made "yesterday" look like a traffic collapse on the first test render.
-  const todayET = new Date().toLocaleDateString("en-CA", { timeZone: "America/New_York" });
+  const todayET = snapshot.isoDaysAgo(0);
   const maxD = String((asOfRow.results[0] as Record<string, unknown>)?.d ?? "");
   const asOf = [maxD || isoDay(-1, todayET), isoDay(-1, todayET)].sort()[0];
-  const since = dg?.since ?? isoDay(-30, asOf);
+  const since = dg?.since || isoDay(-30, asOf);
   const from = [isoDay(-7, asOf), since].sort()[0];
   const rows = await campaignDaily(client, [testing, winners, ...watch.map((w) => w.id)].filter(Boolean) as string[], from);
   const block = (id: string | null) => {

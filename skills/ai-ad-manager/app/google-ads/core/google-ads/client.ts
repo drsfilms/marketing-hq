@@ -2,11 +2,7 @@ import { createRequire } from "node:module";
 import { adsCredentials } from "./config";
 import type { ClientConfig } from "./types";
 
-// Auth reuses the ad manager's existing Google Ads
-// connector (src/google.js — service account + domain-wide delegation +
-// developer token + MCC header) instead of the kit's SA-only GoogleAuth, so
-// the daily agent and the launch actuator can never drift apart on
-// credentials. API version follows GOOGLE_ADS_API_VERSION, same as launches.
+// The server and agent share one customer and write guard.
 type GoogleConnector = {
   apiVersion: string;
   configured: () => boolean;
@@ -36,11 +32,17 @@ function budgetError(kind: "read" | "write"): AdsApiError {
   return error;
 }
 
+export const snapshot = requireCjs("../../../src/google_reports.js") as {
+  read:<T>(name:string,options:{ids?:string[],start?:string,end?:string,group?:string})=>Promise<T[]>;
+  isoDaysAgo:(days:number)=>string;
+};
 export type AdsClient = {
+  report?: typeof snapshot.read;
   search: <T>(query: string) => Promise<T[]>;
   mutate: (
     operations: unknown[],
     validateOnly: boolean,
+    budgetBefore?: import("./policy").Amounts,
   ) => Promise<{ resourceNames: string[] }>;
 };
 
@@ -53,17 +55,14 @@ export async function createAdsClient(
   if (!creds) return null;
 
   const customerId = client.google_ads.customer_id.replace(/-/g, "");
-  const loginCustomerId = client.google_ads.login_customer_id.replace(
-    /-/g,
-    "",
-  );
+
   const envCustomer = google.customerId();
   if (envCustomer && envCustomer !== customerId) {
     throw new AdsApiError(
       `client.config customer_id ${customerId} does not match GOOGLE_ADS_CUSTOMER_ID ${envCustomer}`,
     );
   }
-  void loginCustomerId; // login-customer-id header comes from baseHeaders (GOOGLE_ADS_LOGIN_CUSTOMER_ID)
+
   let writesUsed = 0;
   let readsUsed = 0;
 
@@ -79,7 +78,7 @@ export async function createAdsClient(
     return true;
   };
 
-  // google.post carries the call on the active transport (Graphed connection, or the service's own keys)
+  // google.post carries the call on the active transport (the app connection, or the service's own keys)
   // and returns the REST JSON shape either way.
   const post = async (path: string, body: object): Promise<unknown> => {
     try {
@@ -92,6 +91,7 @@ export async function createAdsClient(
   };
 
   return {
+    report:snapshot.read,
     search: async <T>(query: string) => {
       const rows: T[] = [];
       let pageToken: string | undefined;
@@ -108,14 +108,16 @@ export async function createAdsClient(
       } while (pageToken);
       return rows;
     },
-    mutate: async (operations, validateOnly) => {
+    mutate: async (operations, validateOnly, budgetBefore) => {
       if (!reserveWrite(Math.max(operations.length, 1))) {
         throw budgetError("write");
       }
       const payload = (await post("googleAds:mutate", {
         mutateOperations: operations,
+        budgetBefore,
         validateOnly,
-      })) as { mutateOperationResponses?: Record<string, unknown>[] };
+      })) as { validateOnly?:boolean;mutateOperationResponses?: Record<string, unknown>[] };
+      if(!validateOnly && payload.validateOnly) throw new AdsApiError("Writes were disabled during this run");
       return { resourceNames: resourceNamesFromMutate(payload) };
     },
   };

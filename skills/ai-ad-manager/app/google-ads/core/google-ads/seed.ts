@@ -18,7 +18,7 @@ export type AccountKeywordSnapshot = {
   winners: { positives: KeywordPositive[]; negatives: KeywordNegative[] };
 };
 
-/** Warehouse keywords already on Testing / Winners. Setup uses this before DataForSEO. */
+/** Reports keywords already on Testing / Winners. Setup uses this before DataForSEO. */
 export async function listAccountKeywordSnapshot(
   client: ClientConfig,
 ): Promise<AccountKeywordSnapshot> {

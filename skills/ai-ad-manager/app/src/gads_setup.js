@@ -1,6 +1,5 @@
 "use strict";
 
-// Read-only setup checklist for the Google Ads agent (Graphed google-ads plugin).
 // Answers "what still has to happen before live management can be turned on?"
 // straight from the live account, so the dashboard never shows a stale to-do
 // list. Nothing here writes: every call is a GAQL search.
@@ -11,25 +10,14 @@
 //   - Search only (no Display, no search partners), US + CA
 //   - bids/optimizes to the ACCOUNT conversion goals (e.g. QUALIFIED_LEAD +
 //     CONVERTED_LEAD from the CRM), same as every other Search campaign — so the
-//     warehouse `conversions` the promotion bar reads are directly comparable
 //     with the account's other non-brand campaigns
 //   - shares the account's non-brand negative keyword lists
-//     (client.config.json setup.recommended_negative_lists)
+//     (Settings setup.recommended_negative_lists)
 //   - Testers + Winners budgets sum to <= budget.max_total_daily_budget
 
-const fs = require("fs");
-const path = require("path");
 const google = require("./google");
-
-const CONFIG_PATH = path.join(
-  __dirname,
-  "..",
-  process.env.GOOGLE_ADS_CONFIG_PATH || "clients/google-ads/client.config.json"
-);
-
-const QUALIFIED_ACTION = process.env.GOOGLE_ADS_QUALIFIED_ACTION || readPrimaryAction() || "Sign up";
 const GEO = { "2840": "United States", "2124": "Canada" };
-// Shared negative lists, per account (client.config.json `setup`):
+// Shared negative lists, per account (Settings `setup`):
 //   recommended_negative_lists: lists Testers / Winners should carry (the
 //     account's general non-brand negatives).
 //   avoid_negative_lists: lists that must NOT be attached because broad or
@@ -45,7 +33,7 @@ function setupLists(cfg) {
 }
 function readPrimaryAction() {
   try {
-    const cfg = JSON.parse(fs.readFileSync(CONFIG_PATH, "utf8"));
+    const cfg = require("./config_store").clientConfig();
     return (cfg.signals && cfg.signals.primary_action) || null;
   } catch { return null; }
 }
@@ -68,7 +56,7 @@ function landingPageAllowed(cfg, url) {
 }
 
 function loadConfig() {
-  return JSON.parse(fs.readFileSync(CONFIG_PATH, "utf8"));
+  return require("./config_store").clientConfig();
 }
 
 async function safe(label, fn) {
@@ -197,16 +185,17 @@ function rowsFor(result, id) {
 async function setupStatus() {
   const cfg = loadConfig();
   const checks = [];
+  const QUALIFIED_ACTION = readPrimaryAction() || "Sign up";
   const out = { qualifiedAction: QUALIFIED_ACTION, campaigns: {}, conversionAction: null, checks, errors: [] };
 
-  const connector = await safe("verify", () => google.verify());
-  if (!connector.ok || !connector.value.ok) {
+  const connection = await safe("verify", () => google.verify());
+  if (!connection.ok || !connection.value.ok) {
     checks.push(check("ads_api", "Google Ads API reachable", "fail",
-      connector.ok ? connector.value.error : connector.error, "Check GOOGLE_ADS_* secrets on the web service."));
+      connection.ok ? connection.value.error : connection.error, "Check GOOGLE_ADS_* secrets on the web service."));
     return out;
   }
   checks.push(check("ads_api", "Google Ads API reachable", "pass",
-    `${connector.value.account.name} (${connector.value.account.id}) via ${connector.value.apiVersion}`));
+    `${connection.value.account.name} (${connection.value.account.id}) via ${connection.value.apiVersion}`));
 
   // --- conversion action ---------------------------------------------------
   const actions = await safe("conversion actions", conversionActions);
@@ -227,11 +216,10 @@ async function setupStatus() {
     if (fbName) checks.push(fb
       ? check("conv_fallback", `"${fbName}" fallback action exists`, "pass",
           `id ${fb.id} · ${fb.category} · ${fb.allConversions30d.toFixed(1)} conv last 30d — counted per term via all_conversions, never bid on`)
-      : check("conv_fallback", `"${fbName}" fallback action exists`, "warn", "Not found — the PLG fallback will never fire.", "Fix signals.fallback_action in client.config.json."));
+      : check("conv_fallback", `"${fbName}" fallback action exists`, "warn", "Not found — the PLG fallback will never fire.", "Fix signals.fallback_action in Settings."));
   } else out.errors.push(actions.error);
 
   // Account-level conversion goals (Testers/Winners use ACCOUNT goals unless
-  // signals.testing_actions gives Testers a campaign goal). The warehouse `conversions` the promotion bar reads
   // = every PRIMARY action in these biddable categories.
   const acct = await safe("account goals", () => google.search(
     `SELECT customer_conversion_goal.category, customer_conversion_goal.origin, customer_conversion_goal.biddable
@@ -280,11 +268,11 @@ async function setupStatus() {
     const c = found.value[role];
     if (!c) {
       checks.push(check(`${role}_exists`, `"${name}" campaign exists`, "todo",
-        "Not found in the account.", `Create it in Google Ads (Search, US + CA, see the setup notes), then I'll put its id in client.config.json.`));
+        "Not found in the account.", `Create it in Google Ads (Search, US + CA, see the setup notes), then I'll put its id in Settings.`));
       continue;
     }
     checks.push(check(`${role}_exists`, `"${name}" campaign exists`, "pass", `id ${c.id} · ${c.status}`));
-    checks.push(check(`${role}_id`, `${name}: id set in client.config.json`, configuredId === c.id ? "pass" : "todo",
+    checks.push(check(`${role}_id`, `${name}: id set in Settings`, configuredId === c.id ? "pass" : "todo",
       configuredId ? `configured ${configuredId}, live ${c.id}` : `live id ${c.id}`,
       configuredId === c.id ? null : `Set campaigns.${role}_campaign_id = "${c.id}".`));
     checks.push(check(`${role}_channel`, `${name}: Search only`, c.channel === "SEARCH" && !c.display && !c.searchPartners ? "pass" : "fail",
@@ -336,7 +324,7 @@ async function setupStatus() {
           level === want ? "pass" : "fail",
           `goal level ${level}`,
           level === want ? null : want === "CAMPAIGN"
-            ? `Campaign settings → Goals → campaign-specific: ${testingActs.join(", ")}. Or clear signals.testing_actions in client.config.json.`
+            ? `Campaign settings → Goals → campaign-specific: ${testingActs.join(", ")}. Or clear signals.testing_actions in Settings.`
             : 'Campaign settings → Goals → "Use account-level goals". The Winners bar assumes account-goal conversions.'));
       }
       // shared negative lists
@@ -397,10 +385,10 @@ async function setupStatus() {
     }
   }
 
-  checks.push(check("writes", "Live writes enabled (writes.enabled in client.config.json)", cfg.writes.enabled ? "pass" : "todo",
+  checks.push(check("writes", "Live writes enabled (writes.enabled in Settings)", cfg.writes.enabled ? "pass" : "todo",
     cfg.writes.enabled ? "LIVE — mutates apply" : "OFF — every mutate is validateOnly",
     cfg.writes.enabled ? null : "Flip to true only after every item above passes."));
   return out;
 }
 
-module.exports = { setupStatus, QUALIFIED_ACTION };
+module.exports = { setupStatus };

@@ -1,14 +1,7 @@
 #!/usr/bin/env node
 "use strict";
 
-// stage-google-launch.js — LOCAL glue between /ad-copy and the cloud app for the
-// Google Ads channel. The sibling of stage-launch.js (which handles Meta image
-// ads). A Responsive Search Ad is text-only, so there's no image upload — this
-// just resolves RSA copy (from an /ad-copy TSV, a JSON file, or explicit flags),
-// assembles a channel:"google" launch package, and POSTs it to the private cloud
-// app via the Graphed auth cookie as a pending_approval launch. A person then
-// reviews / edits / approves in the app's Approvals view.
-//
+// Stage a responsive search ad for approval.
 // Usage:
 //   node bin/stage-google-launch.js --tsv <adcopy.tsv> --name <ad_name> \
 //        [--link <url>] [--path1 <p>] [--path2 <p>] [--adgroup <id>] [--print]
@@ -30,7 +23,6 @@
 
 const fs = require("fs");
 const path = require("path");
-const { execFileSync } = require("child_process");
 
 // APP_URL is checked only when posting, so --print works without it.
 const APP_URL = require("./_app").appUrl({ optional: true });
@@ -124,27 +116,7 @@ function resolveCopy(args) {
   return copy;
 }
 
-// --- app POST via Graphed auth cookie (same recipe as stage-launch.js) -------
-function graphedLaunchUrl() {
-  const json = execFileSync("graphed", ["services", "list", "--format", "json"], { encoding: "utf8" });
-  const svc = JSON.parse(json).services.find((s) => s.name === "web");
-  if (!svc || !svc.launch_url) throw new Error("could not resolve web service launch_url from `graphed services list`");
-  return svc.launch_url;
-}
-function postLaunch(pkg) {
-  const jar = require("./_app").cookieJar("stagegoogle");
-  execFileSync("curl", ["-sf", "-c", jar, "-L", graphedLaunchUrl(), "-o", "/dev/null"]);
-  const out = execFileSync(
-    "curl",
-    ["-sf", "-b", jar, "-X", "POST", "-H", "Content-Type: application/json",
-     "-d", JSON.stringify(pkg), `${APP_URL}/api/launch`],
-    { encoding: "utf8" }
-  );
-  try { fs.unlinkSync(jar); } catch {}
-  return JSON.parse(out);
-}
-
-// --- main --------------------------------------------------------------------
+const postLaunch=pkg=>require("./_app").post("/api/launch",pkg);
 function main() {
   const args = parseArgs(process.argv.slice(2));
   if (!args.name) die("--name <ad-name> is required");
@@ -191,7 +163,7 @@ function main() {
   }
 
   if (!APP_URL) require("./_app").appUrl(); // exits with a clear message
-  if (!pkg.link && !(pkg.copy && pkg.copy.link)) die("no --link given and clients/sources.json brand.site is empty");
+  if (!pkg.link && !(pkg.copy && pkg.copy.link)) die("no --link given and Settings brand.site is empty");
   console.log(`\n→ posting launch to ${APP_URL}/api/launch …`);
   let res;
   try {

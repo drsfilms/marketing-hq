@@ -1,12 +1,13 @@
+import {snapshot} from "./client";
 import { bestVariant, getAdTests } from "./adtests";
 import type { AdsClient } from "./client";
 import type { ClientConfig } from "./types";
-import { campaignId, fallbackActive, goalActions, normKey, primaryActions } from "./types";
-import { quoteNumericId } from "./warehouse";
+import { campaignId, fallbackActive, goalActions, wordKey, primaryActions } from "./types";
+import { quoteNumericId } from "./reports";
 
 // Conversion signals by ACTION and landing-page resolution for promotions.
 //
-// Why the Ads API and not the warehouse: the warehouse `conversions` column is
+// Why the Ads API and not the reports: the reports `conversions` column is
 // the campaign's goal total (Testers → signals.testing_actions when set;
 // Winners → the account goals, e.g. CRM qualified-lead uploads) and has
 // no per-action breakdown. The fallback needs signals.fallback_action counts per
@@ -42,12 +43,10 @@ type Row = {
   metrics?: { clicks?: string | number; costMicros?: string | number; allConversions?: string | number };
 };
 
-function isoDaysAgo(days: number): string {
-  return new Date(Date.now() - days * 86_400_000).toISOString().slice(0, 10);
-}
+const isoDaysAgo = snapshot.isoDaysAgo;
 
 export async function getTermSignals(
-  ads: Pick<AdsClient, "search">,
+  ads: Pick<AdsClient, "search" | "report">,
   client: ClientConfig,
   campaign: "testing" | "winners" = "testing",
 ): Promise<SignalsSnapshot | null> {
@@ -58,15 +57,15 @@ export async function getTermSignals(
   const range = `segments.date BETWEEN '${isoDaysAgo(cfg.lookback_days)}' AND '${isoDaysAgo(0)}'`;
 
   const [spend, conv] = await Promise.all([
-    ads.search<Row>(`SELECT search_term_view.search_term, ad_group.id, metrics.clicks, metrics.cost_micros
+    ads.report ? ads.report<Row>("searchTermDays",{ids:[key],start:isoDaysAgo(cfg.lookback_days),end:isoDaysAgo(0)}) : ads.search<Row>(`SELECT search_term_view.search_term, ad_group.id, metrics.clicks, metrics.cost_micros
       FROM search_term_view WHERE campaign.id = ${key} AND ${range}`),
-    ads.search<Row>(`SELECT search_term_view.search_term, ad_group.id, segments.conversion_action_name, metrics.all_conversions
+    ads.report ? ads.report<Row>("termConversions",{ids:[key],start:isoDaysAgo(cfg.lookback_days),end:isoDaysAgo(0)}) : ads.search<Row>(`SELECT search_term_view.search_term, ad_group.id, segments.conversion_action_name, metrics.all_conversions
       FROM search_term_view WHERE campaign.id = ${key} AND ${range} AND metrics.all_conversions > 0`),
   ]);
 
   const byTerm = new Map<string, TermSignal>();
   const get = (raw: string, adGroupId: string | null): TermSignal => {
-    const k = normKey(raw);
+    const k = wordKey(raw);
     let row = byTerm.get(k);
     if (!row) {
       row = { term: k, adGroupId, clicks: 0, cost: 0, primary: 0, fallback: 0, offline: 0 };
@@ -141,7 +140,7 @@ export function fallbackQualifies(
       reason: `Testers has ${snap.totals.primary.toFixed(1)} ${snap.primaryAction} conversions (≥ ${cfg.fallback_when_primary_below}) — judge on the primary action`,
     };
   }
-  const signal = snap.terms.find((t) => t.term === normKey(term));
+  const signal = snap.terms.find((t) => t.term === wordKey(term));
   if (!signal) return { ok: false, reason: "term not found in Testers search terms" };
   if (signal.fallback < cfg.fallback_min_conversions) {
     return { ok: false, signal, reason: `${signal.fallback} ${cfg.fallback_action} < ${cfg.fallback_min_conversions}` };
@@ -218,7 +217,7 @@ export function segmentPage(client: ClientConfig, text: string): { url: string; 
  *  3. promotion.landing_page_url.
  */
 export async function resolvePromotionLandingPage(
-  ads: Pick<AdsClient, "search">,
+  ads: Pick<AdsClient, "search" | "report">,
   client: ClientConfig,
   adGroupId: string | null,
   term = "",
@@ -258,11 +257,11 @@ export async function resolvePromotionLandingPage(
   }
   if (adGroupId) {
     const gid = quoteNumericId(adGroupId, "ad group id");
-    const rows = await ads
+    const rows = await (ads.report ? ads.report<{adGroup?:{name?:string},adGroupAd?:{ad?:{finalUrls?:string[]}}}>("ads",{group:gid}) : ads
       .search<{ adGroup?: { name?: string }; adGroupAd?: { ad?: { finalUrls?: string[] } } }>(
         `SELECT ad_group.name, ad_group_ad.ad.final_urls FROM ad_group_ad
          WHERE ad_group.id = ${gid} AND ad_group_ad.status = 'ENABLED'`,
-      )
+      ))
       .catch(() => []);
     for (const r of rows) {
       const url = r.adGroupAd?.ad?.finalUrls?.[0];

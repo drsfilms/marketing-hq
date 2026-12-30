@@ -2,3 +2,7 @@ node_modules/
 .env*
 npm-debug.log*
 .DS_Store
+
+# Made by shared/web/app.mjs
+.cloudflare/
+packages/client/

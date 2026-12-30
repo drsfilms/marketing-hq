@@ -1,0 +1,78 @@
+{
+  "slug": "ai-ad-manager",
+  "name": "AI Ad Manager",
+  "port": 3000,
+  "health": "/health",
+  "busy": "/api/busy",
+  "size": "standard-1",
+  "files": true,
+  "env": [
+    "DATABASE_URL",
+    "META_ACCESS_TOKEN",
+    "META_AD_ACCOUNT_ID",
+    "META_IG_ACTOR_ID",
+    "META_PAGE_ID",
+    "META_API_VERSION",
+    "GOOGLE_ADS_CREDENTIALS",
+    "GOOGLE_ADS_DEVELOPER_TOKEN",
+    "GOOGLE_ADS_LOGIN_CUSTOMER_ID",
+    "GOOGLE_ADS_CUSTOMER_ID",
+    "GOOGLE_ADS_API_VERSION",
+    "GOOGLE_DEFAULT_AD_GROUP_ID",
+    "GOOGLE_DEFAULT_AD_GROUP_NAME",
+    "HUBSPOT_TOKEN",
+    "REDDIT_AD_ACCOUNT_ID",
+    "REDDIT_CLIENT_ID",
+    "REDDIT_CLIENT_SECRET",
+    "REDDIT_REDIRECT_URI",
+    "TOKEN_KEY",
+    "ALLOWED_ORIGINS",
+    "EDITOR_ALLOWED_HOSTS",
+    "EDITOR_CHROMIUM_SANDBOX"
+  ],
+  "required": [
+    "DATABASE_URL"
+  ],
+  "vars": {
+    "ACTUATOR_LIVE": "false",
+    "PAUSER_LIVE": "false",
+    "DAILY_LIMIT_USD": "5"
+  },
+  "publicPaths": [
+    "^/api/reddit/callback$"
+  ],
+  "jobs": [
+    {
+      "name": "sync",
+      "command": "node src/sync.js",
+      "cron": "0 */6 * * *",
+      "timezone": "America/New_York",
+      "timeoutSeconds": 3600,
+      "retries": 0
+    },
+    {
+      "name": "pause-sweep",
+      "command": "node src/job_pause_sweep.js",
+      "cron": "0 9 * * *",
+      "timezone": "America/New_York",
+      "timeoutSeconds": 3600,
+      "retries": 0
+    },
+    {
+      "name": "gads-core-daily",
+      "command": "node src/job_gcore.js",
+      "cron": "0 9 * * *",
+      "timezone": "America/New_York",
+      "timeoutSeconds": 3600,
+      "retries": 0
+    },
+    {
+      "name": "google-ads-daily",
+      "command": "node --import tsx google-ads/jobs/google-ads-daily.ts",
+      "cron": "0 10 * * *",
+      "timezone": "America/New_York",
+      "timeoutSeconds": 3600,
+      "retries": 0
+    }
+  ]
+}

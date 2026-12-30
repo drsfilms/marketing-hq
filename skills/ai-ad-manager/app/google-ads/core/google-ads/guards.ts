@@ -1,5 +1,5 @@
 import type { CampaignRole, ClientConfig } from "./types";
-import { campaignId, normKey } from "./types";
+import { campaignId, wordKey } from "./types";
 
 export type BlockReason =
   | "brand_protection"
@@ -14,7 +14,7 @@ export type BlockReason =
   | "budget_cap"
   | "budget_step"
   | "ads_credentials_missing"
-  | "warehouse_stale"
+  | "reports_stale"
   | "below_threshold"
   | "competitor_brand"
   | "own_brand"
@@ -25,6 +25,7 @@ export type BlockReason =
   | "not_in_campaign"
   | "last_enabled_ad"
   | "insufficient_evidence"
+  | "recent_decision"
   | "protected_negative";
 
 export type WriteResult = {
@@ -65,8 +66,8 @@ export function blocksTargetKeyword(
   term: string,
   targetKeyword: string,
 ): boolean {
-  const a = normKey(term);
-  const b = normKey(targetKeyword);
+  const a = wordKey(term);
+  const b = wordKey(targetKeyword);
   if (a === b) return true;
   return a.length > 0 && b.length > 0 && (a.includes(b) || b.includes(a));
 }
@@ -76,7 +77,8 @@ export function budgetStepExceeded(
   next: number,
   maxShiftPct: number,
 ): boolean {
-  if (current <= 0) return next > 0 && maxShiftPct <= 0;
+  if (!Number.isFinite(current) || !Number.isFinite(next) || current < 0 || next < 0) return true;
+  if (current === 0) return next !== 0;
   return Math.abs(next - current) / current > maxShiftPct + 1e-9;
 }
 

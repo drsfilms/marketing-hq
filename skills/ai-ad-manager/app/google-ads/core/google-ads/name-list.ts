@@ -65,7 +65,7 @@ export function formatDroppedNameListNote(
     (row) =>
       `${row.label} (${row.entries.map((entry) => `"${entry}"`).join(", ")})`,
   );
-  return `Config dropped non-name entries that cannot match a search term: ${parts.join("; ")}. promote_search_term still uses the LLM judge for those. Fix the list in client.config.json.`;
+  return `Config dropped non-name entries that cannot match a search term: ${parts.join("; ")}. promote_search_term still uses the LLM judge for those. Fix the list in Settings.`;
 }
 
 /** Appended so headlineOf() still reads the agent summary / failure reason. */

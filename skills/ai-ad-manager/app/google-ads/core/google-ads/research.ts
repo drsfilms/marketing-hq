@@ -1,15 +1,7 @@
 import { createRequire } from "node:module";
 import { normKey, type ClientConfig } from "./types";
 
-// The account's own DataForSEO login (src/dataforseo.js). Used when
-// DATAFORSEO_AUTH is set; otherwise research falls back to Graphed's catalog.
-type DataForSeoClient = {
-  configured: () => boolean;
-  call: (path: string, task: Record<string, unknown>) => Promise<unknown>;
-  endpointForCatalogTool: (tool: string) => string | null;
-};
-const requireCjs = createRequire(import.meta.url);
-const dataforseo = requireCjs("../../../src/dataforseo.js") as DataForSeoClient;
+const { lookup } = createRequire(import.meta.url)("../../../src/research.js");
 
 export const SITE_KEYWORDS_TOOL = "dataforseo:google_ads.keywords_for_site.live";
 export const KEYWORD_IDEAS_TOOL = "dataforseo:labs.keyword_ideas.live";
@@ -237,18 +229,7 @@ async function defaultToolsRunner(
   tool: string,
   input: Record<string, string | number | string[]>,
 ): Promise<unknown> {
-  const endpoint = dataforseo.endpointForCatalogTool(tool);
-  if (endpoint && dataforseo.configured()) {
-    return dataforseo.call(endpoint, input);
-  }
-  const { Graphed } = await import("@graphed-inc/sdk");
-  const graphed = new Graphed();
-  if (!graphed.isConfigured()) {
-    throw new Error(
-      "Missing GRAPHED_TOKEN. Run through `graphed dev run` so Graphed can call the DataForSEO catalog.",
-    );
-  }
-  return graphed.tools.run(tool, input);
+  return lookup(tool === SITE_KEYWORDS_TOOL ? "keywords_for_site/live" : "keyword_ideas/live",input);
 }
 
 function mergeKeywords(
@@ -278,6 +259,10 @@ export async function researchSeedKeywords(
     run?: ToolsRunner;
   } = {},
 ): Promise<ResearchResult> {
+  if (!input.run) {
+    const { paid } = await import("./model");
+    return paid.withRun("research",0.10,() => researchSeedKeywords(client,{...input,run:defaultToolsRunner}));
+  }
   const target = researchTarget(client, input.target);
   const limit = input.limit ?? client.seed.max_keywords;
   const run = input.run ?? defaultToolsRunner;
@@ -300,6 +285,7 @@ export async function researchSeedKeywords(
       locationCode: client.seed.location_code,
       languageCode: client.seed.language_code,
     });
+    if (isRecord(sitePayload) && sitePayload.provider==="Google Ads") toolsUsed[0]="Google Keyword Planner (site)";
     const siteRows = extractKeywordRows(sitePayload, "site");
     let fetchedRows = siteRows.length;
     let keywords = filterResearchKeywords(siteRows, client, {
@@ -317,6 +303,7 @@ export async function researchSeedKeywords(
           locationCode: client.seed.location_code,
           languageCode: client.seed.language_code,
         });
+        if (isRecord(ideasPayload) && ideasPayload.provider==="Google Ads") toolsUsed[toolsUsed.length-1]="Google Keyword Planner (keywords)";
         const ideaRows = extractKeywordRows(ideasPayload, "ideas");
         fetchedRows += ideaRows.length;
         keywords = mergeKeywords(
@@ -331,7 +318,7 @@ export async function researchSeedKeywords(
     if (keywords.length === 0) {
       const reason =
         fetchedRows === 0
-          ? "DataForSEO returned no usable keywords"
+          ? "Research returned no usable keywords"
           : `catalog returned ${fetchedRows} rows but none survived filtering (2+ tokens, not brand-only, known search volume >= ${client.seed.min_search_volume})`;
       return {
         target,
@@ -347,7 +334,7 @@ export async function researchSeedKeywords(
       target,
       toolsUsed,
       keywords: [],
-      error: error instanceof Error ? error.message : "DataForSEO research failed",
+      error: error instanceof Error ? error.message : "Keyword research failed",
     };
   }
 }

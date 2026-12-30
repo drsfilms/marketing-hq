@@ -4,8 +4,7 @@
 //
 // Covers the account's big, established campaigns (PMax, non-brand Search,
 // competitors, brand, Demand Gen video, …: the `campaigns` map in the config) —
-// NOT the agent's Testers/Winners pair (that is the Mastra agent in google-ads/). Config lives in
-// clients/google-ads/core_automation.json.
+// Settings under Core automation.
 //
 // Three outputs, one daily cloud job (src/job_gcore.js):
 //   1. ALERTS (read-only)       expensive clicks, non-Search spend in a Search
@@ -25,52 +24,41 @@
 // Auto pauses and bid limits are deliberately left out: they were judged not
 // useful. Don't add them back without asking the account owner.
 
-const fs = require("fs");
-const path = require("path");
 const crypto = require("crypto");
-const warehouse = require("./warehouse");
-
-const CONFIG_PATH = path.join(__dirname, "..", "clients", "google-ads", "core_automation.json");
-const AGENT_CONFIG_PATH = path.join(__dirname, "..", "clients", "google-ads", "client.config.json");
-
+const store = require("./config_store");
+const sync = require("./sync");
 function config() {
-  const c = JSON.parse(fs.readFileSync(CONFIG_PATH, "utf8"));
-  let agent = {};
-  try { agent = JSON.parse(fs.readFileSync(AGENT_CONFIG_PATH, "utf8")); } catch { /* optional */ }
+  const c = structuredClone(store.get("core_automation"));
+  const agent = store.clientConfig();
   // One competitor/brand list for the whole account — the Testers agent's.
   c.competitorNames = (agent.promotion && agent.promotion.competitor_names) || [];
   c.brandTerms = (agent.promotion && agent.promotion.brand_terms) || [];
-  c.campaignIds = Object.keys(c.campaigns).filter((id) => /^\d+$/.test(id));
+  c.campaignIds = Object.keys(c.campaigns).filter((id) => /^\d+$/.test(id) && c.campaigns[id].enabled!==false);
   return c;
 }
 
 // --- small helpers -------------------------------------------------------------
-const S = (c) => c.schema; // google ads schema
-const idList = (ids) => ids.filter((id) => /^\d+$/.test(String(id))).join(",");
+const idList = ids => ids;
 const num = (v) => Number(v) || 0;
 const r0 = (n) => Math.round(num(n));
 
-async function q(sql) {
-  const res = await warehouse.query(sql);
-  return res.results || [];
+// Bind every value, including arrays of campaign ids.
+async function q(parts,...args) {
+  const sql = parts.reduce((s,p,i) => s + (i ? "$" + i : "") + p,"");
+  return (await require("./db").pool.query(sql,args)).rows;
 }
-
-// Dates are computed in America/New_York (the account's time zone by default).
-// The warehouse's main sync lands ~midnight ET, so at 9am ET "yesterday" is
-// close to complete; rules that need a COMPLETE day use D-2 as their end.
 function dayET(offset = 0) {
-  const now = new Date(Date.now() + offset * 86400000);
-  return new Intl.DateTimeFormat("en-CA", { timeZone: "America/New_York" }).format(now); // YYYY-MM-DD
+  return sync.shift(sync.today(store.zone("google")), offset);
 }
 
-const norm = (t) => String(t || "").toLowerCase().replace(/\s+/g, " ").trim();
+const norm = require("./words");
 const words = (t) => norm(t).split(" ").filter(Boolean);
 // Crude stemmer, only for "is this a close variant of our own keyword":
 // booking/book → book, delivery/deliver → deliv.
 const stem = (w) => { const b = w.replace(/(ations?|ings?|ers?|ed|es|s|e)$/, ""); return (b.length >= 3 ? b : w).slice(0, 5); };
 const STOP = new Set(["for", "the", "a", "an", "of", "in", "on", "to", "and", "with", "my", "your", "vs"]);
 const stems = (t) => words(t).filter((w) => !STOP.has(w)).map(stem);
-const wordRe = (w) => new RegExp(`(^|[^a-z0-9])${w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}([^a-z0-9]|$)`);
+const wordRe = w => new RegExp(`(^| )${w}( |$)`);
 
 // Does an existing negative already block this term?
 // EXACT: identical. PHRASE: the phrase appears in order as whole words.
@@ -99,18 +87,11 @@ function validKeywordText(t) {
 // Campaign metadata (current name / channel / bidding / geo mode)
 // ===========================================================================
 async function campaignMeta(c) {
-  const ids = idList(c.campaignIds);
-  const rows = await q(`
-    SELECT id, argMax(name, updated_at) AS nm, argMax(status, updated_at) AS st,
-           argMax(advertising_channel_type, updated_at) AS ch
-    FROM ${S(c)}.campaign_history WHERE id IN (${ids}) GROUP BY id`);
-  const bid = await q(`
-    SELECT campaign_id, argMax(type, updated_at) AS bt, argMax(target_cpa_micros, updated_at) AS tcpa,
-           argMax(target_roas, updated_at) AS troas, argMax(cpc_bid_ceiling_micros, updated_at) AS ceil
-    FROM ${S(c)}.campaign_bidding_strategy_history WHERE campaign_id IN (${ids}) GROUP BY campaign_id`);
-  const geo = await q(`
-    SELECT campaign_id, argMax(positive_geo_target_type, updated_at) AS pos
-    FROM ${S(c)}.campaign_geo_target_type_setting_history WHERE campaign_id IN (${ids}) GROUP BY campaign_id`);
+  const rows = await q`SELECT id, name nm, status st, advertising_channel_type ch,id campaign_id,
+    data->>'biddingStrategyType' bt,(data->>'targetCpa')::numeric*1e6 tcpa,data->>'targetRoas' troas,
+    (data->>'cpcBidCeiling')::numeric*1e6 ceil,data->>'positiveGeoTargetType' pos
+    FROM google.campaign_history WHERE id=ANY(${c.campaignIds}::text[])`;
+  const bid = rows, geo = rows;
   const out = {};
   for (const id of c.campaignIds) {
     const r = rows.find((x) => String(x.id) === id) || {};
@@ -141,13 +122,13 @@ async function campaignMeta(c) {
 // "cpc" is that term's average for the day — a single $400 click shows as $400.
 async function alertExpensiveClicks(c, meta) {
   const d1 = dayET(-1);
-  const rows = await q(`
+  const rows = await q`
     SELECT campaign_id, search_term, sum(cost_micros)/1e6 AS sp, sum(clicks) AS cl, sum(conversions) AS cv
-    FROM ${S(c)}.search_term_stats
-    WHERE campaign_id IN (${idList(c.campaignIds)}) AND date = '${d1}' AND clicks > 0
+    FROM google.search_term_stats
+    WHERE campaign_id=ANY(${idList(c.campaignIds)}::text[]) AND date = ${d1} AND clicks > 0
     GROUP BY campaign_id, search_term
-    HAVING sp / cl >= ${num(c.alerts.expensive_click_cpc)}
-    ORDER BY sp DESC LIMIT 15`);
+    HAVING sum(cost_micros)/1e6/sum(clicks) >= ${num(c.alerts.expensive_click_cpc)}
+    ORDER BY sp DESC LIMIT 15`;
   return rows.map((r) => ({
     type: "expensive_click",
     severity: "warn",
@@ -163,11 +144,11 @@ async function alertExpensiveClicks(c, meta) {
 async function alertNetworkLeak(c, meta) {
   const search = c.campaignIds.filter((id) => meta[id].channel === "SEARCH");
   if (!search.length) return [];
-  const rows = await q(`
+  const rows = await q`
     SELECT id, ad_network_type AS net, sum(cost_micros)/1e6 AS sp, sum(conversions) AS cv
-    FROM ${S(c)}.campaign_stats
-    WHERE id IN (${idList(search)}) AND date BETWEEN '${dayET(-3)}' AND '${dayET(-1)}' AND ad_network_type != 'SEARCH'
-    GROUP BY id, net HAVING sp >= ${num(c.alerts.leak_min_spend_3d)} ORDER BY sp DESC`);
+    FROM google.campaign_stats
+    WHERE id=ANY(${idList(search)}::text[]) AND date BETWEEN ${dayET(-3)} AND ${dayET(-1)} AND ad_network_type != 'SEARCH'
+    GROUP BY id, net HAVING sum(cost_micros)/1e6 >= ${num(c.alerts.leak_min_spend_3d)} ORDER BY sp DESC`;
   return rows.map((r) => ({
     type: "network_leak",
     severity: "high",
@@ -182,102 +163,35 @@ function netLabel(n) {
 }
 
 // Settings changes since the previous run (or the last 7 days on the first run).
-// History tables snapshot on every sync, so only rows whose VALUES differ from
-// the row before them count as a change.
-async function alertChanges(c, meta, sinceIso) {
-  const ids = idList(c.campaignIds);
-  const since = sinceIso || new Date(Date.now() - 7 * 86400000).toISOString();
-  const lookback = new Date(new Date(since).getTime() - 45 * 86400000).toISOString().slice(0, 19).replace("T", " ");
-  const specs = [
-    {
-      what: "bidding",
-      sql: `SELECT campaign_id AS k, updated_at, type, round(target_cpa_micros/1e6) AS tcpa, target_roas AS troas, round(cpc_bid_ceiling_micros/1e6) AS ceiling
-            FROM ${S(c)}.campaign_bidding_strategy_history WHERE campaign_id IN (${ids}) AND updated_at >= '${lookback}' ORDER BY k, updated_at`,
-    },
-    {
-      what: "budget",
-      sql: `SELECT campaign_id AS k, updated_at, round(amount_micros/1e6) AS daily_budget
-            FROM ${S(c)}.campaign_budget_history WHERE campaign_id IN (${ids}) AND updated_at >= '${lookback}' ORDER BY k, updated_at`,
-    },
-    {
-      what: "networks",
-      sql: `SELECT campaign_id AS k, updated_at, target_content_network AS display, target_search_network AS search_partners, target_partner_search_network AS partner_network
-            FROM ${S(c)}.campaign_network_setting_history WHERE campaign_id IN (${ids}) AND updated_at >= '${lookback}' ORDER BY k, updated_at`,
-    },
-    {
-      what: "campaign",
-      sql: `SELECT id AS k, updated_at, status, name, ai_max_setting_enable_ai_max AS ai_max
-            FROM ${S(c)}.campaign_history WHERE id IN (${ids}) AND updated_at >= '${lookback}' ORDER BY k, updated_at`,
-    },
-    {
-      what: "geo",
-      sql: `SELECT campaign_id AS k, updated_at, positive_geo_target_type AS geo_mode
-            FROM ${S(c)}.campaign_geo_target_type_setting_history WHERE campaign_id IN (${ids}) AND updated_at >= '${lookback}' ORDER BY k, updated_at`,
-    },
-  ];
+async function alertChanges(c,meta,sinceIso) {
+  const since = sinceIso || new Date(Date.now()-7*86400000).toISOString();
+  const changes = await q`SELECT report,previous,current_value,changed_at FROM setting_changes
+    JOIN ad_accounts USING(source,account) WHERE source='google' AND report IN ('campaigns','keywords')
+    AND changed_at>${since} ORDER BY changed_at`;
   const out = [];
-  for (const spec of specs) {
-    let rows;
-    try { rows = await q(spec.sql); } catch (e) { console.warn(`[gcore] change scan ${spec.what} failed: ${e.message}`); continue; }
-    const prev = {};
-    for (const r of rows) {
-      const k = String(r.k);
-      const vals = { ...r };
-      delete vals.k; delete vals.updated_at;
-      const p = prev[k];
-      prev[k] = vals;
-      if (!p) continue;
-      const diff = Object.keys(vals).filter((f) => String(p[f]) !== String(vals[f]));
-      if (!diff.length) continue;
-      if (new Date(String(r.updated_at).replace(" ", "T") + "Z") <= new Date(since)) continue;
-      out.push({
-        type: "change",
-        severity: "info",
-        campaignId: k,
-        campaign: meta[k]?.label,
-        text: `${diff.filter((f) => !(spec.what === "bidding" && diff.includes("type") && f !== "type" && isEmptyVal(vals[f]))).map((f) => `${FIELD_LABEL[f] || f} ${fmtField(f, p[f])} → ${fmtField(f, vals[f])}`).join(", ")} (${fmtWhen(r.updated_at)})`,
-        metrics: { what: spec.what, at: r.updated_at, before: pick(p, diff), after: pick(vals, diff) },
-      });
+  const groups = {
+    bidding: { type:"biddingStrategyType",tcpa:"targetCpa",troas:"targetRoas",ceiling:"cpcBidCeiling" },
+    networks: { display:"targetContentNetwork",search_partners:"targetSearchNetwork",partner_network:"targetPartnerSearchNetwork" },
+    campaign: { name:"name",status:"status",ai_max:"enableAiMax" },geo:{ geo_mode:"positiveGeoTargetType" },
+    budget: { daily_budget:"budgetAmount" },
+  };
+  for (const {report,previous,current_value:next,changed_at:at} of changes) {
+    const row = next || previous, id = report === "keywords" ? row.campaignId : row.id;
+    if (!meta[id]) continue;
+    const add = (text,metrics) => out.push({ type:"change",severity:"info",campaignId:id,campaign:meta[id].label,text,metrics:{at,...metrics} });
+    if (report === "keywords") {
+      if (previous?.status !== next?.status) add(`${row.negative ? "negative" : "keyword"} ${!next ? "removed" : !previous ? "added" : next.status}: ${row.text}`,{what:"keyword"});
+      continue;
     }
-  }
-
-  // Keyword adds / pauses / removals in these campaigns — one summary line each.
-  try {
-    const kw = await q(`
-      WITH ag AS (SELECT id, argMax(campaign_id, updated_at) AS cid FROM ${S(c)}.ad_group_history GROUP BY id)
-      SELECT ag.cid AS k, k.ad_group_id AS g, k.id AS kid, k.updated_at AS updated_at, k.status AS status, k.keyword_text AS kw, k.negative AS neg
-      FROM ${S(c)}.ad_group_criterion_history AS k INNER JOIN ag ON ag.id = k.ad_group_id
-      WHERE ag.cid IN (${ids}) AND k.type = 'KEYWORD' AND k.updated_at >= '${lookback}'
-      ORDER BY g, kid, updated_at`);
-    const prev = {};
-    const summary = {};
-    for (const r of kw) {
-      const key = `${r.g}~${r.kid}`;
-      const p = prev[key];
-      prev[key] = r;
-      const after = new Date(String(r.updated_at).replace(" ", "T") + "Z") > new Date(since);
-      if (!after) continue;
-      let ev = null;
-      if (!p) ev = r.neg ? "negative added" : "keyword added";
-      else if (p.status !== r.status) ev = `${r.neg ? "negative" : "keyword"} ${String(r.status).toLowerCase()}`;
-      if (!ev) continue;
-      const s = (summary[r.k] ||= {});
-      (s[ev] ||= []).push(r.kw);
-    }
-    for (const [k, evs] of Object.entries(summary)) {
-      for (const [ev, list] of Object.entries(evs)) {
-        out.push({
-          type: "change",
-          severity: "info",
-          campaignId: String(k),
-          campaign: meta[String(k)]?.label,
-          text: `${list.length} ${ev}: ${list.slice(0, 6).map((x) => `"${x}"`).join(", ")}${list.length > 6 ? "…" : ""}`,
-          metrics: { what: "keywords", event: ev, keywords: list },
-        });
+    for (const [what,cols] of Object.entries(groups)) {
+      const before = {}, after = {}, text = [];
+      for (const [k,key] of Object.entries(cols)) {
+        if (previous?.[key] === next?.[key]) continue;
+        before[k] = previous?.[key]; after[k] = next?.[key];
+        text.push(`${FIELD_LABEL[k]} ${fmtField(k,before[k])} → ${fmtField(k,after[k])}`);
       }
+      if (text.length) add(text.join(", ")+" ("+fmtWhen(at)+")",{what,before,after});
     }
-  } catch (e) {
-    console.warn(`[gcore] keyword change scan failed: ${e.message}`);
   }
   return out;
 }
@@ -300,7 +214,7 @@ function fmtField(f, v) {
   return fmtVal(v);
 }
 function fmtWhen(ts) {
-  return new Date(String(ts).replace(" ", "T") + "Z").toLocaleString("en-US", { timeZone: "America/New_York", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) + " ET";
+  return new Date(ts).toLocaleString("en-US", { timeZone: store.zone("google"), month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
 }
 const pick = (o, ks) => Object.fromEntries(ks.map((k) => [k, o[k]]));
 function fmtVal(v) {
@@ -320,12 +234,12 @@ async function alertQuiet(c, meta) {
   const start = dayET(-(w + 1));
   const bStart = dayET(-(w + 61));
   const bEnd = dayET(-(w + 2));
-  const rows = await q(`
+  const rows = await q`
     SELECT id,
-           sumIf(conversions, date BETWEEN '${start}' AND '${end}') AS recent,
-           sumIf(conversions, date BETWEEN '${bStart}' AND '${bEnd}') / 60 * ${w} AS expected,
-           sumIf(cost_micros, date BETWEEN '${start}' AND '${end}') / 1e6 AS sp
-    FROM ${S(c)}.campaign_stats WHERE id IN (${idList(c.campaignIds)}) GROUP BY id`);
+           coalesce(sum(conversions) FILTER (WHERE date BETWEEN ${start} AND ${end}),0) AS recent,
+           coalesce(sum(conversions) FILTER (WHERE date BETWEEN ${bStart} AND ${bEnd}),0) / 60 * ${w} AS expected,
+           coalesce(sum(cost_micros) FILTER (WHERE date BETWEEN ${start} AND ${end}),0) / 1e6 AS sp
+    FROM google.campaign_stats WHERE id=ANY(${idList(c.campaignIds)}::text[]) GROUP BY id`;
   const out = [];
   const tot = rows.reduce((a, r) => ({ recent: a.recent + num(r.recent), expected: a.expected + num(r.expected) }), { recent: 0, expected: 0 });
   if (tot.recent === 0 && tot.expected >= num(c.alerts.quiet_min_expected)) {
@@ -357,11 +271,11 @@ async function alertQuiet(c, meta) {
 // Yesterday's spend ≥ 2× the trailing 14-day average and ≥ $500 above it.
 // Yesterday may still be partial, which only makes this more conservative.
 async function alertSpendSpike(c, meta) {
-  const rows = await q(`
+  const rows = await q`
     SELECT id,
-           sumIf(cost_micros, date = '${dayET(-1)}') / 1e6 AS y,
-           sumIf(cost_micros, date BETWEEN '${dayET(-15)}' AND '${dayET(-2)}') / 1e6 / 14 AS avg14
-    FROM ${S(c)}.campaign_stats WHERE id IN (${idList(c.campaignIds)}) GROUP BY id`);
+           coalesce(sum(cost_micros) FILTER (WHERE date = ${dayET(-1)}),0) / 1e6 AS y,
+           coalesce(sum(cost_micros) FILTER (WHERE date BETWEEN ${dayET(-15)} AND ${dayET(-2)}),0) / 1e6 / 14 AS avg14
+    FROM google.campaign_stats WHERE id=ANY(${idList(c.campaignIds)}::text[]) GROUP BY id`;
   return rows
     .filter((r) => num(r.avg14) > 0 && num(r.y) >= num(r.avg14) * num(c.alerts.spike_ratio) && num(r.y) - num(r.avg14) >= num(c.alerts.spike_min_extra))
     .map((r) => ({
@@ -377,13 +291,9 @@ async function alertSpendSpike(c, meta) {
 // Enabled ads that Google disapproved. `prevIds` = ads already reported, so a
 // long-running disapproval is a one-line reminder, not a daily wall.
 async function alertDisapproved(c, meta, prevIds = new Set()) {
-  const rows = await q(`
-    WITH ag AS (SELECT id, argMax(campaign_id, updated_at) AS cid, argMax(status, updated_at) AS gst FROM ${S(c)}.ad_group_history GROUP BY id),
-         a AS (SELECT ad_group_id, id, argMax(status, updated_at) AS st, argMax(policy_summary_approval_status, updated_at) AS ap, argMax(name, updated_at) AS nm
-               FROM ${S(c)}.ad_history GROUP BY ad_group_id, id)
-    SELECT ag.cid AS cid, a.ad_group_id AS g, a.id AS ad, a.nm AS nm
-    FROM a INNER JOIN ag ON ag.id = a.ad_group_id
-    WHERE ag.cid IN (${idList(c.campaignIds)}) AND a.st = 'ENABLED' AND ag.gst = 'ENABLED' AND a.ap = 'DISAPPROVED'`);
+  const rows = await q`SELECT data->>'campaignId' cid,data->>'adGroupId' g,data->>'id' ad,data->>'name' nm
+    FROM synced WHERE source='google' AND report='ads' AND data->>'status'='ENABLED' AND data->>'adGroupStatus'='ENABLED'
+    AND data->>'approvalStatus'='DISAPPROVED' AND data->>'campaignId'=ANY(${c.campaignIds}::text[])`;
   const fresh = rows.filter((r) => !prevIds.has(String(r.ad)));
   const out = fresh.map((r) => ({
     type: "disapproved_ad",
@@ -402,11 +312,11 @@ async function alertDisapproved(c, meta, prevIds = new Set()) {
 
 // Every final URL that took spend in the last 7 days, fetched for real.
 async function alertLandingPages(c, meta) {
-  const rows = await q(`
+  const rows = await q`
     SELECT campaign_id, unexpanded_final_url AS u, sum(cost_micros)/1e6 AS sp
-    FROM ${S(c)}.landing_page_stats
-    WHERE campaign_id IN (${idList(c.campaignIds)}) AND date >= '${dayET(-7)}'
-    GROUP BY campaign_id, u HAVING sp > 0 ORDER BY sp DESC`);
+    FROM google.landing_page_stats
+    WHERE campaign_id=ANY(${idList(c.campaignIds)}::text[]) AND date >= ${dayET(-7)}
+    GROUP BY campaign_id, u HAVING sum(cost_micros)/1e6 > 0 ORDER BY sp DESC`;
   const urls = new Map();
   for (const r of rows) {
     const clean = String(r.u || "").split("{")[0].split("?")[0].trim();
@@ -421,13 +331,7 @@ async function alertLandingPages(c, meta) {
   let unverified = 0;
   await Promise.all(list.map(async (e) => {
     let status = null, err = null;
-    try {
-      const ctl = new AbortController();
-      const t = setTimeout(() => ctl.abort(), 12000);
-      const res = await fetch(e.url, { redirect: "follow", signal: ctl.signal, // Framer 403s non-browser user agents, so identify as a browser.
-      headers: { "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0 Safari/537.36 LPCheck" } });
-      clearTimeout(t);
-      status = res.status;
+    try { status = (await require("./safe_fetch").safeFetch(e.url,{readBody:false,timeoutMs:12000})).status;
     } catch (x) { err = x.name === "AbortError" ? "timeout" : x.message; }
     // 403/429 = the site refused the checker, not a broken page — count it as
     // unverified instead of alerting (a false "page is down" every morning).
@@ -454,42 +358,17 @@ async function alertLandingPages(c, meta) {
 // ad-group negatives, and the shared lists attached to it.
 async function existingNegatives(c, ids) {
   const out = Object.fromEntries(ids.map((id) => [id, []]));
-  const camp = await q(`
-    SELECT campaign_id AS cid, argMax(keyword_text, updated_at) AS t, argMax(keyword_match_type, updated_at) AS m,
-           argMax(negative, updated_at) AS neg, argMax(status, updated_at) AS st
-    FROM ${S(c)}.campaign_criterion_history WHERE campaign_id IN (${idList(ids)}) AND type = 'KEYWORD'
-    GROUP BY campaign_id, id`);
-  for (const r of camp) if (r.neg && r.st !== "REMOVED") out[String(r.cid)]?.push({ text: r.t, match: r.m });
-
-  const grp = await q(`
-    WITH ag AS (SELECT id, argMax(campaign_id, updated_at) AS cid FROM ${S(c)}.ad_group_history GROUP BY id)
-    SELECT ag.cid AS cid, argMax(k.keyword_text, k.updated_at) AS t, argMax(k.keyword_match_type, k.updated_at) AS m,
-           argMax(k.negative, k.updated_at) AS neg, argMax(k.status, k.updated_at) AS st
-    FROM ${S(c)}.ad_group_criterion_history AS k INNER JOIN ag ON ag.id = k.ad_group_id
-    WHERE ag.cid IN (${idList(ids)}) AND k.type = 'KEYWORD' GROUP BY ag.cid, k.ad_group_id, k.id`);
-  for (const r of grp) if (r.neg && r.st !== "REMOVED") out[String(r.cid)]?.push({ text: r.t, match: r.m });
-
-  const shared = await q(`
-    WITH css AS (SELECT campaign_id, shared_set_id, argMax(status, updated_at) AS st
-                 FROM ${S(c)}.campaign_shared_set_history WHERE campaign_id IN (${idList(ids)}) GROUP BY campaign_id, shared_set_id),
-         mem AS (SELECT shared_set_id, id, argMax(keyword_text, updated_at) AS t, argMax(keyword_match_type, updated_at) AS m,
-                        argMax(_fivetran_active, updated_at) AS act
-                 FROM ${S(c)}.shared_criterion_history GROUP BY shared_set_id, id)
-    SELECT css.campaign_id AS cid, mem.t AS t, mem.m AS m
-    FROM css INNER JOIN mem ON mem.shared_set_id = css.shared_set_id
-    WHERE css.st = 'ENABLED' AND mem.act = true AND mem.t != ''`);
-  for (const r of shared) out[String(r.cid)]?.push({ text: r.t, match: r.m });
+  const rows = await q`SELECT campaign_id cid,keyword_text t,keyword_match_type m FROM google.criteria
+    WHERE campaign_id=ANY(${ids}::text[]) AND negative AND status IS DISTINCT FROM 'REMOVED' AND keyword_text<>''`;
+  for (const r of rows) out[r.cid].push({text:r.t,match:r.m});
   return out;
 }
 
 // Active positive keywords per campaign — a negative must never block its own
 // campaign's keyword.
 async function positiveKeywords(c, ids) {
-  const rows = await q(`
-    WITH ag AS (SELECT id, argMax(campaign_id, updated_at) AS cid FROM ${S(c)}.ad_group_history GROUP BY id)
-    SELECT ag.cid AS cid, argMax(k.keyword_text, k.updated_at) AS t, argMax(k.negative, k.updated_at) AS neg, argMax(k.status, k.updated_at) AS st
-    FROM ${S(c)}.ad_group_criterion_history AS k INNER JOIN ag ON ag.id = k.ad_group_id
-    WHERE ag.cid IN (${idList(ids)}) AND k.type = 'KEYWORD' GROUP BY ag.cid, k.ad_group_id, k.id`);
+  const rows = await q`SELECT campaign_id cid,keyword_text t,negative neg,status st FROM google.criteria
+    WHERE campaign_id=ANY(${ids}::text[]) AND report='keywords'`;
   const out = Object.fromEntries(ids.map((id) => [id, new Set()]));
   for (const r of rows) if (!r.neg && r.st !== "REMOVED") out[String(r.cid)]?.add(norm(r.t));
   return out;
@@ -501,11 +380,10 @@ async function positiveKeywords(c, ids) {
 async function hubspotTerms(c) {
   const set = new Set();
   try {
-    const deals = await q(`SELECT DISTINCT lower(property_utm_term) AS t FROM ${c.hubspot_schema}.deal WHERE is_deleted = false AND property_utm_term IS NOT NULL AND property_utm_term != ''`);
+    await sync.requireFresh("hubspot");
+    const deals = await q`SELECT DISTINCT data->'properties'->>'utm_term' t FROM synced WHERE source='hubspot' AND report='deals' AND data->'properties'->>'utm_term'<>''`;
     for (const r of deals) set.add(norm(r.t));
-    const contacts = await q(`
-      SELECT property_hs_analytics_first_url AS u FROM ${c.hubspot_schema}.contact
-      WHERE property_hs_analytics_first_url LIKE '%kw=%' AND property_createdate >= '2025-01-01'`);
+    const contacts = await q`SELECT data->'properties'->>'hs_analytics_first_url' u FROM synced WHERE source='hubspot' AND report='contacts'`;
     for (const r of contacts) {
       const m = String(r.u).match(/[?&]kw=([^&#]*)/);
       if (m) { try { set.add(norm(decodeURIComponent(m[1].replace(/\+/g, " ")))); } catch { set.add(norm(m[1])); } }
@@ -527,10 +405,10 @@ async function proposeNegatives(c, meta, prior) {
   const since = dayET(-num(n.lookback_days));
 
   const [terms, everConverted, negs, positives, hsTerms] = await Promise.all([
-    q(`SELECT campaign_id AS cid, search_term AS t, sum(cost_micros)/1e6 AS sp, sum(clicks) AS cl, sum(conversions) AS cv
-       FROM ${S(c)}.search_term_stats WHERE campaign_id IN (${idList(ids)}) AND date >= '${since}'
-       GROUP BY cid, t`),
-    q(`SELECT lower(search_term) AS t FROM ${S(c)}.search_term_stats GROUP BY t HAVING sum(conversions) > 0`),
+    q`SELECT campaign_id AS cid, search_term AS t, sum(cost_micros)/1e6 AS sp, sum(clicks) AS cl, sum(conversions) AS cv
+       FROM google.search_term_stats WHERE campaign_id=ANY(${idList(ids)}::text[]) AND date >= ${since}
+       GROUP BY cid, t`,
+    q`SELECT search_words AS t FROM google.search_term_stats GROUP BY t HAVING sum(conversions) > 0`,
     existingNegatives(c, ids),
     positiveKeywords(c, ids),
     hubspotTerms(c),
@@ -538,13 +416,13 @@ async function proposeNegatives(c, meta, prior) {
   const converted = new Set(everConverted.map((r) => norm(r.t)));
   const intent = new RegExp(`\\b(${n.intent_regex})`, "i");
   const protect = new RegExp(`\\b(${n.protect_regex})\\b`, "i");
-  const brand = c.brandTerms.map((b) => wordRe(norm(b)));
-  const comps = c.competitorNames.map((name) => ({ name: norm(name), re: wordRe(norm(name)) }));
+  const brand = c.brandTerms.map(norm).filter(Boolean).map(wordRe);
+  const comps = c.competitorNames.map(norm).filter(Boolean).map(name => ({name,re:wordRe(name)}));
   const stats = { termsScanned: terms.length, skipped: {} };
   const skip = (why) => { stats.skipped[why] = (stats.skipped[why] || 0) + 1; };
 
   const proposals = [];
-  const compAgg = {}; // cid -> competitor -> {spend, clicks, conv, terms[]}
+  const compAgg = Object.create(null); // cid -> competitor -> {spend, clicks, conv, terms[]}
 
   for (const r of terms) {
     const cid = String(r.cid);
@@ -557,7 +435,7 @@ async function proposeNegatives(c, meta, prior) {
     // Competitor names inside a non-brand campaign → aggregate; proposed below
     // as one PHRASE negative per competitor (the Competitors campaign owns them).
     if (comp && role === "nonbrand") {
-      const a = ((compAgg[cid] ||= {})[comp.name] ||= { spend: 0, clicks: 0, conv: 0, terms: [], hs: false, converted: false });
+      const a = ((compAgg[cid] ||= Object.create(null))[comp.name] ||= { spend: 0, clicks: 0, conv: 0, terms: [], hs: false, converted: false });
       a.spend += sp; a.clicks += cl; a.conv += cv; a.terms.push(t);
       if (hsTerms.has(t)) a.hs = true;
       if (converted.has(t)) a.converted = true;
@@ -576,15 +454,15 @@ async function proposeNegatives(c, meta, prior) {
     const ts = stems(t);
     if ([...positives[cid]].some((p) => stems(p).every((w) => ts.includes(w)))) { skip("close variant of own keyword"); continue; }
     if (protect.test(t)) { skip("product-intent term (bidding problem, not a negative)"); continue; }
-    if (!validKeywordText(t)) { skip("not valid keyword text"); continue; }
+    if (!validKeywordText(r.t)) { skip("not valid keyword text"); continue; }
     if (covered(t, negs[cid])) { skip("already blocked"); continue; }
-    const key = `${cid}|${t}|${n.match_type}`;
-    if (prior.has(key)) { skip("already proposed before"); continue; }
+    const key = `${cid}|${t}`;
+    if (prior.has(key) || prior.has(key+"|"+n.match_type)) { skip("already proposed before"); continue; }
     const klass = intent.test(t) ? "review" : "junk";
     proposals.push({
       campaignId: cid,
       campaign: meta[cid].label,
-      term: t,
+      term: r.t,
       matchType: n.match_type,
       klass,
       reason: klass === "junk"
@@ -601,8 +479,8 @@ async function proposeNegatives(c, meta, prior) {
       // A PHRASE negative on the name also blocks longer terms; make sure none of
       // this campaign's own keywords contain it.
       if ([...positives[cid]].some((p) => wordRe(name).test(p))) { skip("competitor name inside own keyword"); continue; }
-      const key = `${cid}|${name}|PHRASE`;
-      if (prior.has(key)) continue;
+      const key = `${cid}|${name}`;
+      if (prior.has(key) || prior.has(key+"|PHRASE")) continue;
       proposals.push({
         campaignId: cid,
         campaign: meta[cid].label,
@@ -632,24 +510,25 @@ async function weekly(c, meta) {
   const hi = num(c.weekly.high_cpc) || 100;
 
   const [perf, cpcBand, lp, bidHist] = await Promise.all([
-    q(`SELECT id,
-          sumIf(cost_micros, date BETWEEN '${start}' AND '${end}')/1e6 AS sp,
-          sumIf(conversions, date BETWEEN '${start}' AND '${end}') AS cv,
-          sumIf(cost_micros, date BETWEEN '${pStart}' AND '${pEnd}')/1e6 AS psp,
-          sumIf(conversions, date BETWEEN '${pStart}' AND '${pEnd}') AS pcv,
-          sumIf(cost_micros, date BETWEEN '${s90}' AND '${end}')/1e6 AS sp90,
-          sumIf(cost_micros, date BETWEEN '${dayET(-8)}' AND '${end}' AND ad_network_type != 'SEARCH')/1e6 AS nonsearch,
-          sumIf(cost_micros, date BETWEEN '${dayET(-8)}' AND '${end}')/1e6 AS sp7
-       FROM ${S(c)}.campaign_stats WHERE id IN (${ids}) GROUP BY id`),
-    q(`SELECT campaign_id AS cid, sum(sp) AS vis, sumIf(sp, sp/cl >= ${hi}) AS hi, sumIf(cv, sp/cl >= ${hi}) AS hicv
+    q`SELECT id,
+          coalesce(sum(cost_micros) FILTER (WHERE date BETWEEN ${start} AND ${end}),0)/1e6 AS sp,
+          coalesce(sum(conversions) FILTER (WHERE date BETWEEN ${start} AND ${end}),0) AS cv,
+          coalesce(sum(cost_micros) FILTER (WHERE date BETWEEN ${pStart} AND ${pEnd}),0)/1e6 AS psp,
+          coalesce(sum(conversions) FILTER (WHERE date BETWEEN ${pStart} AND ${pEnd}),0) AS pcv,
+          coalesce(sum(cost_micros) FILTER (WHERE date BETWEEN ${s90} AND ${end}),0)/1e6 AS sp90,
+          coalesce(sum(cost_micros) FILTER (WHERE date BETWEEN ${dayET(-8)} AND ${end} AND ad_network_type != 'SEARCH'),0)/1e6 AS nonsearch,
+          coalesce(sum(cost_micros) FILTER (WHERE date BETWEEN ${dayET(-8)} AND ${end}),0)/1e6 AS sp7
+       FROM google.campaign_stats WHERE id=ANY(${ids}::text[]) GROUP BY id`,
+    q`SELECT campaign_id AS cid, sum(sp) AS vis, coalesce(sum(sp) FILTER (WHERE sp/cl >= ${hi}),0) AS hi, coalesce(sum(cv) FILTER (WHERE sp/cl >= ${hi}),0) AS hicv
        FROM (SELECT campaign_id, date, search_term, sum(cost_micros)/1e6 AS sp, sum(clicks) AS cl, sum(conversions) AS cv
-             FROM ${S(c)}.search_term_stats WHERE campaign_id IN (${ids}) AND date BETWEEN '${start}' AND '${end}' AND clicks > 0
-             GROUP BY campaign_id, date, search_term)
-       GROUP BY cid`),
-    q(`SELECT campaign_id AS cid, unexpanded_final_url AS u, sum(cost_micros)/1e6 AS sp
-       FROM ${S(c)}.landing_page_stats WHERE campaign_id IN (${ids}) AND date BETWEEN '${start}' AND '${end}' GROUP BY cid, u`),
-    q(`SELECT campaign_id AS k, updated_at, type, target_cpa_micros AS tcpa, target_roas AS troas
-       FROM ${S(c)}.campaign_bidding_strategy_history WHERE campaign_id IN (${ids}) AND updated_at >= '${dayET(-75)}' ORDER BY k, updated_at`),
+             FROM google.search_term_stats WHERE campaign_id=ANY(${ids}::text[]) AND date BETWEEN ${start} AND ${end} AND clicks > 0
+             GROUP BY campaign_id, date, search_term) d
+       GROUP BY cid`,
+    q`SELECT campaign_id AS cid, unexpanded_final_url AS u, sum(cost_micros)/1e6 AS sp
+       FROM google.landing_page_stats WHERE campaign_id=ANY(${ids}::text[]) AND date BETWEEN ${start} AND ${end} GROUP BY cid, u`,
+    q`SELECT current_value->>'id' k,changed_at::date::text updated_at,previous,current_value
+      FROM setting_changes JOIN ad_accounts USING(source,account)
+      WHERE source='google' AND report='campaigns' AND changed_at>=${start} AND previous IS NOT NULL ORDER BY changed_at`,
   ]);
 
   // Bidding changes in the 28-day window (value-diffed like the change alerts).
@@ -658,12 +537,11 @@ async function weekly(c, meta) {
   const prev = {};
   for (const r of bidHist) {
     const k = String(r.k);
-    const v = `${r.type}|${r.tcpa}|${r.troas}`;
-    if (prev[k] !== undefined && prev[k] !== v && String(r.updated_at).slice(0, 10) >= start) {
-      bidChanges[k] = (bidChanges[k] || 0) + 1;
-      lastBidChange[k] = { at: String(r.updated_at).slice(0, 10), from: prev[k].split("|")[0], to: r.type };
+    const bid = b => [b.biddingStrategyType,b.targetCpa,b.targetRoas].join("|");
+    if (bid(r.previous)!==bid(r.current_value)) {
+      bidChanges[k] = (bidChanges[k] || 0)+1;
+      lastBidChange[k] = { at:r.updated_at,from:r.previous.biddingStrategyType,to:r.current_value.biddingStrategyType };
     }
-    prev[k] = v;
   }
 
   // Landing mix: share of spend NOT on an /ads/ page, the homepage or /pricing.
@@ -678,27 +556,25 @@ async function weekly(c, meta) {
   }
 
   // HubSpot outcomes per campaign over 90 days, each metric on its own date:
-  // deals by create date, qualified by qualified date (clients/sources.json
+  // deals by create date, qualified by qualified date (Settings
   // hubspot.qualified_date_field), won by close date. Multi-touch membership on
   // the source-detail field (hubspot.display.source_detail_2) / utm_campaign —
   // non-additive across campaigns, fine for a per-campaign ratio.
   const hs = {};
-  const hsCfg = require("./sources").hubspot;
-  const created = `property_createdate >= '${s90}'`;
-  const qualified = hsCfg.qualifiedDateField ? `${hsCfg.qualifiedDateField} >= '${s90}'` : "false";
-  const detailField = hsCfg.display.sourceDetail2;
-  const won = `property_hs_is_closed_won = true AND property_closedate >= '${s90}'`;
+  const h = store.get("sources").hubspot;
   for (const id of c.campaignIds) {
-    const pats = (c.campaigns[id].hubspot || []).map((p) => p.replace(/'/g, "''").toLowerCase());
+    const pats = c.campaigns[id].hubspot || [];
     if (!pats.length) continue;
-    const cond = pats.map((p) => (detailField ? `lower(${detailField}) LIKE '%${p}%' OR ` : "") + `lower(property_utm_campaign) LIKE '%${p}%'`).join(" OR ");
     try {
-      const [r] = await q(`
-        SELECT countIf(${created}) AS deals, countIf(${qualified}) AS qual,
-               sumIf(property_amount_in_home_currency, ${qualified}) AS qamt,
-               countIf(${won}) AS won, sumIf(property_amount_in_home_currency, ${won}) AS wamt
-        FROM ${c.hubspot_schema}.deal
-        WHERE is_deleted = false AND (${created} OR ${qualified} OR ${won}) AND (${cond})`);
+      const [r] = await q`WITH matches AS (SELECT
+        nullif(data->'properties'->>'createdate','')::timestamptz>=${s90} made,
+        nullif(data->'properties'->>${h.qualified_date_field},'')::timestamptz>=${s90} qual,
+        (data->>'won')::boolean AND nullif(data->'properties'->>'closedate','')::timestamptz>=${s90} won,
+        coalesce(nullif(data->'properties'->>'amount_in_home_currency',''),nullif(data->'properties'->>'amount',''))::numeric amount
+        FROM synced WHERE source='hubspot' AND report='deals' AND EXISTS (SELECT FROM unnest(${pats}::text[]) p
+          WHERE strpos(lower(data->'properties'->>${h.display.source_detail_2}),lower(p))>0 OR strpos(lower(data->'properties'->>'utm_campaign'),lower(p))>0))
+        SELECT count(*) FILTER(WHERE made) deals,count(*) FILTER(WHERE qual) qual,sum(amount) FILTER(WHERE qual) qamt,
+          count(*) FILTER(WHERE won) won,sum(amount) FILTER(WHERE won) wamt FROM matches`;
       hs[id] = { deals: num(r?.deals), qual: num(r?.qual), qamt: num(r?.qamt), won: num(r?.won), wamt: num(r?.wamt) };
     } catch (e) { console.warn(`[gcore] hubspot ${id}: ${e.message}`); }
   }
@@ -778,7 +654,7 @@ async function run(ctx = {}) {
 
   const neg = await safe("negatives", () => proposeNegatives(c, meta, ctx.priorNegativeKeys || new Set()), { proposals: [], stats: { error: true } });
 
-  const isWeekly = ctx.weekly ?? (new Date(new Date().toLocaleString("en-US", { timeZone: "America/New_York" })).getDay() === num(c.weekly.weekday));
+  const isWeekly = ctx.weekly ?? (new Date(new Date().toLocaleString("en-US", { timeZone: store.zone("google") })).getDay() === num(c.weekly.weekday));
   const wk = isWeekly ? await safe("weekly", () => weekly(c, meta), null) : null;
 
   return {
@@ -794,7 +670,7 @@ async function run(ctx = {}) {
 }
 
 // ===========================================================================
-// Apply / undo (web service only — needs the Google Ads connector secrets)
+// Apply / undo (web service only — needs the Google Ads credentials)
 // ===========================================================================
 function newBatchKey() {
   return crypto.randomBytes(12).toString("hex");
@@ -808,12 +684,12 @@ async function applyNegative(google, n, { validateOnly = false } = {}) {
       negative: true,
       keyword: { text: n.term, matchType: n.match_type },
     },
-  }], { validateOnly });
+  }], { validateOnly, scope:"core" });
   return res.results?.[0]?.resourceName || null;
 }
 
 async function removeNegative(google, resourceName) {
-  await google.mutate("campaignCriteria", [{ remove: resourceName }]);
+  await google.mutate("campaignCriteria", [{ remove: resourceName }], {scope:"core"});
 }
 
 module.exports = {

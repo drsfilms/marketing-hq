@@ -5,6 +5,7 @@ const express = require("express");
 const { CHANNELS, RANGES } = require("./channels");
 const meta = require("./meta");
 const google = require("./google");
+const picker = require("./google_reports");
 const db = require("./db");
 const hubspot = require("./hubspot");
 const storage = require("./storage");
@@ -14,20 +15,21 @@ const editor = require("./editor");
 const { isMetaId, badStorageKey, isMediaContentType, csrfProblem } = require("./guards");
 const { safeFetchImage } = require("./safe_fetch");
 const gadsLocks = require("./gads_locks");
-const conns = require("./graphed_conn");
+const config = require("./config_store");
+const connections = require("./connections");
+const writes = require("./actions");
+const sync = require("./sync");
+const { exclusive, busy, pool } = require("./database");
+const whoIs = req => String(req.headers["x-forwarded-email"] || "service").toLowerCase();
 
 const app = express();
 const PORT = process.env.PORT || 3000;
 
-// Default Meta ad set for launches that name none (clients/sources.json
+// Default Meta ad set for launches that name none (Settings
 // meta.default_ad_set, or META_DEFAULT_AD_SET_ID). A launch may override adSetId.
 // Null = every launch must pick an ad set.
-const _defaultAdSet = (require("./sources").raw.meta || {}).default_ad_set || {};
-const DEFAULT_AD_SET = {
-  id: process.env.META_DEFAULT_AD_SET_ID || _defaultAdSet.id || null,
-  name: process.env.META_DEFAULT_AD_SET_NAME || _defaultAdSet.name || null,
-};
-const NO_AD_SET = "pick an ad set (or set meta.default_ad_set in clients/sources.json)";
+const defaultAdSet = () => config.get("sources").meta.default_ad_set;
+const NO_AD_SET = "pick an ad set (or set meta.default_ad_set in Settings)";
 
 // Google's default target ad group is not hard-coded — RSAs must land in an
 // existing SEARCH ad group, and the id is account-specific. Set
@@ -74,30 +76,28 @@ function slugName(s) {
 // deliberately picks the most NEUTRAL destination, never a clever one, and marks
 // the creative so the miss is visible instead of looking like a choice.
 //
-// BANNED as ad destinations: clients/sources.json brand.banned_paths. Typical
+// BANNED as ad destinations: Settings brand.banned_paths. Typical
 // entries: a sales booking page (a utility, not an argument — cold ad traffic
 // lands on a form with no proof; its flattering first-touch numbers are people
 // SENT there by sales who had already decided) and any page that draws volume
 // but no qualified pipeline.
-const BRAND = require("./sources").brand; // clients/sources.json
-const LINK_SIGNUP = BRAND.signup_url || BRAND.site;
-const LINK_FALLBACK = BRAND.site;
-const BANNED_DESTINATIONS = BRAND.banned_paths || ["/thankyou", "/404"];
 
 // True when a URL is a page ads must never point at. Signup is the one product-app
 // destination that IS allowed (an explicit self-serve CTA).
 function isBannedDestination(url) {
   const u = String(url || "").toLowerCase();
   if (!u) return false;
-  if (u.startsWith(LINK_SIGNUP.toLowerCase())) return false;
+  const signup = require("./sources").brand.signup_url;
+  if (signup && u.split(/[?#]/)[0] === signup.toLowerCase()) return false;
+  if (!/^https?:\/\//.test(u)) return true;
   if (/meetings\.hubspot\.com/.test(u)) return true;
   const path = u.replace(/^https?:\/\/[^/]+/, "").split("?")[0].replace(/\/$/, "");
-  return BANNED_DESTINATIONS.includes(path);
+  return require("./sources").brand.banned_paths.includes(path);
 }
 
 function linkForCta(cta) {
   const type = meta.resolveCta(cta);
-  return type === "SIGN_UP" ? LINK_SIGNUP : LINK_FALLBACK;
+  return type === "SIGN_UP" ? (require("./sources").brand.signup_url || require("./sources").brand.site) : require("./sources").brand.site;
 }
 
 // Fill in a copy package's `link` when the producer left it out, and refuse to keep
@@ -119,6 +119,10 @@ function withResolvedLink(copy) {
 async function approveLaunch(id, actor) {
   const launch = await db.getLaunch(id);
   if (!launch) return { code: 404, error: "launch not found" };
+  if (launch.package.account && launch.package.account !== config.account(launch.channel))
+    return { code:409,error:"The account changed. Stage a new launch." };
+  if (launch.package.link && isBannedDestination(launch.package.link))
+    return {code:400,error:"Choose an allowed destination URL"};
   if (launch.status !== "pending_approval") {
     return { code: 409, error: `launch is '${launch.status}', not pending_approval` };
   }
@@ -183,15 +187,15 @@ async function approveLaunch(id, actor) {
     for (const t of targets) {
       try {
         const r = await actuator.createAd({ ...pkg, adSetId: t.adSetId, adGroupId: t.adSetId, adSetName: t.adSetName });
-        results.push({ adSetId: t.adSetId, adSetName: t.adSetName, adId: r.adId || null, dryRun: !!r.dryRun, ok: true });
+        results.push({ adSetId: t.adSetId, adSetName: t.adSetName, adId: r.adId || null, dryRun: !!r.dryRun, payloads: r.payloads, ok: true });
       } catch (e) {
-        results.push({ adSetId: t.adSetId, adSetName: t.adSetName, ok: false, error: e.message, apiError: e.meta || e.google || null });
+        results.push({ adSetId: t.adSetId, adSetName: t.adSetName, ok: false, unknown: e.sent === null, error: e.message, apiError: e.meta || e.google || null });
       }
     }
     const ok = results.filter(r => r.ok);
     const anyLive = ok.some(r => !r.dryRun);
     const allFailed = ok.length === 0;
-    const status = allFailed ? "failed" : (anyLive ? "pushed" : "approved");
+    const status = results.some(r => r.unknown) ? "unknown" : allFailed ? "failed" : (anyLive ? "pushed" : "approved");
     const externalId = ok.filter(r => r.adId).map(r => r.adId).join(",") || null;
     const error = allFailed ? results.map(r => `${r.adSetName}: ${r.error}`).join(" | ")
       : (ok.length < results.length ? `partial: ${results.filter(r=>!r.ok).map(r=>r.adSetName).join(", ")} failed` : null);
@@ -222,7 +226,7 @@ async function approveLaunch(id, actor) {
   } catch (err) {
     // A clone that died mid-tree still created the ad set on Meta — store that id
     // as the external_id so the failed launch points at the object to clean up.
-    await db.updateLaunch(id, { status: "failed", error: err.message, externalId: err.newAdSetId || null });
+    await db.updateLaunch(id, { status: err.sent === null ? "unknown" : "failed", error: err.message, externalId: err.newAdSetId || null });
     const detail = err.meta || err.google || null;
     await db.addEvent(id, { actor, action: "failed", detail: { error: err.message, apiError: detail, orphanAdSetId: err.newAdSetId || null } });
     return { code: 502, error: err.message, detail };
@@ -232,7 +236,6 @@ async function approveLaunch(id, actor) {
 app.use(express.static(path.join(__dirname, "..", "public")));
 
 // CSRF: refuse a state-changing /api call made by a page on another site (the
-// Graphed login cookie would ride along). Same-origin pages and server-to-server
 // callers (bin/ tools, curl, cron) pass. GET/HEAD are never state-changing here,
 // so the public GET /api/reddit/callback is unaffected. See guards.csrfProblem.
 app.use((req, res, next) => {
@@ -270,28 +273,37 @@ function badKeys(res, fields) {
 // 6mb: creative source HTML (with inlined logo/art) rides in edit requests.
 app.use(express.json({ limit: "6mb" }));
 
-// --- Health check ---
-// Health + arming state. `armed` is here for one specific reason: a secret
-// change alone does NOT restart the container, and `graphed deploy` only rolls
-// out when the IMAGE changes — so setting PAUSER_LIVE=true and redeploying an
-// unchanged tree leaves the old value live with no visible sign. Hit this after
-// any secret change to see what the RUNNING process actually has.
-app.get("/health", (_req, res) =>
-  res.json({
-    ok: true,
-    pauser: {
-      pauserLive: process.env.PAUSER_LIVE === "true",
-      pauserLiveRaw: process.env.PAUSER_LIVE ?? null,
-      actuatorLive: meta.live(),
-      armed: process.env.PAUSER_LIVE === "true" && meta.live(),
-    },
-  })
-);
+const route = fn => async (req,res) => {
+  try { res.json(await fn(req)); }
+  catch (e) { res.status(400).json({ error: e.message }); }
+};
+app.use((req,res,next) => config.refresh().then(() => next(), next));
+function locks() {
+  return { actuatorLive: process.env.ACTUATOR_LIVE === "true", manual: writes.live("manual"),
+    agent: writes.live("agent"), core: writes.live("core"),
+    pauser: { pauserLive: process.env.PAUSER_LIVE === "true", actuatorLive: process.env.ACTUATOR_LIVE === "true",
+      armed: writes.live("pause") } };
+}
+app.get("/health", route(() => ({ ok:true, ...locks() })));
+app.put("/api/uploads/*",route(storage.upload));
+app.get("/api/busy", route(async () => ({ busy: require("./paid").busy() || await busy() })));
+app.get("/api/config", route(async () => ({ ...config.all(), locks: locks(), ...await sync.choices() })));
+app.put("/api/config/:name", route(req => config.update(req.params.name, req.body, whoIs(req))));
+app.post("/api/sync", route(req => sync.run(req.body?.source)));
+app.get("/api/actions", route(async () => {
+  await writes.recover();
+  return (await pool.query("SELECT * FROM ad_actions ORDER BY (status IN ('unknown','sending')) DESC,id DESC LIMIT 100")).rows;
+}));
+app.post("/api/actions/:id/review", route(async req => {
+  if (!["applied","failed"].includes(req.body.status)) throw new Error("Confirm the result in the account");
+  return (await pool.query("UPDATE ad_actions SET reviewed_by=$2,status=$3,settled_at=now() WHERE id=$1 AND status='unknown' RETURNING id",
+    [req.params.id,whoIs(req),req.body.status])).rows;
+}));
 
 // --- Object storage self-test: put → get → delete a tiny probe object ---
 app.get("/api/storage/verify", async (_req, res) => {
   if (!storage.configured()) {
-    return res.status(503).json({ ok: false, error: "GRAPHED_STORAGE_* not injected in this runtime" });
+    return res.status(503).json({ ok: false, error: "Storage unavailable" });
   }
   try {
     const key = storage.keyFor({ prefix: "_healthcheck", name: "probe", ext: "txt" });
@@ -299,14 +311,13 @@ app.get("/api/storage/verify", async (_req, res) => {
     await storage.putObject(key, body, "text/plain");
     const roundTrip = (await storage.getObjectBuffer(key)).toString("utf8");
     await storage.deleteObject(key);
-    res.json({ ok: roundTrip === body, bucket: process.env.GRAPHED_STORAGE_BUCKET, key });
+    res.json({ ok: roundTrip === body, key });
   } catch (err) {
     res.status(502).json({ ok: false, error: err.message });
   }
 });
 
 // --- Reddit Ads OAuth (src/reddit.js) ---
-// /connect is private (Graphed session required); /callback is the one public
 // route on the service and is useless without a state minted by /connect.
 app.get("/api/reddit/connect", async (_req, res) => {
   if (!reddit.configured()) return res.status(503).send("REDDIT_CLIENT_ID / REDDIT_CLIENT_SECRET / REDDIT_REDIRECT_URI not set yet.");
@@ -344,7 +355,6 @@ app.get("/api/reddit/verify", async (_req, res) => {
 });
 
 // Thin pass-through to the Reddit Ads API v3 for scripted builds/management
-// (bin/ scripts drive it with the Graphed session cookie). Private like every
 // other /api route; writes are gated on ACTUATOR_LIVE, same lock as Meta.
 // Body: { method: "GET"|"POST"|"PATCH"|"DELETE", path: "/ad_groups/123", body? }
 app.post("/api/reddit/call", async (req, res) => {
@@ -353,7 +363,6 @@ app.post("/api/reddit/call", async (req, res) => {
   if (!["GET", "POST", "PATCH", "DELETE"].includes(m) || typeof p !== "string" || !p.startsWith("/")) {
     return res.status(400).json({ error: "need { method, path: '/…', body? }" });
   }
-  if (m !== "GET" && !meta.live()) return res.status(403).json({ error: "ACTUATOR_LIVE is off — Reddit writes disarmed" });
   try {
     res.json(await reddit.api(m, p, body));
   } catch (err) {
@@ -369,38 +378,15 @@ app.get("/api/reddit/media-url", async (req, res) => {
   if (!req.query.key) return res.status(400).json({ error: "key required" });
   if (badKeys(res, { key: String(req.query.key) })) return;
   try {
-    res.json({ url: await storage.presignGet(String(req.query.key), 3600) });
+    res.json({ url: await storage.share(String(req.query.key)) });
   } catch (err) {
     res.status(502).json({ error: err.message });
   }
 });
 
-// --- Graphed connections (Settings → Connections) ---
-// The user signs in to Meta Ads / Google Ads on graphed.com; the app keeps the connection id and which ad
-// account / customer to act on. Live calls (pause, clone, launch, Google Ads mutations) then run through it.
-const whoIs = (req) => String(req.headers["x-graphed-user-email"] || req.headers["x-auth-request-email"] || req.headers["x-forwarded-email"] || "").toLowerCase();
-const connErr = (res, err) => res.status(err.status || 502).json({ error: err.message });
-app.get("/api/connections", async (_req, res) => {
-  try { res.json({ providers: await conns.refresh() }); } catch (err) { connErr(res, err); }
-});
-app.get("/api/connections/available", async (_req, res) => {
-  try { res.json(await conns.available()); } catch (err) { connErr(res, err); }
-});
-app.post("/api/connections/:provider/start", async (req, res) => {
-  try { res.json(await conns.start(req.params.provider, { by: whoIs(req) })); } catch (err) { connErr(res, err); }
-});
-app.post("/api/connections/:provider/use", async (req, res) => {
-  try { res.json(await conns.use(req.params.provider, (req.body || {}).connectionId)); } catch (err) { connErr(res, err); }
-});
-app.get("/api/connections/:provider/accounts", async (req, res) => {
-  try { res.json({ accounts: await conns.accounts(req.params.provider) }); } catch (err) { connErr(res, err); }
-});
-app.post("/api/connections/:provider/account", async (req, res) => {
-  try { res.json(await conns.setAccount(req.params.provider, (req.body || {}).account, (req.body || {}).name)); } catch (err) { connErr(res, err); }
-});
-app.post("/api/connections/:provider/remove", async (req, res) => {
-  try { res.json(await conns.remove(req.params.provider)); } catch (err) { connErr(res, err); }
-});
+app.get("/api/connections", route(async () => ({ providers: await connections.list() })));
+app.get("/api/connections/:provider/accounts", route(async req => ({ accounts: await connections.accounts(req.params.provider) })));
+app.post("/api/connections/:provider/account", route(req => connections.select(req.params.provider,req.body.account,whoIs(req))));
 
 // --- Meta connection check (READ-ONLY) ---
 app.get("/api/meta/verify", async (_req, res) => {
@@ -409,27 +395,9 @@ app.get("/api/meta/verify", async (_req, res) => {
 });
 
 // --- Ad sets (READ-ONLY) ---
-// Ad-set list backs the push picker. Meta's Graph API flaps intermittently, so
-// keep the last successful result and serve it if a live fetch fails/empties —
-// the picker must never silently collapse to a single option.
-let _adsetCache = { adsets: null, ts: 0 };
-app.get("/api/meta/adsets", async (_req, res) => {
-  try {
-    const adsets = await meta.listAdSets();
-    if (Array.isArray(adsets) && adsets.length) {
-      _adsetCache = { adsets, ts: Date.now() };
-      return res.json({ adsets, cached: false });
-    }
-    // Empty (rare) — fall back to last-good if we have it.
-    if (_adsetCache.adsets) return res.json({ adsets: _adsetCache.adsets, cached: true, stale: true });
-    return res.json({ adsets: [] });
-  } catch (err) {
-    console.error("/api/meta/adsets failed:", err.message);
-    // Meta flapped — serve the last-good list rather than a 502 that empties the picker.
-    if (_adsetCache.adsets) return res.json({ adsets: _adsetCache.adsets, cached: true, stale: true, error: err.message });
-    res.status(502).json({ error: err.message });
-  }
-});
+app.get("/api/meta/adsets",route(async()=>({
+  adsets:await meta.listAdSets(),cached:true,stale:(await sync.freshness("meta",["campaigns","adSets"])).stale,
+})));
 
 // --- Clone read layer (READ-ONLY): pickers for the duplicate-a-winner flow ---
 // Source campaigns to duplicate.
@@ -467,7 +435,7 @@ app.get("/api/meta/adset/ads", async (req, res) => {
   if (!id) return res.status(400).json({ error: "adSetId is required" });
   if (badMetaIds(res, { adSetId: id })) return;
   try {
-    res.json({ adSetId: id, ads: await meta.listAdsInAdSet(id) });
+    res.json({ adSetId: id, ads: await meta.listAdsInAdSet(id,req.query.live==="1") });
   } catch (err) {
     console.error("/api/meta/adset/ads failed:", err.message);
     res.status(502).json({ error: err.message, detail: err.meta || null });
@@ -532,7 +500,7 @@ app.get("/api/meta/audiences", async (_req, res) => {
       meta.listSavedAudiences(),
     ]);
     // defaultExclude: audience names pre-checked as exclusions in the clone
-    // builder (clients/sources.json meta.default_exclude_audiences).
+    // builder (Settings meta.default_exclude_audiences).
     const defaultExclude = (require("./sources").raw.meta || {}).default_exclude_audiences || [];
     res.json({ custom, saved, defaultExclude });
   } catch (err) {
@@ -545,7 +513,7 @@ app.get("/api/meta/audiences", async (_req, res) => {
 app.get("/api/meta/instagram", async (req, res) => {
   if (badMetaIds(res, { adSetId: req.query.adSetId })) return;
   try {
-    res.json(await meta.instagramInfo(req.query.adSetId || DEFAULT_AD_SET.id));
+    res.json(await meta.instagramInfo(req.query.adSetId || defaultAdSet().id));
   } catch (err) {
     res.status(502).json({ error: err.message });
   }
@@ -558,7 +526,7 @@ app.get("/api/meta/placements", async (req, res) => {
   if (badMetaIds(res, { adSetId: req.query.adSetId })) return;
   try {
     const sizes = req.query.sizes ? String(req.query.sizes).split(",").map((s) => s.trim()).filter(Boolean) : null;
-    res.json(await meta.placementPlan(req.query.adSetId || DEFAULT_AD_SET.id, sizes));
+    res.json(await meta.placementPlan(req.query.adSetId || defaultAdSet().id, sizes));
   } catch (err) {
     res.status(502).json({ error: err.message, detail: err.meta || null });
   }
@@ -568,7 +536,7 @@ app.get("/api/meta/placements", async (req, res) => {
 app.get("/api/meta/pages", async (req, res) => {
   if (badMetaIds(res, { adSetId: req.query.adSetId })) return;
   try {
-    res.json(await meta.pagesInfo(req.query.adSetId || DEFAULT_AD_SET.id));
+    res.json(await meta.pagesInfo(req.query.adSetId || defaultAdSet().id));
   } catch (err) {
     res.status(502).json({ error: err.message });
   }
@@ -618,7 +586,7 @@ app.get("/api/google/adgroups", async (_req, res) => {
     return res.status(502).json({ error: "Google Ads credentials not configured." });
   }
   try {
-    res.json({ adGroups: await google.listAdGroups(), defaultAdGroup: DEFAULT_AD_GROUP });
+    res.json({ adGroups: await picker.listAdGroups(), defaultAdGroup: DEFAULT_AD_GROUP });
   } catch (err) {
     console.error("/api/google/adgroups failed:", err.message);
     res.status(502).json({ error: err.message, detail: err.google || null });
@@ -629,7 +597,7 @@ app.get("/api/google/adgroups", async (_req, res) => {
 app.get("/api/google/campaigns", async (_req, res) => {
   if (!google.configured()) return res.status(502).json({ error: "Google Ads credentials not configured." });
   try {
-    res.json({ campaigns: await google.listCampaigns() });
+    res.json({ campaigns: await picker.listCampaigns() });
   } catch (err) {
     res.status(502).json({ error: err.message, detail: err.google || null });
   }
@@ -651,7 +619,7 @@ app.get("/api/google/campaign/adgroups", async (req, res) => {
   if (!google.configured()) return res.status(502).json({ error: "Google Ads credentials not configured." });
   if (!req.query.campaignId) return res.status(400).json({ error: "campaignId is required" });
   try {
-    res.json({ adGroups: await google.listAdGroups(req.query.campaignId) });
+    res.json({ adGroups: await picker.listAdGroups(req.query.campaignId) });
   } catch (err) {
     res.status(502).json({ error: err.message, detail: err.google || null });
   }
@@ -661,7 +629,7 @@ app.get("/api/google/adgroup/ads", async (req, res) => {
   if (!google.configured()) return res.status(502).json({ error: "Google Ads credentials not configured." });
   if (!req.query.adGroupId) return res.status(400).json({ error: "adGroupId is required" });
   try {
-    res.json({ ads: await google.listAdsInAdGroup(req.query.adGroupId) });
+    res.json({ ads: await picker.listAdsInAdGroup(req.query.adGroupId) });
   } catch (err) {
     res.status(502).json({ error: err.message, detail: err.google || null });
   }
@@ -671,7 +639,7 @@ app.get("/api/google/adgroup/keywords", async (req, res) => {
   if (!google.configured()) return res.status(502).json({ error: "Google Ads credentials not configured." });
   if (!req.query.adGroupId) return res.status(400).json({ error: "adGroupId is required" });
   try {
-    res.json({ keywords: await google.listKeywords(req.query.adGroupId) });
+    res.json({ keywords: await picker.listKeywords(req.query.adGroupId) });
   } catch (err) {
     res.status(502).json({ error: err.message, detail: err.google || null });
   }
@@ -684,7 +652,6 @@ app.get("/api/google/adgroup/keywords", async (req, res) => {
 // For swapping RSAs in a full ad group: Google caps an ad group at 3 ENABLED
 // RSAs, so a new launch lands PAUSED and the weakest incumbent has to be
 // paused before the new one can be enabled. Body: { adGroupId, adId, status }.
-// GET returns the live status. Both require the Graphed auth cookie like every
 // other route; the write is a no-op (dryRun) unless the actuator is live.
 app.get("/api/google/ad-status", async (req, res) => {
   try {
@@ -718,9 +685,9 @@ app.get("/api/google/validate", async (req, res) => {
 
 // --- Overview (READ-ONLY): spend + funnel per channel/range ---
 app.get("/api/overview", async (req, res) => {
-  const channelKey = CHANNELS[req.query.channel] ? req.query.channel : "meta";
+  const channelKey = Object.hasOwn(CHANNELS,req.query.channel) ? req.query.channel : "meta";
   const channel = CHANNELS[channelKey];
-  const range = RANGES[req.query.range] ? req.query.range : "30d";
+  const range = Object.hasOwn(RANGES,req.query.range) ? req.query.range : "30d";
   try {
     const data = await channel.overview(RANGES[range]);
     res.json({ channel: channel.label, channelKey, clickLabel: channel.clickLabel, range, ...data });
@@ -732,8 +699,8 @@ app.get("/api/overview", async (req, res) => {
 
 // --- ROI (READ-ONLY): HubSpot pipeline/qualified/revenue for a channel ---
 app.get("/api/roi", async (req, res) => {
-  const channelKey = hubspot.CHANNEL_DETAIL[req.query.channel] ? req.query.channel : "meta";
-  const range = RANGES[req.query.range] ? req.query.range : "30d";
+  const channelKey = Object.hasOwn(hubspot.CHANNEL_DETAIL,req.query.channel) ? req.query.channel : "meta";
+  const range = Object.hasOwn(RANGES,req.query.range) ? req.query.range : "30d";
   try {
     const roi = await hubspot.roiForChannel(channelKey, range);
     res.json({ channelKey, range, roi });
@@ -748,8 +715,8 @@ app.get("/api/roi", async (req, res) => {
 // date) or won/lost (close date) in range. Rendered as the table at the bottom
 // of each channel.
 app.get("/api/deals", async (req, res) => {
-  const channelKey = hubspot.CHANNEL_DETAIL[req.query.channel] ? req.query.channel : "meta";
-  const range = RANGES[req.query.range] ? req.query.range : "30d";
+  const channelKey = Object.hasOwn(hubspot.CHANNEL_DETAIL,req.query.channel) ? req.query.channel : "meta";
+  const range = Object.hasOwn(RANGES,req.query.range) ? req.query.range : "30d";
   try {
     const deals = await hubspot.dealsForChannel(channelKey, range);
     res.json({ channelKey, range, deals });
@@ -765,7 +732,6 @@ app.get("/api/deals", async (req, res) => {
 // channel === "meta" (default): { name, imageKey|imageKeys (storage) or imageUrl|images (legacy),
 //                         primaryText, headline, description, link, cta, adSetId? }.
 
-// --- Creative upload: hand back presigned PUT URLs -------------------------
 // The client (local stage tool, or later the dashboard's Creative library) asks
 // for one upload URL per image, PUTs the bytes straight to object storage, then
 // sends the returned KEY(s) back in the launch package. Credentials never leave
@@ -786,7 +752,7 @@ app.post("/api/creative/upload-url", async (req, res) => {
     const uploads = [];
     for (const size of sizes) {
       const key = storage.keyFor({ name, size, ext });
-      const uploadUrl = await storage.presignPut(key, contentType);
+      const uploadUrl = storage.uploadUrl(key);
       uploads.push({ size: size || null, key, uploadUrl });
     }
     res.json({ uploads });
@@ -978,10 +944,10 @@ app.post("/api/creatives/:id/push", async (req, res) => {
     // Accept adSets:[{id,name}] (preferred), or a single adSetId (legacy), else default.
     let targets = Array.isArray(b.adSets) ? b.adSets.filter(t => t && t.id) : [];
     if (!targets.length && b.adSetId) targets = [{ id: b.adSetId, name: b.adSetName }];
-    if (!targets.length && DEFAULT_AD_SET.id) targets = [{ id: DEFAULT_AD_SET.id, name: DEFAULT_AD_SET.name }];
+    if (!targets.length && defaultAdSet().id) targets = [{ id: defaultAdSet().id, name: defaultAdSet().name }];
     if (!targets.length) return res.status(400).json({ error: NO_AD_SET });
     if (badMetaIds(res, { adSets: targets.map((t) => String(t.id)) })) return;
-    targets = targets.map(t => ({ adSetId: t.id, adSetName: t.name || (t.id === DEFAULT_AD_SET.id ? DEFAULT_AD_SET.name : t.id) }));
+    targets = targets.map(t => ({ adSetId: t.id, adSetName: t.name || (t.id === defaultAdSet().id ? defaultAdSet().name : t.id) }));
     const img = creativeImages(c);
     const pkg = {
       channel: "meta",
@@ -1088,7 +1054,7 @@ app.get("/api/creatives/:id/source", async (req, res) => {
   }
 });
 
-// Claude applies a plain-English instruction to the source (and/or the copy).
+// the editor applies a plain-English instruction to the source (and/or the copy).
 // Nothing is saved — the editor previews the result; Save commits it.
 app.post("/api/creatives/:id/edit/ai", async (req, res) => {
   try {
@@ -1100,7 +1066,7 @@ app.post("/api/creatives/:id/edit/ai", async (req, res) => {
     if (!instruction && !comments.length) return res.status(400).json({ error: "add an instruction or pin a comment on the ad" });
     const html = b.html || (await editor.getSource(c));
     if (!html) return res.status(400).json({ error: "no source HTML — use the image edit instead" });
-    // Let Claude SEE the ad: every size that carries a pin (pins drawn on), else the
+    // Let the editor SEE the ad: every size that carries a pin (pins drawn on), else the
     // square. A failed render just means text-only.
     const shotSizes = comments.length ? [...new Set(comments.map((p) => p.size))] : ["square"];
     const screenshots = [];
@@ -1164,12 +1130,14 @@ app.post("/api/creatives/:id/edit/image", async (req, res) => {
     (async () => {
       try {
         const keys = {};
-        await Promise.all(sizes.map(async (size) => {
-          const png = await editor.imageEdit({ imageUrl: await storage.presignGet(current[size], 3600), instruction, size });
-          const key = storage.keyFor({ name: c.name, size: `${size}-draft`, ext: "png" });
-          await storage.putObject(key, png, "image/png");
-          keys[size] = key;
-        }));
+        await require("./paid").withRun("images",1,async () => {
+          for (const size of sizes) {
+            const png = await storage.shared(current[size],imageUrl => editor.imageEdit({ imageUrl,instruction,size }));
+            const key = storage.keyFor({ name:c.name,size:size+"-draft",ext:"png" });
+            await storage.putObject(key,png,"image/png");
+            keys[size] = key;
+          }
+        });
         job.result = { image_keys: keys };
         job.status = "ready";
       } catch (e) {
@@ -1262,7 +1230,6 @@ app.post("/api/creatives/:id/edit/revert", async (req, res) => {
 });
 
 // Serve a creative's stored image to the dashboard by 302-redirecting to a fresh
-// short-lived presigned URL — so a plain <img src> works without exposing keys or
 // credentials. ?size=square|vertical|horizontal (defaults to the single image).
 app.get("/api/creatives/:id/image", async (req, res) => {
   try {
@@ -1272,13 +1239,12 @@ app.get("/api/creatives/:id/image", async (req, res) => {
     const key = size && c.image_keys ? c.image_keys[size] : (c.image_key || (c.image_keys && (c.image_keys.square || Object.values(c.image_keys)[0])));
     if (!key) return res.status(404).send("no image");
     if (!storage.configured()) return res.status(503).send("storage not configured");
-    res.redirect(302, await storage.presignGet(key));
+    await storage.media(req,res,key);
   } catch (err) {
     res.status(502).send(err.message);
   }
 });
 
-// Render any stored creative image by KEY — 302 → a fresh presigned GET. The
 // approval card needs this: since the storage migration a launch package carries
 // object KEYS (not URLs), so the card showed "No image attached" for every ad and
 // you approved a push you couldn't see. Keyed rather than by-creative-id so the
@@ -1290,16 +1256,14 @@ app.get("/api/storage/image", async (req, res) => {
     // bucket path. `references/` covers harvested + dropped swipe-file media.
     if (!key || badStorageKey(key) !== null) return res.status(400).send("bad key");
     if (!storage.configured()) return res.status(503).send("storage not configured");
-    res.redirect(302, await storage.presignGet(key));
+    await storage.media(req,res,key);
   } catch (err) {
     res.status(502).send(err.message);
   }
 });
 
-// Public presigned image URL for out-of-app rendering (a chat digest can post
 // these so the square creatives unfurl inline — the /image 302 sits behind the
 // app's auth gateway and won't render for a chat app's fetcher). The storage
-// backend caps presigned expiry at 1 hour, so that's the max here; chat apps
 // fetch + cache the image at post time, so the preview persists past expiry.
 app.get("/api/creatives/:id/image-url", async (req, res) => {
   try {
@@ -1309,8 +1273,8 @@ app.get("/api/creatives/:id/image-url", async (req, res) => {
     const key = size && c.image_keys ? c.image_keys[size] : (c.image_key || (c.image_keys && (c.image_keys.square || Object.values(c.image_keys)[0])));
     if (!key) return res.status(404).json({ error: "no image" });
     if (!storage.configured()) return res.status(503).json({ error: "storage not configured" });
-    const expires = Math.min(Number(req.query.expires) || 3600, 3600); // backend cap = 1h
-    res.json({ url: await storage.presignGet(key, expires), key, size: size || "square", expiresIn: expires });
+    const expires = 7*86400;
+    res.json({ url: await storage.share(key), key, size: size || "square", expiresIn: expires });
   } catch (err) {
     res.status(502).json({ error: err.message });
   }
@@ -1345,7 +1309,6 @@ app.post("/api/creatives/:id/rate", async (req, res) => {
 // rated by the marketer, promoted into the sanctioned set.
 // =============================================================================
 
-// Presigned PUT for reference media. Singular path (like /api/creative/upload-url)
 // so it can never be shadowed by the /api/references/:id route.
 // Body: { name, contentType?, kind? } → { key, uploadUrl }
 app.post("/api/reference/upload-url", async (req, res) => {
@@ -1363,7 +1326,7 @@ app.post("/api/reference/upload-url", async (req, res) => {
       size: b.kind && b.kind !== "image" ? b.kind : "",
       ext,
     });
-    res.json({ key, uploadUrl: await storage.presignPut(key, contentType) });
+    res.json({ key, uploadUrl: storage.uploadUrl(key) });
   } catch (err) {
     console.error("/api/reference/upload-url failed:", err.message);
     res.status(502).json({ error: err.message });
@@ -1728,7 +1691,6 @@ app.delete("/api/references/:id", async (req, res) => {
   }
 });
 
-// Thumbnail for a reference — 302 → fresh presigned GET so a plain <img> works.
 // ?frame=N serves a sampled video frame (Playwright seeks + screenshots the mp4;
 // there is no ffmpeg on this machine).
 app.get("/api/references/:id/image", async (req, res) => {
@@ -1744,7 +1706,7 @@ app.get("/api/references/:id/image", async (req, res) => {
       : r.image_key || frames[0] || null;
     if (!key) return res.status(404).send("no image");
     if (!storage.configured()) return res.status(503).send("storage not configured");
-    res.redirect(302, await storage.presignGet(key));
+    await storage.media(req,res,key);
   } catch (err) {
     res.status(502).send(err.message);
   }
@@ -1876,14 +1838,13 @@ app.post("/api/launch", async (req, res) => {
     if (!b.name || !b.primaryText || !b.link) {
       return res.status(400).json({ error: "name, primaryText and link are required" });
     }
-    const adSetId = b.adSetId || DEFAULT_AD_SET.id;
+    const adSetId = b.adSetId || defaultAdSet().id;
     if (!adSetId) return res.status(400).json({ error: NO_AD_SET });
     if (badMetaIds(res, { adSetId: String(adSetId) })) return;
     if (badKeys(res, { imageKey: b.imageKey, imageKeys: b.imageKeys })) return;
     const pkg = {
       channel: "meta",
       name: slugName(b.name),
-      // Object-storage keys (durable; resolved to fresh presigned URLs at push
       // time) are the preferred path. imageUrl/images kept for legacy/external URLs.
       imageKey: b.imageKey || null,
       imageKeys: b.imageKeys || null, // { square, vertical, horizontal } storage keys → 3-size
@@ -1895,7 +1856,7 @@ app.post("/api/launch", async (req, res) => {
       link: b.link,
       cta: b.cta || "LEARN_MORE",
       adSetId,
-      adSetName: b.adSetName || (adSetId === DEFAULT_AD_SET.id ? DEFAULT_AD_SET.name : adSetId),
+      adSetName: b.adSetName || (adSetId === defaultAdSet().id ? defaultAdSet().name : adSetId),
     };
     const launch = await db.createLaunch({ channel: "meta", adSetId, package: pkg });
     await db.addEvent(launch.id, { actor: "system", action: "created" });
@@ -1995,10 +1956,10 @@ app.patch("/api/launch/:id", async (req, res) => {
     // Log the before as well as the after, so every edit is a reviewable diff.
     const before = {};
     for (const k of Object.keys(patch)) before[k] = (launch.package || {})[k] ?? null;
-    await db.addEvent(updated.id, { actor: "web", action: "edited", detail: { ...patch, before } });
+    await db.addEvent(updated.id, { actor: whoIs(req), action: "edited", detail: { ...patch, before } });
     const savedToCreative = await writeCopyBackToCreative(updated, patch);
     if (savedToCreative && !savedToCreative.error) {
-      await db.addEvent(updated.id, { actor: "web", action: "copy_saved_to_creative", detail: savedToCreative });
+      await db.addEvent(updated.id, { actor: whoIs(req), action: "copy_saved_to_creative", detail: savedToCreative });
     }
     res.json({ launch: updated, savedToCreative });
   } catch (err) {
@@ -2074,9 +2035,9 @@ app.post("/api/launch/:id/copy-missing-ads", async (req, res) => {
           ? `partial: ${failed.length} ad(s) still failing — ${failed.map((f) => `${f.sourceAdId}: ${f.userTitle || f.error}`).join(" | ")}`
           : null,
       });
-      await db.addEvent(id, { actor: "web", action: "copy_missing_ads", detail: result });
+      await db.addEvent(id, { actor: whoIs(req), action: "copy_missing_ads", detail: result });
       if (result.rebuilt) {
-        await db.addEvent(id, { actor: "web", action: "legacy_creatives_rebuilt", detail: { rebuilt: result.rebuilt } });
+        await db.addEvent(id, { actor: whoIs(req), action: "legacy_creatives_rebuilt", detail: { rebuilt: result.rebuilt } });
       }
     }
     res.json({ result });
@@ -2130,7 +2091,7 @@ app.get("/api/launch/:id/video-preview", async (req, res) => {
 
 // --- Launches: approve (web) ---
 app.post("/api/launch/:id/approve", async (req, res) => {
-  const out = await approveLaunch(Number(req.params.id), "web");
+  const out = await approveLaunch(Number(req.params.id), whoIs(req));
   if (out.error) return res.status(out.code || 502).json({ error: out.error, detail: out.detail || null });
   res.json(out);
 });
@@ -2141,7 +2102,7 @@ app.post("/api/launch/:id/reject", async (req, res) => {
     const launch = await db.getLaunch(Number(req.params.id));
     if (!launch) return res.status(404).json({ error: "not found" });
     const updated = await db.updateLaunch(launch.id, { status: "rejected" });
-    await db.addEvent(launch.id, { actor: "web", action: "rejected" });
+    await db.addEvent(launch.id, { actor: whoIs(req), action: "rejected" });
     res.json({ launch: updated });
   } catch (err) {
     res.status(502).json({ error: err.message });
@@ -2235,11 +2196,11 @@ app.post("/api/launch/:id/retry", async (req, res) => {
     });
     if (!retry) return res.status(404).json({ error: "not found" });
     await db.addEvent(retry.id, {
-      actor: "web",
+      actor: whoIs(req),
       action: "created",
       detail: { retryOf: id, targets: targets.map((t) => t.adSetName || t.adSetId), previousError: launch.error || null },
     });
-    await db.addEvent(id, { actor: "web", action: "retried", detail: { retryLaunchId: retry.id, targets: targets.length } });
+    await db.addEvent(id, { actor: whoIs(req), action: "retried", detail: { retryLaunchId: retry.id, targets: targets.length } });
     // Point the source creative at the retry so the library card tracks the attempt
     // that's actually in flight, and keep the push history on the creative.
     if (p.sourceCreativeId) {
@@ -2272,12 +2233,27 @@ app.delete("/api/launch/:id", async (req, res) => {
   }
 });
 
-// --- Launched ads: the live-ad management table (both channels) ---
-// Currently-live pushed ads, each enriched with its real platform status + a deep
-// link. This backs the "Launched ads" section of the Approvals view.
+// A status refresh only needs the ad lists.
+app.post("/api/launched/refresh", route(() => sync.run(null,"ads")));
 app.get("/api/launched", async (_req, res) => {
   try {
-    const launches = await db.listLaunched();
+    const launches = (await db.listLaunched()).filter(l =>
+      !l.package?.account || l.package.account === config.account(l.channel));
+    const ids = launches.flatMap(l => String(l.external_id || "").split(",").map(id=>id.trim()));
+    const {rows} = await pool.query(`SELECT source,data->>'id' AS id,data->>'adGroupId' AS container,
+      data->>'status' AS status, data->>'effective_status' AS effective
+      FROM synced WHERE report='ads' AND data->>'id'=ANY($1::text[])`,[ids]);
+    const stale = new Set();
+    for (const source of new Set(launches.map(l=>l.channel))) {
+      if ((await sync.freshness(source,["ads"])).stale) stale.add(source);
+    }
+    function statusOf(channel,id,container) {
+      if (stale.has(channel)) throw new Error("Refresh ad status");
+      const row=rows.find(r=>r.source===channel && r.id===String(id)
+        && (!r.container || !container || r.container===String(container)));
+      if (!row?.status) throw new Error("Ad missing from the last sync");
+      return { status:row.status==="ENABLED" ? "ACTIVE" : row.status, effectiveStatus:row.effective };
+    }
     const launched = await Promise.all(
       launches.map(async (l) => {
         const p = l.package || {};
@@ -2290,7 +2266,7 @@ app.get("/api/launched", async (_req, res) => {
           // aggregate (all live / all paused / mixed) instead of a blank.
           const perAd = await Promise.all(okTargets.map(async (t) => {
             try {
-              const live = l.channel === "google" ? await google.adStatus(t.adId) : await meta.adStatus(t.adId);
+              const live = statusOf(l.channel,t.adId,t.adSetId || l.ad_set_id);
               return {
                 adSetName: t.adSetName || null, adId: t.adId,
                 status: (live && live.status) || null,
@@ -2304,7 +2280,7 @@ app.get("/api/launched", async (_req, res) => {
           const total = perAd.length || (l.external_id ? l.external_id.split(",").length : 0);
           const activeCount = perAd.filter(a => (a.status || "").toUpperCase() === "ACTIVE").length;
           const anyErr = perAd.some(a => a.error);
-          const liveStatus = anyErr && !perAd.some(a => a.status) ? null
+          const liveStatus = anyErr || !perAd.length ? null
             : activeCount === 0 ? "PAUSED"
             : activeCount === total ? "ACTIVE"
             : "MIXED";
@@ -2320,7 +2296,7 @@ app.get("/api/launched", async (_req, res) => {
         }
         let live = null;
         try {
-          live = l.channel === "google" ? await google.adStatus(l.external_id) : await meta.adStatus(l.external_id);
+          live = statusOf(l.channel,l.external_id,l.ad_set_id);
         } catch (e) {
           live = { error: e.message };
         }
@@ -2351,8 +2327,11 @@ app.get("/api/launched", async (_req, res) => {
 // as one unit. Partial failures are reported but never leave the call half-done
 // silently — every attempt's outcome is returned.
 async function setLaunchedStatus(id, status, res) {
+  const req = res.req;
   const launch = await db.getLaunch(id);
   if (!launch) return res.status(404).json({ error: "not found" });
+  if (launch.package.account && launch.package.account !== config.account(launch.channel))
+    return res.status(409).json({error:"Switch back to the account used for this launch"});
   if (launch.status !== "pushed") {
     return res.status(409).json({ error: `launch is '${launch.status}', not a live pushed ad` });
   }
@@ -2376,14 +2355,15 @@ async function setLaunchedStatus(id, status, res) {
           : await meta.setAdStatus(t.adId, status);
       results.push({ adId: t.adId, adSetName: t.adSetName, ok: true, ...r });
     } catch (e) {
-      results.push({ adId: t.adId, adSetName: t.adSetName, ok: false, error: e.message, apiError: e.meta || e.google || null });
+      results.push({ adId: t.adId, adSetName: t.adSetName, ok: false, unknown: e.sent === null, error: e.message, apiError: e.meta || e.google || null });
     }
   }
   const okCount = results.filter((r) => r.ok).length;
+  const changed = results.filter(r=>r.ok && !r.dryRun).length;
   const action = status === "ACTIVE" ? "resumed" : "paused";
   await db.addEvent(id, {
-    actor: "web",
-    action: okCount === 0 ? "status_failed" : action,
+    actor: whoIs(req),
+    action: okCount === 0 ? "status_failed" : changed ? action : "dry_run",
     detail: { requested: status, total: results.length, ok: okCount, results },
   });
   if (okCount === 0) {
@@ -2393,7 +2373,7 @@ async function setLaunchedStatus(id, status, res) {
   res.json({
     ok: true,
     total: results.length,
-    changed: okCount,
+    changed, dryRun:changed===0,
     partial: okCount < results.length,
     results,
   });
@@ -2422,7 +2402,7 @@ app.post("/api/launch/:id/revise", async (req, res) => {
     if (!Object.keys(patch).length) return res.status(400).json({ error: "no edited fields" });
     const rev = await db.createRevision(parent.id, patch);
     if (!rev) return res.status(404).json({ error: "parent not found" });
-    await db.addEvent(rev.id, { actor: "web", action: "created", detail: { revisionOf: parent.id, patch } });
+    await db.addEvent(rev.id, { actor: whoIs(req), action: "created", detail: { revisionOf: parent.id, patch } });
     res.status(201).json({ launch: rev, revisionOf: parent.id, actuatorLive: meta.live() });
   } catch (err) {
     console.error("/api/launch/:id/revise failed:", err.message);
@@ -2448,7 +2428,7 @@ app.get("/api/pauser/preview", async (_req, res) => {
   try {
     // actuatorLive is the OTHER lock. The UI needs both to say whether a sweep
     // could actually touch an ad, and PAUSER_LIVE alone is not enough.
-    res.json({ ...(await pauser.preview()), actuatorLive: meta.live() });
+    res.json({ ...(await pauser.preview()), actuatorLive: locks().actuatorLive });
   } catch (err) {
     console.error("/api/pauser/preview failed:", err.message);
     res.status(502).json({ error: err.message });
@@ -2457,7 +2437,8 @@ app.get("/api/pauser/preview", async (_req, res) => {
 
 // Manual sweep — same code path as the nightly cron, with the same locks. Still
 // a no-op against Meta unless PAUSER_LIVE and ACTUATOR_LIVE are both true.
-app.post("/api/pauser/run", async (req, res) => {
+app.post("/api/pauser/run", (req,res) => exclusive("pause",async () => {
+  await sync.prepare("meta");
   const trigger = req.body && req.body.trigger ? String(req.body.trigger) : "manual";
   let runRow = null;
   try {
@@ -2480,7 +2461,7 @@ app.post("/api/pauser/run", async (req, res) => {
     if (runRow) await db.finishPauseRun(runRow.id, { error: err.message }).catch(() => {});
     res.status(502).json({ error: err.message });
   }
-});
+}).catch(e => res.status(409).json({error:e.message})));
 
 // Run history + the decision log. `?runId=` scopes to one sweep, `?adId=` answers
 // "why is this ad paused?" for a single ad.
@@ -2496,7 +2477,7 @@ app.get("/api/pauser/history", async (req, res) => {
     ]);
     res.json({
       runs, decisions, dbEnabled: true,
-      config: pauser.config(), actuatorLive: meta.live(),
+      config: pauser.config(), actuatorLive: locks().actuatorLive,
     });
   } catch (err) {
     console.error("/api/pauser/history failed:", err.message);
@@ -2509,6 +2490,13 @@ app.get("/api/pauser/history", async (req, res) => {
 // so it is recorded rather than silently reverted.
 // Free slots under Meta's 50-ad cap by archiving PAUSED ads a person picked.
 // Body: { adIds: [...] }. Never deletes; refuses ACTIVE ads (see archivePausedAd).
+app.post("/api/meta/ads/performance",route(async req => {
+  const action = require("./conversions").action();
+  if (!action) throw new Error("Choose the counted conversion first");
+  await sync.requireFresh("meta");
+  return (await pool.query(`SELECT ad_id,sum(impressions) im,sum(clicks) cl,sum((actions->>$1)::numeric) cv
+    FROM meta_stats WHERE report='adDays' AND ad_id=ANY($2::text[]) GROUP BY ad_id`,[action,req.body.adIds])).rows;
+}));
 app.post("/api/meta/ads/archive", async (req, res) => {
   const adIds = Array.isArray((req.body || {}).adIds) ? req.body.adIds.map(String) : [];
   if (!adIds.length) return res.status(400).json({ error: "adIds[] is required" });
@@ -2547,8 +2535,9 @@ app.post("/api/pauser/resume/:adId", async (req, res) => {
     if (!paused.includes(adId)) {
       return res.status(409).json({ error: `ad ${adId} has no open pause decision from the pause engine — nothing to undo here` });
     }
-    const r = await meta.setAdStatus(adId, "ACTIVE");
-    const stamped = await db.markPauseResumed(adId, "web");
+    const r = await meta.setAdStatus(adId, "ACTIVE", "pause");
+    if (r.dryRun) return res.json({ok:true,...r,decisionsStamped:0});
+    const stamped = await db.markPauseResumed(adId, whoIs(req));
     res.json({ ok: true, adId, ...r, decisionsStamped: stamped });
   } catch (err) {
     console.error(`/api/pauser/resume/${adId} failed:`, err.message);
@@ -2556,10 +2545,8 @@ app.post("/api/pauser/resume/:adId", async (req, res) => {
   }
 });
 
-// --- Google Ads agent (Graphed google-ads plugin) ----------------------------
 // The daily Testers → Winners agent runs as the `google-ads-daily` job
 // (google-ads/jobs/google-ads-daily.ts). These routes are READ-ONLY views of it
-// for the "Google Ads agent" page: warehouse KPIs, run sessions + traces, and
 // the live setup checklist. The agent's TypeScript is loaded lazily through
 // tsx's scoped tsImport, so the rest of this CommonJS server is untouched.
 let _gadsDashboard;
@@ -2575,6 +2562,10 @@ function gadsDashboard() {
 }
 const gadsSetup = require("./gads_setup");
 
+app.post("/api/gads-agent/run",route(async () => {
+  const {tsImport} = require("tsx/esm/api");
+  return (await tsImport("../google-ads/core/google-ads/run.ts",__filename)).runAdsAgent();
+}));
 app.get("/api/gads-agent/overview", async (_req, res) => {
   try {
     res.json(await (await gadsDashboard()).overviewData());
@@ -2667,7 +2658,7 @@ app.get("/api/gads-agent/digest", async (_req, res) => {
 for (const [verb, fn] of [["undo", "undoChange"], ["approve", "approveChange"], ["reject", "rejectChange"]]) {
   app.post(`/api/gads-agent/changes/:id/${verb}`, async (req, res) => {
     try {
-      const out = await (await gadsChanges())[fn](String(req.params.id));
+      const out = await exclusive("google-agent",async () => (await gadsChanges())[fn](String(req.params.id)));
       console.log(`[gads-agent] ${verb} ${req.params.id}: ${out.ok ? "ok" : out.error}`);
       res.status(out.ok ? 200 : out.status || 400).json(out);
     } catch (err) {
@@ -2688,7 +2679,7 @@ app.post("/api/gads-agent/bootstrap", async (req, res) => {
     if (locked) return res.status(409).json({ error: locked });
   }
   try {
-    res.json(await gadsBootstrap.run(mode));
+    res.json(await exclusive("google-agent",() => gadsBootstrap.run(mode)));
   } catch (err) {
     console.error("/api/gads-agent/bootstrap failed:", err.message);
     res.status(502).json({ error: err.message, detail: err.google || null });
@@ -2696,8 +2687,8 @@ app.post("/api/gads-agent/bootstrap", async (req, res) => {
 });
 
 // Post-launch Testers adjustments (src/gads_adjust.js): plan | validate | apply
-// one change file from clients/google-ads/adjustments/. Testers, plus keyword
-// adds in the campaigns listed in client.config.json adjust_other_campaigns.
+// one change file from Settings under Adjustments. Testers, plus keyword
+// adds in the campaigns listed in Settings adjust_other_campaigns.
 const gadsAdjust = require("./gads_adjust");
 app.post("/api/gads-agent/adjust", async (req, res) => {
   const mode = ["plan", "validate", "apply"].includes(req.body?.mode) ? req.body.mode : "plan";
@@ -2706,7 +2697,7 @@ app.post("/api/gads-agent/adjust", async (req, res) => {
     if (locked) return res.status(409).json({ error: locked });
   }
   try {
-    res.json(await gadsAdjust.run(mode, req.body?.file));
+    res.json(await exclusive("google-agent",() => gadsAdjust.run(mode, req.body?.file)));
   } catch (err) {
     console.error("/api/gads-agent/adjust failed:", err.message);
     res.status(502).json({ error: err.message, detail: err.google || null });
@@ -2722,55 +2713,9 @@ app.get("/api/gads-agent/setup", async (_req, res) => {
   }
 });
 
-// --- DataForSEO research proxy ------------------------------------------------
-// Keyword research for the google-ads agent is setup work done by a coding agent
-// with the marketer, and DATAFORSEO_AUTH (the account's own DataForSEO login,
-// optional) exists only in the cloud — so research calls go through here
-// (Graphed-authenticated like every /api route). Allowlisted to read-only
-// research endpoints; every call is billed to that DataForSEO account, so
-// nothing here is called by the daily job or the dashboard.
-const dataforseo = require("./dataforseo");
-const DFS_ALLOWED = [
-  /^dataforseo_labs\/google\/(keyword_ideas|keyword_suggestions|related_keywords|keywords_for_site|ranked_keywords|keyword_overview|search_intent|competitors_domain|domain_intersection|bulk_keyword_difficulty)\/live$/,
-  /^keywords_data\/google_ads\/(keywords_for_site|keywords_for_keywords|search_volume)\/live$/,
-  /^serp\/google\/organic\/live\/(regular|advanced)$/,
-];
-// Free account check (no credits): which login the secret belongs to + balance.
-app.get("/api/research/dataforseo/account", async (_req, res) => {
-  if (!dataforseo.configured()) return res.status(503).json({ error: "DATAFORSEO_AUTH not set on the web service" });
-  try {
-    const r = await fetch("https://api.dataforseo.com/v3/appendix/user_data", {
-      headers: { Authorization: `Basic ${process.env.DATAFORSEO_AUTH}` },
-    });
-    const body = await r.json().catch(() => null);
-    const u = body?.tasks?.[0]?.result?.[0] || {};
-    res.status(r.ok ? 200 : 502).json({
-      http: r.status,
-      status: body?.status_code,
-      message: body?.status_message,
-      login: u.login || null,
-      balance: u.money?.balance ?? null,
-      total: u.money?.total ?? null,
-      limits: u.money?.limits ? { day: u.money.limits.day } : null,
-    });
-  } catch (err) {
-    res.status(502).json({ error: err.message });
-  }
-});
+app.get("/api/research/dataforseo/account", route(() => ({ limitUsd:0.1,planner:google.configured() })));
+app.post("/api/research/dataforseo",route(req => require("./research").lookup(req.body.path,req.body.task)));
 
-app.post("/api/research/dataforseo", async (req, res) => {
-  const { path: dfsPath, task } = req.body || {};
-  if (!dataforseo.configured()) return res.status(503).json({ error: "DATAFORSEO_AUTH not set on the web service" });
-  if (typeof dfsPath !== "string" || !DFS_ALLOWED.some((re) => re.test(dfsPath))) {
-    return res.status(400).json({ error: "path not in the research allowlist", allowed: DFS_ALLOWED.map(String) });
-  }
-  try {
-    const body = await dataforseo.call(dfsPath, task || {});
-    res.json({ cost: body.cost, tasks: (body.tasks || []).map((t) => ({ cost: t.cost, result: t.result })) });
-  } catch (err) {
-    res.status(502).json({ error: err.message });
-  }
-});
 
 // ===========================================================================
 // CORE-CAMPAIGN AUTOMATIONS (src/gcore.js) — alerts, weekly recommendations and
@@ -2788,30 +2733,33 @@ const GCORE_ONE_CLICK = new Set(["junk", "competitor"]);
 // Both locks for a core-campaign write (apply or undo): apply_enabled in
 // core_automation.json AND ACTUATOR_LIVE=true. Null = allowed.
 function gcoreWriteRefusal() {
-  if (!gcore.config().apply_enabled) return "apply_enabled is false in core_automation.json — nothing sent to Google.";
-  if (!google.live()) return "ACTUATOR_LIVE is not true — Google Ads writes are disarmed, nothing sent to Google.";
+  if (!gcore.config().apply_enabled) return "apply_enabled is false in Account settings — nothing sent to Google.";
+  if (!writes.live("core")) return "ACTUATOR_LIVE is not true — Google Ads writes are disarmed, nothing sent to Google.";
   return null;
 }
 
 async function gcoreApply(ids, actor) {
   const locked = gcoreWriteRefusal();
   if (locked) return { code: 409, error: locked };
-  if (!google.configured()) return { code: 503, error: "Google Ads connector not configured on this service." };
+  if (!google.configured()) return { code: 503, error: "Choose a Google Ads account in Connections." };
+  await sync.requireFresh("google");
+  await sync.requireFresh("hubspot");
   const claimed = await gdb.claimPending(ids);
   const results = [];
   for (const n of claimed) {
     try {
+      if (!gcore.config().campaignIds.includes(String(n.campaign_id)) || !gcore.config().campaigns[n.campaign_id]?.negatives) throw new Error("Campaign removed from core negatives");
       const rn = await gcore.applyNegative(google, n);
       results.push(await gdb.setNegative(n.id, { status: "applied", resourceName: rn, by: actor }));
     } catch (e) {
       const msg = e.message || String(e);
       // Already present on the campaign (added by hand since the proposal) is the
       // outcome we wanted — record it as applied, without a resource to undo.
-      if (/DUPLICATE|already exists/i.test(msg + JSON.stringify(e.google || ""))) {
+      if (e.sent !== null && /DUPLICATE|already exists/i.test(msg + JSON.stringify(e.google || ""))) {
         results.push(await gdb.setNegative(n.id, { status: "applied", error: "already on the campaign", by: actor }));
       } else {
         console.error(`[gcore] apply ${n.id} "${n.term}" failed:`, msg);
-        results.push(await gdb.setNegative(n.id, { status: "failed", error: msg, by: actor }));
+        results.push(await gdb.setNegative(n.id, { status: e.sent === null ? "unknown" : "pending", error: msg, by: actor }));
       }
     }
   }
@@ -2863,7 +2811,7 @@ app.post("/api/gcore/approve", async (req, res) => {
       target = (await gdb.negativesForRun(run.id)).filter((n) => n.status === "pending" && GCORE_ONE_CLICK.has(n.klass)).map((n) => Number(n.id));
     }
     if (!target.length) return res.json({ results: [], skipped: 0, note: "nothing pending to approve" });
-    const out = await gcoreApply(target, "dashboard");
+    const out = await gcoreApply(target, whoIs(req));
     if (out.code) return res.status(out.code).json({ error: out.error });
     res.json(out);
   } catch (err) {
@@ -2876,7 +2824,7 @@ app.post("/api/gcore/approve", async (req, res) => {
 // accepted without changing the account or any row's status.
 app.post("/api/gcore/validate", async (req, res) => {
   try {
-    if (!google.configured()) return res.status(503).json({ error: "Google Ads connector not configured" });
+    if (!google.configured()) return res.status(503).json({ error: "Google Ads is not configured" });
     const rows = (await gdb.pendingNegatives()).filter((n) => !req.body?.runId || String(n.run_id) === String(req.body.runId));
     const results = [];
     for (const n of rows) {
@@ -2894,7 +2842,7 @@ app.post("/api/gcore/reject", async (req, res) => {
     const ids = ((req.body || {}).ids || []).map(Number).filter(Number.isFinite);
     const rows = await gdb.getNegatives(ids);
     const out = [];
-    for (const n of rows) if (n.status === "pending") out.push(await gdb.setNegative(n.id, { status: "rejected", by: "dashboard" }));
+    for (const n of rows) if (n.status === "pending") out.push(await gdb.setNegative(n.id, { status: "rejected", by: whoIs(req) }));
     res.json({ results: out });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -2910,9 +2858,9 @@ app.post("/api/gcore/undo/:id", async (req, res) => {
     const [n] = await gdb.getNegatives([Number(req.params.id)]);
     if (!n || n.status !== "applied") return res.status(409).json({ error: "only an applied negative can be undone" });
     if (!n.resource_name) return res.status(409).json({ error: "no Google resource recorded (it was already on the campaign) — remove it in Google Ads if needed" });
-    if (!google.configured()) return res.status(503).json({ error: "Google Ads connector not configured on this service." });
+    if (!google.configured()) return res.status(503).json({ error: "Choose a Google Ads account in Connections." });
     await gcore.removeNegative(google, n.resource_name);
-    res.json({ result: await gdb.setNegative(n.id, { status: "undone", by: "dashboard" }) });
+    res.json({ result: await gdb.setNegative(n.id, { status: "undone", by: whoIs(req) }) });
   } catch (err) {
     console.error(`/api/gcore/undo/${req.params.id} failed:`, err.message);
     res.status(502).json({ error: err.message });
@@ -2920,40 +2868,17 @@ app.post("/api/gcore/undo/:id", async (req, res) => {
 });
 
 // Manual run (same code as the cron). Returns when the run is recorded.
-app.post("/api/gcore/run", async (req, res) => {
-  const { execFile } = require("child_process");
-  const env = { ...process.env, GCORE_TRIGGER: "manual" };
-  if ((req.body || {}).weekly) env.GCORE_WEEKLY = "true";
-  execFile(process.execPath, [path.join(__dirname, "job_gcore.js")], { env, timeout: 600000 }, async (err, stdout, stderr) => {
-    if (err) return res.status(500).json({ error: err.message, stderr: String(stderr).slice(-2000) });
-    res.json({ ok: true, log: String(stdout).slice(-2000), run: await gdb.lastFinishedRun() });
-  });
-});
+app.post("/api/gcore/run",route(async req=>{
+  await require("./job_gcore").run({trigger:"manual",weekly:req.body?.weekly===true});
+  return {ok:true,run:await gdb.lastFinishedRun()};
+}));
 
-app.listen(PORT, "0.0.0.0", async () => {
-  await conns.ensure().catch((e) => console.error("[connections] load failed:", e.message));
-  console.log(`${BRAND.app_title || "AI Ad Manager"} listening on http://0.0.0.0:${PORT}`);
-  console.log(`[actuator] ACTUATOR_LIVE=${process.env.ACTUATOR_LIVE === "true"} · db=${db.enabled()}`);
-  const pc = pauser.config();
-  console.log(
-    `[pauser] PAUSER_LIVE=${pc.live} (armed=${pc.live && meta.live()}) · cap=${pc.activeCap}/ad set · ` +
-      `peer-CTR<${pc.peerCtrRatio * 100}% · concept limit=$${pc.conceptSpendLimit} · ` +
-      `max ${pc.maxPausesPerRun}/run · digest via /ad-pause`
-  );
-  try {
-    const m = await meta.verify();
-    console.log(m.ok
-      ? `[meta] connected: ${m.account.name} (${m.account.id}, ${m.account.status}, ${m.account.currency})`
-      : `[meta] not connected: ${m.error}`);
-  } catch (err) {
-    console.warn(`[meta] verify threw: ${err.message}`);
-  }
-  try {
-    const g = await google.verify();
-    console.log(g.ok
-      ? `[google] connected: ${g.account.name} (${g.account.id}, ${g.account.status}, ${g.account.currency}) via ${g.apiVersion}`
-      : `[google] not connected: ${g.error}`);
-  } catch (err) {
-    console.warn(`[google] verify threw: ${err.message}`);
-  }
-});
+async function boot() {
+  await require("./migrate").migrate();
+  await config.refresh(true);
+  await writes.recover();
+  await require("./paid").recover();
+  return app;
+}
+module.exports = { app, boot };
+if (require.main === module) boot().then(() => app.listen(PORT,"0.0.0.0", () => console.log("Listening on", PORT)));

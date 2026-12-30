@@ -1,6 +1,6 @@
 import { createAdsClient, type AdsClient } from "./client";
 import { getServingHealth, type CampaignHealth } from "./health";
-import { getWarehouseLagHours } from "./scoreboard";
+import { getReportsLagHours } from "./scoreboard";
 import type { ClientConfig } from "./types";
 import { writesEnabled } from "./types";
 
@@ -11,9 +11,9 @@ export type AgentRunContext = {
   ads: AdsClient | null;
   writesUsed: number;
   health: { testing: CampaignHealth; winners: CampaignHealth } | null;
-  warehouseLagHours?: number | null;
-  /** True after this run has asked the warehouse for lag, including a miss. */
-  warehouseLagChecked?: boolean;
+  reportsLagHours?: number | null;
+  /** True after this run has asked the reports for lag, including a miss. */
+  reportsLagChecked?: boolean;
 };
 
 export async function createRunContext(
@@ -37,15 +37,15 @@ export async function cachedHealth(
   return ctx.health;
 }
 
-export async function cachedWarehouseLagHours(
+export async function cachedReportsLagHours(
   ctx: AgentRunContext,
 ): Promise<number | null> {
-  if (ctx.warehouseLagChecked) return ctx.warehouseLagHours ?? null;
+  if (ctx.reportsLagChecked) return ctx.reportsLagHours ?? null;
   try {
-    ctx.warehouseLagHours = await getWarehouseLagHours(ctx.client);
+    ctx.reportsLagHours = await getReportsLagHours(ctx.client);
   } catch {
-    ctx.warehouseLagHours = null;
+    ctx.reportsLagHours = null;
   }
-  ctx.warehouseLagChecked = true;
-  return ctx.warehouseLagHours ?? null;
+  ctx.reportsLagChecked = true;
+  return ctx.reportsLagHours ?? null;
 }

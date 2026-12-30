@@ -1,46 +1,8 @@
 "use strict";
-
-// Google Ads write actuator — the sibling of src/meta.js for the second channel.
-// Mirrors the Meta actuator's seams exactly: read-only verify/list first, then a
-// guarded write path (createAd) that only touches the account when
-// ACTUATOR_LIVE === "true" and otherwise returns the exact payload it WOULD send.
-//
-// Transport: the Graphed Google Ads connection when one is set (Settings → Connections, or
-// GOOGLE_ADS_CONNECTION_ID). Graphed holds the OAuth token and the developer token; every call is a Graphed
-// Tools run (src/google_conn.js maps the REST shapes onto GOOGLE_ADS_SEARCH_GAQL / GOOGLE_ADS_BATCH_MUTATE).
-//
-// Without a connection it uses the Google Ads REST API via fetch with its own keys (no gRPC / no SDK
-// dependency). Two auth modes are supported; whichever is configured wins (service-account is checked first):
-//   1) SERVICE ACCOUNT (preferred) — sign a JWT with the SA private key and
-//      exchange it for an access token. By default the SA authenticates as
-//      itself (add its client_email as a user on the Ads account). With
-//      GOOGLE_ADS_SA_DELEGATE=true it impersonates GOOGLE_ADS_IMPERSONATE_EMAIL
-//      (the `sub` claim) via domain-wide delegation, which needs a Workspace
-//      super-admin to authorize the SA client_id for the adwords scope.
-//   2) OAUTH — exchange a long-lived refresh token for an access token.
-// Either way, the API is then called with that access token + the developer token
-// + (optional) manager login-customer-id.
-//
-// GAQL note: query text uses snake_case (customer.descriptive_name); the REST
-// JSON response comes back camelCase (customer.descriptiveName). Ids in the URL /
-// login-customer-id header must be digits only (no dashes).
-
-const crypto = require("crypto");
-const conns = require("./graphed_conn");
-const googleConn = require("./google_conn");
-
-// Google sunsets API versions roughly quarterly (~14 months of life each), so the
-// version is env-overridable — bump it without a code change. Confirm
-// the current stable version at developers.google.com/google-ads/api/docs/release-notes.
-const API_VERSION = process.env.GOOGLE_ADS_API_VERSION || "v18";
-const API = `https://googleads.googleapis.com/${API_VERSION}`;
-const OAUTH = "https://oauth2.googleapis.com/token";
-const SCOPE = "https://www.googleapis.com/auth/adwords";
-
-// Single source of truth for the status a launched ad ships at, shared with the
-// Meta actuator. The policy is currently ACTIVE-on-approve (dashboard approval is
-// the single gate) — see meta.js LAUNCH_AD_STATUS. Importing it keeps both
-// channels in lockstep so the paused-vs-active decision lives in exactly one place.
+const api = require("./platforms").google;
+const writes = require("./actions");
+const config = require("./config_store");
+const API_VERSION = process.env.GOOGLE_ADS_API_VERSION || "default";
 const { LAUNCH_AD_STATUS } = require("./meta");
 
 // --- config ------------------------------------------------------------------
@@ -49,216 +11,77 @@ function digits(v) {
   return (v || "").toString().replace(/\D/g, "");
 }
 function customerId() {
-  return digits(conns.current("google").account || process.env.GOOGLE_ADS_CUSTOMER_ID) || null;
+  return digits(config.account("google") || process.env.GOOGLE_ADS_CUSTOMER_ID) || null;
 }
-function connectionId() {
-  return conns.current("google").connectionId;
-}
-function loginCustomerId() {
-  // The manager (MCC) account the operating account sits under. Optional — only
-  // needed when the operating account is accessed through a manager.
-  return digits(process.env.GOOGLE_ADS_LOGIN_CUSTOMER_ID) || null;
-}
-// The service-account key, supplied as a secret. Prefer the base64 form
-// (GOOGLE_ADS_SA_JSON_B64) — pasting raw multi-line JSON at a secret prompt is
-// error-prone; base64 is one clean line. Falls back to raw JSON if that's set.
-function serviceAccount() {
-  let text = null;
-  const b64 = process.env.GOOGLE_ADS_SA_JSON_B64;
-  const raw = process.env.GOOGLE_ADS_SA_JSON;
-  try {
-    if (b64) text = Buffer.from(b64, "base64").toString("utf8");
-    else if (raw) text = raw;
-    if (!text) return null;
-    const j = JSON.parse(text);
-    return j.client_email && j.private_key ? j : null;
-  } catch {
-    return null;
+const transport = () => api.connected() ? "credentials" : null;
+const configured = () => Boolean(transport() && customerId());
+const ready = () => config.refresh();
+const search = query => api.search(customerId(), query);
+const listAccessibleCustomers = () => api.customers();
+
+// Check again at send time. A target may have been enabled after sync.
+async function checkTargets(customer, resource, ops) {
+  const criteria = ops.map(op => (resource==="googleAds"
+    ? op.campaignCriterionOperation || op.adGroupCriterionOperation
+    : ["campaignCriteria","adGroupCriteria"].includes(resource) ? op : null)?.create).filter(c=>c?.keyword);
+  const negatives = criteria.filter(c=>c.negative);
+  if (!negatives.length) return;
+  const norm = require("./words");
+  const id = path => path?.split("/").pop();
+  const groups = new Map(ops.flatMap(op=>{
+    const group = op.adGroupOperation?.create;
+    return group?.resourceName ? [[group.resourceName,id(group.campaign)]] : [];
+  }));
+  const targets = (await api.keywords(customer)).filter(k=>!k.negative && k.status==="ENABLED");
+  for (const c of criteria) if (!c.negative && c.status!=="PAUSED") {
+    targets.push({campaignId:groups.get(c.adGroup),adGroupId:id(c.adGroup),text:c.keyword.text});
+  }
+  for (const n of negatives) {
+    const negative = norm(n.keyword.text);
+    for (const target of targets) {
+      if (n.campaign ? target.campaignId!==id(n.campaign) : target.adGroupId!==id(n.adGroup)) continue;
+      const text = norm(target.text);
+      const blocked = n.keyword.matchType==="EXACT" ? negative===text :
+        n.keyword.matchType==="PHRASE" ? (" "+text+" ").includes(" "+negative+" ") :
+        negative.split(" ").every(word=>text.split(" ").includes(word));
+      if (blocked) throw new Error("Negative blocks an enabled target keyword");
+    }
   }
 }
 
-// Which auth mode is configured. Service account (preferred) is checked
-// first; OAuth is the fallback. Returns null if neither is fully set.
-function authMode() {
-  if (serviceAccount()) return "service_account";
-  if (
-    process.env.GOOGLE_ADS_CLIENT_ID &&
-    process.env.GOOGLE_ADS_CLIENT_SECRET &&
-    process.env.GOOGLE_ADS_REFRESH_TOKEN
-  ) {
-    return "oauth";
-  }
-  return null;
-}
-// True when we should impersonate a Workspace user (domain-wide delegation)
-// instead of authenticating AS the service account. Opt-in only — DWD needs a
-// super-admin to authorize the SA client_id. Default is direct service-account auth.
-function saDelegates() {
-  return process.env.GOOGLE_ADS_SA_DELEGATE === "true" && Boolean(process.env.GOOGLE_ADS_IMPERSONATE_EMAIL);
-}
-// "connection" | "keys" | null. Sync: graphed_conn.ensure() keeps the stored choice at most a minute old.
-function transport() {
-  if (connectionId()) return "connection";
-  if (process.env.GOOGLE_ADS_DEVELOPER_TOKEN && authMode()) return "keys";
-  return null;
-}
-function configured() {
-  return Boolean(transport() && customerId());
-}
-// Load the stored connection choice. Call before sync checks in a fresh process (jobs, the daily agent).
-const ready = () => conns.ensure();
-
-// One Google Ads REST call (path after customers/{id}/), on whichever transport is set. Returns the REST
-// JSON shape either way. `customer` overrides the operating customer for this call.
-async function post(path, body, { customer } = {}) {
-  await conns.ensure();
-  const cid = digits(customer) || customerId();
-  if (connectionId()) return googleConn.post(path, body, connectionId(), { customerId: cid });
-  const token = await accessToken();
-  const res = await fetch(`${API}/customers/${cid}/${path}`, {
-    method: "POST",
-    headers: baseHeaders(token),
-    body: JSON.stringify(body),
-  });
-  const json = await res.json().catch(() => ({}));
-  if (!res.ok) throw toError(json, res);
-  return json;
-}
-
-// --- access token (cached) ---------------------------------------------------
-// Acquire a short-lived access token via whichever auth mode is configured and
-// cache it in-memory until ~60s before expiry so we don't round-trip every call.
-let _token = { value: null, expiresAt: 0 };
-async function accessToken() {
-  const now = Date.now();
-  if (_token.value && now < _token.expiresAt - 60_000) return _token.value;
-  const mode = authMode();
-  if (mode === "service_account") return tokenViaServiceAccount(now);
-  if (mode === "oauth") return tokenViaOAuth(now);
-  throw new Error(
-    "Google Ads auth not configured (need a service-account key, or an OAuth client + refresh token)."
-  );
-}
-
-function b64url(buf) {
-  return Buffer.from(buf).toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-}
-
-// Sign a JWT (RS256) with the SA private key and exchange it for an access token.
-// DEFAULT = authenticate AS the service account (2-legged):
-// no `sub` claim, and the SA's client_email must be added as a USER on the Google
-// Ads account. This needs NO Workspace domain-wide delegation. Setting
-// GOOGLE_ADS_SA_DELEGATE=true (+ GOOGLE_ADS_IMPERSONATE_EMAIL) opts into the
-// delegation path instead (adds `sub`), which requires a super-admin grant.
-async function tokenViaServiceAccount(now) {
-  const sa = serviceAccount();
-  const tokenUri = sa.token_uri || OAUTH;
-  const iat = Math.floor(now / 1000);
-  const header = { alg: "RS256", typ: "JWT" };
-  const claims = { iss: sa.client_email, scope: SCOPE, aud: tokenUri, iat, exp: iat + 3600 };
-  if (saDelegates()) claims.sub = process.env.GOOGLE_ADS_IMPERSONATE_EMAIL;
-  const signingInput = `${b64url(JSON.stringify(header))}.${b64url(JSON.stringify(claims))}`;
-  let signature;
-  try {
-    signature = crypto.createSign("RSA-SHA256").update(signingInput).sign(sa.private_key);
-  } catch (e) {
-    throw new Error(`could not sign JWT with the service-account private key: ${e.message}`);
-  }
-  const jwt = `${signingInput}.${b64url(signature)}`;
-  const res = await fetch(tokenUri, {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams({
-      grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
-      assertion: jwt,
-    }).toString(),
-  });
-  const json = await res.json().catch(() => ({}));
-  if (!res.ok || !json.access_token) {
-    // Direct-SA: `unauthorized_client` at THIS step is rare — token minting for a
-    // plain SA almost always succeeds; the SA-not-a-user problem shows up later as
-    // a Google Ads PERMISSION_DENIED on the first API call. Delegation mode:
-    // `unauthorized_client` means the client_id isn't authorized for the scope.
-    const err = new Error(json.error_description || json.error || "service-account token exchange failed");
-    err.google = json || null;
-    throw err;
-  }
-  _token = { value: json.access_token, expiresAt: now + (Number(json.expires_in) || 3600) * 1000 };
-  return _token.value;
-}
-
-// OAuth fallback: exchange a long-lived refresh token for an access token.
-async function tokenViaOAuth(now) {
-  const res = await fetch(OAUTH, {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams({
-      client_id: process.env.GOOGLE_ADS_CLIENT_ID,
-      client_secret: process.env.GOOGLE_ADS_CLIENT_SECRET,
-      refresh_token: process.env.GOOGLE_ADS_REFRESH_TOKEN,
-      grant_type: "refresh_token",
-    }).toString(),
-  });
-  const json = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    const err = new Error(json.error_description || json.error || "OAuth token exchange failed");
-    err.google = json || null;
-    throw err;
-  }
-  _token = { value: json.access_token, expiresAt: now + (Number(json.expires_in) || 3600) * 1000 };
-  return _token.value;
-}
-
-function baseHeaders(token) {
-  const h = {
-    Authorization: `Bearer ${token}`,
-    "developer-token": process.env.GOOGLE_ADS_DEVELOPER_TOKEN,
-    "Content-Type": "application/json",
+async function post(path, body, { customer = customerId(), scope = "agent" } = {}) {
+  if (!customer || customer !== customerId()) throw new Error("Check the selected customer");
+  if (path === "googleAds:search") return { results: await search(body.query) };
+  const resource = path.split(":")[0];
+  if (!["googleAds", "adGroups", "adGroupAds", "adGroupCriteria", "campaignCriteria"].includes(resource)
+      || path !== resource + ":mutate") throw new Error("Unknown Google Ads operation");
+  const ops = body.mutateOperations || body.operations;
+  const validateOnly = body.validateOnly !== false || !writes.live(scope);
+  try { await checkTargets(customer,resource,ops); }
+  catch (error) { throw Object.assign(error,{sent:false}); }
+  const call = async () => {
+    const result = await api.mutateResource(customer, resource, ops, { validateOnly, partialFailure: body.partialFailure === true });
+    if (!validateOnly && (result.results || result.mutateOperationResponses)?.length !== ops.length)
+      throw Object.assign(new Error("Incomplete Google Ads response"), { sent: null });
+    return result;
   };
-  const mcc = loginCustomerId();
-  if (mcc) h["login-customer-id"] = mcc;
-  return h;
+  if (validateOnly) {
+    try { return { ...await call(), validateOnly }; }
+    catch (error) { throw Object.assign(error,{ sent:false,validateOnly:true }); }
+  }
+  return writes.send("google", customer, scope, path, ops, call, body.budgetBefore);
 }
 
-// Normalize a Google Ads REST error into the same shape the Meta client uses
-// (err.message + err.google for the raw detail) so server.js can surface it.
-function toError(json, res) {
-  const g = Array.isArray(json?.error?.details) ? json.error.details : null;
-  const first =
-    g?.[0]?.errors?.[0]?.message ||
-    json?.error?.message ||
-    (res ? res.statusText : "Google Ads API error");
-  const err = new Error(first);
-  err.google = json?.error || json || null;
-  return err;
-}
-
-// GAQL search (read). Returns the flat results array (camelCase objects). Follows
-// nextPageToken so callers get the full set for the small reads we run.
-// NOTE: googleAds:search no longer accepts `pageSize` (v24 fixes it at 10,000 and
-// rejects the field with PAGE_SIZE_NOT_SUPPORTED), so we never send it.
-async function search(gaql) {
-  const results = [];
-  let pageToken;
-  do {
-    const json = await post("googleAds:search", { query: gaql, ...(pageToken ? { pageToken } : {}) });
-    for (const r of json.results || []) results.push(r);
-    pageToken = json.nextPageToken;
-  } while (pageToken);
-  return results;
-}
-
-// Mutate (write). endpoint e.g. "adGroupAds". validateOnly=true asks Google to
-// check the operation without creating anything (used for the /validate preflight).
-async function mutate(endpoint, operations, { validateOnly = false } = {}) {
-  return post(`${endpoint}:mutate`, { operations, partialFailure: false, validateOnly });
+async function mutate(endpoint, operations, { validateOnly = false, scope = "manual" } = {}) {
+  const result = await post(endpoint + ":mutate", { operations, validateOnly }, { scope });
+  if (!validateOnly && result.validateOnly) throw new Error("Writes locked. Google only validated the request.");
+  return result;
 }
 
 // --- read-only ---------------------------------------------------------------
 // Credential + reachability check, matching meta.verify()'s contract (never
 // throws; captures errors in the result).
 async function verify() {
-  await conns.ensure();
   if (!configured()) {
     const error = transport()
       ? "Google Ads is connected, but no customer account is picked yet (Settings → Connections)."
@@ -278,7 +101,7 @@ async function verify() {
       configured: true,
       apiVersion: API_VERSION,
       transport: transport(),
-      authMode: connectionId() ? "graphed_connection" : authMode(),
+      authMode: transport(),
       account: {
         id: c.id || customerId(),
         name: c.descriptiveName || null,
@@ -293,66 +116,15 @@ async function verify() {
   }
 }
 
-// Diagnostic: which customer accounts can this identity (the SA) actually see?
-// listAccessibleCustomers takes NO login-customer-id and NO customer in the path,
-// so it isolates "does the SA have access at all" from "is the login/customer
-// pairing right". Returns the resource names, e.g. ["customers/1234567890", …].
-async function listAccessibleCustomers() {
-  await conns.ensure();
-  if (connectionId()) return (await conns.accounts("google")).map((a) => a.id);
-  const token = await accessToken();
-  const res = await fetch(`${API}/customers:listAccessibleCustomers`, {
-    method: "GET",
-    // Deliberately NO login-customer-id header here.
-    headers: { Authorization: `Bearer ${token}`, "developer-token": process.env.GOOGLE_ADS_DEVELOPER_TOKEN },
-  });
-  const json = await res.json().catch(() => ({}));
-  if (!res.ok) throw toError(json, res);
-  return (json.resourceNames || []).map((r) => r.replace("customers/", ""));
-}
-
-// Diagnostic: the full account tree the SA can reach, with names + manager flags,
-// so we can pick the right CUSTOMER_ID (the account running the campaigns) and
-// LOGIN_CUSTOMER_ID (its manager). For each directly-accessible account, ask for
-// its customer_client list (self + descendants). Names are not secrets.
 async function customerTree() {
   const roots = await listAccessibleCustomers();
-  const viaConnection = Boolean(connectionId());
-  const token = viaConnection ? null : await accessToken();
-  const devToken = process.env.GOOGLE_ADS_DEVELOPER_TOKEN;
   const query =
     "SELECT customer_client.id, customer_client.descriptive_name, customer_client.manager, " +
     "customer_client.level, customer_client.status FROM customer_client";
   const out = [];
   for (const cid of roots) {
     try {
-      if (viaConnection) {
-        const json = await post("googleAds:search", { query }, { customer: cid });
-        out.push({ root: cid, clients: (json.results || []).map((r) => ({
-          id: r.customerClient?.id, name: r.customerClient?.descriptiveName, manager: r.customerClient?.manager,
-          level: r.customerClient?.level, status: r.customerClient?.status,
-        })) });
-        continue;
-      }
-      const res = await fetch(`${API}/customers/${cid}/googleAds:search`, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${token}`,
-          "developer-token": devToken,
-          "login-customer-id": cid,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          query:
-            "SELECT customer_client.id, customer_client.descriptive_name, customer_client.manager, " +
-            "customer_client.level, customer_client.status FROM customer_client",
-        }),
-      });
-      const json = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        out.push({ root: cid, error: json?.error?.message || res.statusText });
-        continue;
-      }
+      const json = { results: await api.search(cid, query) };
       out.push({
         root: cid,
         clients: (json.results || []).map((r) => ({
@@ -399,36 +171,7 @@ async function listAdGroups(campaignId) {
   }));
 }
 
-// PMax asset groups + their assets (READ-ONLY, SELECT only). Returns each asset
-// group's metrics for [from, to] and every non-removed asset with Google's own
-// performance_label (BEST / GOOD / LOW / LEARNING / PENDING) and field_type.
-// Used to see which assets drag a PMax asset group down before a refresh.
-async function listPmaxAssets(campaignId, from, to) {
-  const cid = digits(campaignId);
-  if (!cid) throw new Error("campaignId is required");
-  const iso = /^\d{4}-\d{2}-\d{2}$/;
-  if (!iso.test(from || "") || !iso.test(to || "")) throw new Error("from and to must be YYYY-MM-DD");
-  const groups = await search(
-    `SELECT asset_group.id, asset_group.name, asset_group.status, asset_group.ad_strength,
-            metrics.impressions, metrics.clicks, metrics.cost_micros, metrics.conversions,
-            metrics.conversions_value
-     FROM asset_group
-     WHERE campaign.id = ${cid} AND asset_group.status != 'REMOVED'
-       AND segments.date BETWEEN '${from}' AND '${to}'`
-  );
-  const assets = await search(
-    `SELECT asset_group.id, asset_group.name, asset_group_asset.field_type,
-            asset_group_asset.performance_label, asset_group_asset.status,
-            asset.id, asset.name, asset.type, asset.text_asset.text,
-            asset.image_asset.full_size.url, asset.image_asset.full_size.width_pixels,
-            asset.image_asset.full_size.height_pixels,
-            asset.youtube_video_asset.youtube_video_id, asset.youtube_video_asset.youtube_video_title
-     FROM asset_group_asset
-     WHERE campaign.id = ${cid} AND asset_group_asset.status != 'REMOVED'
-     LIMIT 2000`
-  );
-  return { groups, assets };
-}
+const {listPmaxAssets, listVideoAssets} = require("./google_assets");
 
 // List campaigns for the clone pickers: choosing a source to browse, and (for an
 // ad-group clone) choosing the destination campaign. Surfaces the channel type so
@@ -570,7 +313,7 @@ async function adGroupContext(adGroupId) {
 
 // --- writes ------------------------------------------------------------------
 function live() {
-  return process.env.ACTUATOR_LIVE === "true";
+  return writes.live("manual");
 }
 
 // --- UTM (final_url_suffix) --------------------------------------------------
@@ -765,6 +508,7 @@ async function createAd(pkg) {
   };
 
   if (!isLive) {
+    if (configured()) await mutate("adGroupAds",[operation],{validateOnly:true});
     return { dryRun: true, payloads: { operation }, appliedRules };
   }
 
@@ -793,35 +537,10 @@ async function validateAd(pkg) {
     return { ok: false, stage: "google", error: err.message, detail: err.google || null, operation };
   }
 }
-
-// Non-secret diagnostic: which auth pieces resolve, WITHOUT leaking any value.
-// Lengths/booleans only — enough to pinpoint a bad secret (e.g. a base64 key that
-// didn't paste) without exposing credentials.
 function diagnose() {
-  const sa = serviceAccount();
-  const cid = customerId();
-  return {
-    apiVersion: API_VERSION,
-    transport: transport(),
-    authMode: authMode(),
-    configured: configured(),
-    // "direct" = authenticate as the SA (its email must be an Ads-account user);
-    // "delegated" = impersonate a Workspace user (needs domain-wide delegation).
-    saAuthStyle: saDelegates() ? "delegated" : "direct",
-    // The SA identity — this is the email to add as a user on the Ads account for
-    // the direct path. Not a secret (it's a public identifier).
-    saClientEmail: sa ? sa.client_email : null,
-    hasDeveloperToken: Boolean(process.env.GOOGLE_ADS_DEVELOPER_TOKEN),
-    customerIdDigits: cid ? cid.length : 0,
-    loginCustomerIdDigits: loginCustomerId() ? loginCustomerId().length : 0,
-    saJsonEnvPresent: Boolean(process.env.GOOGLE_ADS_SA_JSON_B64 || process.env.GOOGLE_ADS_SA_JSON),
-    saJsonB64Length: (process.env.GOOGLE_ADS_SA_JSON_B64 || "").length,
-    saParsedOk: Boolean(sa),
-    saHasClientEmail: Boolean(sa && sa.client_email),
-    saHasPrivateKey: Boolean(sa && sa.private_key),
-  };
+  return { apiVersion: API_VERSION, configured: configured(), credentials: !!transport(),
+    hasDeveloperToken: !!process.env.GOOGLE_ADS_DEVELOPER_TOKEN, customerIdDigits: customerId()?.length || 0 };
 }
-
 // --- Manage a launched ad -----------------------------------------------------
 // In-place status change. Google ad status is mutable via adGroupAds:mutate with
 // an update mask (the RSA text is NOT — that's why copy edits are a replace).
@@ -830,7 +549,10 @@ async function setAdStatus(adGroupId, adId, status) {
   const u = String(status).toUpperCase();
   const s = u === "ENABLED" || u === "ACTIVE" ? "ENABLED" : "PAUSED";
   const resourceName = `customers/${customerId()}/adGroupAds/${digits(adGroupId)}~${digits(adId)}`;
-  if (!live()) return { dryRun: true, adId, wouldSet: s };
+  if (!live()) {
+    if (configured()) await mutate("adGroupAds", [{ updateMask:"status",update:{resourceName,status:s} }],{validateOnly:true});
+    return {dryRun:true,adId,wouldSet:s};
+  }
   await mutate("adGroupAds", [{ updateMask: "status", update: { resourceName, status: s } }]);
   return { dryRun: false, adId, status: s };
 }
@@ -944,7 +666,10 @@ async function duplicateAd(pkg, opts = {}) {
     status: "PAUSED (always, for review)",
   };
 
-  if (!isLive) return { dryRun: true, payloads: { createAd: operation }, appliedRules };
+  if (!isLive) {
+    if (configured() && !opts.forceDryRun) await mutate("adGroupAds",[operation],{validateOnly:true});
+    return { dryRun: true, payloads: { createAd: operation }, appliedRules };
+  }
   const out = await mutate("adGroupAds", [operation]);
   const resourceName = out.results?.[0]?.resourceName || null;
   const adId = resourceName ? resourceName.split("~").pop() : null;
@@ -1002,6 +727,10 @@ async function duplicateAdGroup(pkg, opts = {}) {
   const plannedAds = wanted.map((a) => ({ name: a.name || a.id, headlines: a.headlines.length, descriptions: a.descriptions.length }));
 
   if (!isLive) {
+    if (configured() && !opts.forceDryRun) await mutate("adGroups",[{create:{
+      campaign:"customers/"+customerId()+"/campaigns/"+digits(destCampaignId),name:pkg.newName,
+      type:agType,status:"PAUSED",...(cpcBidMicros!=null ? {cpcBidMicros:String(cpcBidMicros)} : {})
+    }}],{validateOnly:true});
     return {
       dryRun: true,
       appliedRules,
@@ -1063,73 +792,8 @@ async function duplicateAdGroup(pkg, opts = {}) {
   };
 }
 
-// Every YouTube video attached to a PMax asset group or a Demand Gen ad, with the
-// video's title and YouTube id — the inventory a "which videos are missing from
-// Google" audit needs. READ-ONLY. Removed links are excluded.
-async function listVideoAssets() {
-  const pmax = await search(
-    `SELECT campaign.id, campaign.name, campaign.status, asset_group.id, asset_group.name,
-            asset_group.status, asset_group_asset.status, asset_group_asset.field_type,
-            asset.id, asset.name, asset.youtube_video_asset.youtube_video_id,
-            asset.youtube_video_asset.youtube_video_title
-     FROM asset_group_asset
-     WHERE asset.type = 'YOUTUBE_VIDEO' AND asset_group_asset.status != 'REMOVED'`
-  );
-  const dg = await search(
-    `SELECT campaign.id, campaign.name, campaign.status, ad_group.id, ad_group.name,
-            ad_group.status, ad_group_ad.status, ad_group_ad.ad.id, ad_group_ad.ad.name,
-            ad_group_ad.ad.type,
-            ad_group_ad.ad.demand_gen_video_responsive_ad.videos,
-            ad_group_ad.ad.video_responsive_ad.videos
-     FROM ad_group_ad
-     WHERE campaign.advertising_channel_type IN ('DEMAND_GEN', 'VIDEO')
-       AND ad_group_ad.status != 'REMOVED'`
-  );
-  const ids = new Set();
-  for (const r of dg) {
-    const ad = r.adGroupAd?.ad || {};
-    for (const v of [...(ad.demandGenVideoResponsiveAd?.videos || []), ...(ad.videoResponsiveAd?.videos || [])]) {
-      if (v.asset) ids.add(v.asset);
-    }
-  }
-  const assetInfo = {};
-  if (ids.size) {
-    const list = [...ids].map((a) => `'${a}'`).join(",");
-    const rows = await search(
-      `SELECT asset.resource_name, asset.id, asset.name,
-              asset.youtube_video_asset.youtube_video_id, asset.youtube_video_asset.youtube_video_title
-       FROM asset WHERE asset.resource_name IN (${list})`
-    );
-    for (const r of rows) assetInfo[r.asset.resourceName] = r.asset;
-  }
-  const vid = (a) => ({
-    assetId: a?.id || null,
-    assetName: a?.name || null,
-    youtubeId: a?.youtubeVideoAsset?.youtubeVideoId || null,
-    youtubeTitle: a?.youtubeVideoAsset?.youtubeVideoTitle || null,
-  });
-  return {
-    pmax: pmax.map((r) => ({
-      campaign: r.campaign?.name, campaignStatus: r.campaign?.status,
-      assetGroup: r.assetGroup?.name, assetGroupStatus: r.assetGroup?.status,
-      linkStatus: r.assetGroupAsset?.status, ...vid(r.asset),
-    })),
-    demandGen: dg.flatMap((r) => {
-      const ad = r.adGroupAd?.ad || {};
-      const vids = [...(ad.demandGenVideoResponsiveAd?.videos || []), ...(ad.videoResponsiveAd?.videos || [])];
-      return vids.map((v) => ({
-        campaign: r.campaign?.name, campaignStatus: r.campaign?.status,
-        adGroup: r.adGroup?.name, adGroupStatus: r.adGroup?.status,
-        ad: ad.name || ad.id, adType: ad.type, adStatus: r.adGroupAd?.status,
-        ...vid(assetInfo[v.asset]),
-      }));
-    }),
-  };
-}
-
 module.exports = {
   transport,
-  connectionId,
   ready,
   post, // one REST call on the active transport (googleAds:search | googleAds:mutate | <resource>:mutate)
   listVideoAssets,
@@ -1155,11 +819,6 @@ module.exports = {
   adStatus,
   live,
   apiVersion: API_VERSION,
-  // Shared with the google-ads daily agent (google-ads/core/google-ads/client.ts)
-  // so both paths authenticate the same way (SA + DWD + developer token).
-  accessToken,
-  baseHeaders,
-  toError,
   mutate, // used by src/gcore.js to apply/undo approved negatives
   search, // read-only GAQL — used by the google-ads agent setup checklist (src/gads_setup.js)
 };

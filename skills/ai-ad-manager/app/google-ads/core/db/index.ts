@@ -1,5 +1,6 @@
 import { Kysely, PostgresDialect } from "kysely";
-import pg from "pg";
+import { createRequire } from "node:module";
+const { pool } = createRequire(import.meta.url)("../../../src/database.js");
 import type {
   GoogleAdsActionsTable,
   GoogleAdsMemoryTable,
@@ -18,14 +19,7 @@ export interface Database {
 let db: Kysely<Database> | null = null;
 
 export function getDb(): Kysely<Database> {
-  if (!process.env.DATABASE_URL) {
-    throw new Error("DATABASE_URL is not set (injected by Graphed in the cloud only).");
-  }
-  db ??= new Kysely<Database>({
-    dialect: new PostgresDialect({
-      pool: new pg.Pool({ connectionString: process.env.DATABASE_URL, max: 3 }),
-    }),
-  });
+  db ??= new Kysely<Database>({ dialect: new PostgresDialect({ pool }) });
   return db;
 }
 

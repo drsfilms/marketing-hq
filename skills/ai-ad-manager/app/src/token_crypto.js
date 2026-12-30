@@ -1,6 +1,6 @@
 "use strict";
 
-// token_crypto.js — AES-256-GCM for OAuth tokens kept in Postgres (reddit_oauth).
+// token_crypto.js — AES-256-GCM for Reddit tokens kept in private file storage.
 //
 // Key: the optional secret TOKEN_KEY (any long random string, e.g. the output of
 // `openssl rand -hex 32`), stretched to 32 bytes with SHA-256. Without it the app
@@ -23,8 +23,8 @@ function keyConfigured() {
 }
 
 const NO_KEY =
-  "TOKEN_KEY is not set. Set a long random secret (e.g. `openssl rand -hex 32`) with " +
-  "`graphed secrets set TOKEN_KEY`, add it to the web service env in graphed.yaml, and redeploy.";
+
+  "Set TOKEN_KEY with app.mjs secret.";
 
 function isEncrypted(v) {
   return typeof v === "string" && v.startsWith(PREFIX);

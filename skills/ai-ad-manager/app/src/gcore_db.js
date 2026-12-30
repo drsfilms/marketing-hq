@@ -4,8 +4,10 @@
 // src/migrate.js (gcore_runs, gcore_negatives).
 
 const { pool } = require("./db");
+const wordKey = require("./words");
 
 async function startRun({ trigger, batchKey }) {
+  await pool.query("UPDATE gcore_runs SET finished_at=now(), error='Run interrupted' WHERE finished_at IS NULL");
   const { rows } = await pool.query(
     `INSERT INTO gcore_runs (trigger, batch_key) VALUES ($1, $2) RETURNING *`,
     [trigger, batchKey]
@@ -34,8 +36,15 @@ async function insertProposals(runId, proposals) {
 
 // Every term ever proposed, any status — the engine never proposes one twice.
 async function priorNegativeKeys() {
-  const { rows } = await pool.query(`SELECT campaign_id, lower(term) AS term, match_type FROM gcore_negatives`);
-  return new Set(rows.map((r) => `${r.campaign_id}|${r.term}|${r.match_type}`));
+  const { rows } = await pool.query(`SELECT campaign_id,term,match_type,
+    status IN ('rejected','undone') AND decided_at>=now()-interval '30 days' AS recent FROM gcore_negatives`);
+  const keys = new Set();
+  for (const r of rows) {
+    const key = `${r.campaign_id}|${wordKey(r.term)}`;
+    keys.add(key+"|"+r.match_type);
+    if (r.recent) keys.add(key);
+  }
+  return keys;
 }
 
 async function lastFinishedRun() {
@@ -82,7 +91,9 @@ async function getNegatives(ids) {
 async function setNegative(id, { status, resourceName, error, by }) {
   const { rows } = await pool.query(
     `UPDATE gcore_negatives
-        SET status = $2, resource_name = COALESCE($3, resource_name), error = $4, decided_at = now(), decided_by = $5
+        SET status = $2, resource_name = COALESCE($3, resource_name), error = $4,
+            decided_at = CASE WHEN $2='pending' THEN NULL ELSE now() END,
+            decided_by = CASE WHEN $2='pending' THEN NULL ELSE $5::text END
       WHERE id = $1 RETURNING *`,
     [id, status, resourceName || null, error || null, by || "dashboard"]
   );

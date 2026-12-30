@@ -3,9 +3,9 @@ import type { ClientConfig } from "./types";
 import {
   quoteNumericId,
   schemaFromClient,
-  warehouseQuery,
-  warehouseQueryAllowMissing,
-} from "./warehouse";
+  reportsQuery,
+  reportsQueryAllowMissing,
+} from "./reports";
 
 export type EnabledAdGroup = {
   adGroupId: string;
@@ -39,13 +39,12 @@ export async function listEnabledAdGroups(
   const schema = schemaFromClient(client);
   if (!schema) return [];
   const campaignKey = quoteNumericId(campaign, "campaign id");
-  const result = await warehouseQuery(`SELECT
-      toString(id) AS ad_group_id,
+  const result = await reportsQuery(`SELECT
+      id AS ad_group_id,
       status
     FROM ${schema}.ad_group_history
-    WHERE _fivetran_active = 1
-      AND toString(campaign_id) = '${campaignKey}'
-      AND upper(status) = 'ENABLED'`);
+    WHERE campaign_id = $1
+      AND upper(status) = 'ENABLED'`,[campaignKey]);
   return result.results
     .map((row) => ({
       adGroupId: String(row.ad_group_id ?? ""),
@@ -63,14 +62,13 @@ export async function listCampaignBudgets(
   if (!schema || campaignIds.length === 0) return [];
   const keys = campaignIds.map((id) => quoteNumericId(id, "campaign id"));
   const customer = customerId(client);
-  const result = await warehouseQueryAllowMissing(`SELECT
-      toString(campaign_id) AS campaign_id,
-      toString(id) AS budget_id,
+  const result = await reportsQueryAllowMissing(`SELECT
+      campaign_id AS campaign_id,
+      id AS budget_id,
       amount_micros
     FROM ${schema}.campaign_budget_history
-    WHERE _fivetran_active = 1
-      AND toString(campaign_id) IN (${keys.map((id) => `'${id}'`).join(", ")})`);
-  const fromWarehouse = result.missingTable
+    WHERE campaign_id = ANY($1::text[])`,[keys]);
+  const fromReports = result.missingTable
     ? []
     : result.results
         .map((row) => {
@@ -88,10 +86,10 @@ export async function listCampaignBudgets(
         .filter((row) => row.campaignId && row.resourceName);
 
   const have = new Set(
-    fromWarehouse.map((row) => row.campaignId.replace(/-/g, "")),
+    fromReports.map((row) => row.campaignId.replace(/-/g, "")),
   );
   const missingKeys = keys.filter((id) => !have.has(id));
-  if (missingKeys.length === 0 || !ads) return fromWarehouse;
+  if (missingKeys.length === 0 || !ads) return fromReports;
 
   const rows = await ads.search<CampaignBudgetRow>(`
     SELECT campaign.id, campaign_budget.resource_name, campaign_budget.amount_micros
@@ -109,5 +107,5 @@ export async function listCampaignBudgets(
       };
     })
     .filter((row) => row.campaignId && row.resourceName);
-  return [...fromWarehouse, ...fromAds];
+  return [...fromReports, ...fromAds];
 }

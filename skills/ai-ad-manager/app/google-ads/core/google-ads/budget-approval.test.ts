@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { sampleClient } from "./test/fixtures";
-import { rebalanceBudgets } from "./writes";
+import { rebalanceBudgets as rebalance } from "./writes";
+import { withReportsQuery } from "./reports";
+
+const rebalanceBudgets = (...args: Parameters<typeof rebalance>) =>
+  withReportsQuery(async () => ({columns:[],results:[]}), () => rebalance(...args));
 import { changeState, describeChange } from "./changes";
 import { campaignId } from "./types";
 
@@ -46,12 +50,24 @@ describe("rebalanceBudgets approval gate", () => {
     assert.deepEqual(r.detail?.previous, { testingDaily: 100, winnersDaily: 100 });
   });
 
-  it("applies an approved increase even past the step limit and cap", async () => {
+  it("approval still enforces the live step and the cap", async () => {
     const { client, ads, mutates } = fakeAds(100, 100);
     client.budget.max_total_daily_budget = 150;
     const r = await rebalanceBudgets(ads as never, client, { testingDaily: 100, winnersDaily: 200, dryRun: false, approved: true });
-    assert.equal(r.applied, true);
-    assert.equal(mutates.length, 1);
+    assert.equal(r.blocked,"budget_step");
+    const withinStep = { testingDaily:100, winnersDaily:105, dryRun:false, approved:true };
+    assert.equal((await rebalanceBudgets(ads,client,withinStep)).blocked,"budget_cap");
+    assert.equal(mutates.length,0);
+    client.budget.max_total_daily_budget = 250;
+    assert.equal((await rebalanceBudgets(ads,client,withinStep)).applied,true);
+    assert.equal(mutates.length,1);
+  });
+
+  it("does not treat a zero live budget as an unlimited step", async () => {
+    const {client,ads,mutates} = fakeAds(0,100);
+    const r = await rebalanceBudgets(ads,client,{testingDaily:10,winnersDaily:100,dryRun:false,approved:true});
+    assert.equal(r.blocked,"budget_step");
+    assert.equal(mutates.length,0);
   });
 
   it("still refuses an unapproved move bigger than the daily step", async () => {
@@ -79,7 +95,7 @@ describe("change states", () => {
 describe("protected negatives", () => {
   it("refuses to remove a negative another campaign owns", async () => {
     const { removeNegative } = await import("./writes");
-    const { withWarehouseQuery } = await import("./warehouse");
+    const { withReportsQuery } = await import("./reports");
     const client = sampleClient();
     client.protected_negatives = { terms: ["CRM Software"] };
     let mutated = false;
@@ -92,7 +108,7 @@ describe("protected negatives", () => {
         ? { columns: [], results: [{ criterion_id: "9", term: "crm software", match_type: "EXACT" }] }
         : { columns: [], results: [] };
     const { listKeywords } = await import("./keywords");
-    const r = await withWarehouseQuery(wh, async () => {
+    const r = await withReportsQuery(wh, async () => {
       const neg = (await listKeywords(client, "testing", "negatives", ads as never)).negatives[0];
       return removeNegative(ads as never, client, { campaign: "testing", resourceName: neg.resourceName, dryRun: false });
     });

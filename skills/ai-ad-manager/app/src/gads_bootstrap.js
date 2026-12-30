@@ -1,34 +1,29 @@
 "use strict";
 
 // One-time launch build for the Testers / Winners campaign pair.
-// Reads clients/google-ads/testers_build.json and turns it into ONE googleAds:mutate
+// Reads Settings under Testers build and turns it into ONE googleAds:mutate
 // batch: network + tracking + impression-share settings, budgets, the Placeholder
 // pause, shared negative lists, campaign negatives, keywords and 3 RSAs per
 // Testers ad group (A proven page + angle 1, B challenger page + angle 1,
 // C proven page + angle 2).
 //
 // Guard rails (this is a setup tool, not the daily agent):
-//  - touches ONLY the two campaign ids in client.config.json, and only ad groups
+//  - touches ONLY the two campaign ids in Settings, and only ad groups
 //    that belong to them (looked up live, by exact name);
 //  - refuses to APPLY unless both campaigns are PAUSED — nothing here can change
 //    live delivery — and unless both write locks are on (ACTUATOR_LIVE=true and
-//    writes.enabled in client.config.json, see src/gads_locks.js);
+//    writes.enabled in Settings, see src/gads_locks.js);
 //  - idempotent: existing keywords / ads (identical page + headlines + pins +
 //    descriptions) /
 //    negatives / list links are skipped, so a re-run only adds what is missing;
 //  - `validate` sends the identical batch with validateOnly=true and
 //    partialFailure=true, so Google reports every bad operation without writing.
 
-const fs = require("fs");
-const path = require("path");
 const google = require("./google");
 const gadsLocks = require("./gads_locks");
 
-const ROOT = path.join(__dirname, "..");
-const readJson = (p) => JSON.parse(fs.readFileSync(path.join(ROOT, p), "utf8"));
 
 async function adsPost(body) {
-  // google.post picks the transport (Graphed connection, or the service's own Google Ads keys).
   return google.post("googleAds:mutate", body);
 }
 
@@ -62,11 +57,14 @@ async function liveState(ids) {
 }
 
 async function buildPlan() {
-  const cfg = readJson(process.env.GOOGLE_ADS_CONFIG_PATH || "clients/google-ads/client.config.json");
-  const build = readJson("clients/google-ads/testers_build.json");
+  const cfg = gadsLocks.clientConfig();
+  const build = require("./config_store").get("testers_build");
+  if (!build.campaigns) throw new Error("Set the two campaigns in Settings under Testers build");
+  if (build.campaigns.testing.daily_budget + build.campaigns.winners.daily_budget > cfg.budget.max_total_daily_budget)
+    throw new Error("The two budgets exceed the daily cap");
   const cid = google.customerId();
   const ids = { testing: cfg.campaigns.testing_campaign_id, winners: cfg.campaigns.winners_campaign_id };
-  if (!ids.testing || !ids.winners) throw new Error("Set both campaign ids in client.config.json first.");
+  if (!ids.testing || !ids.winners) throw new Error("Set both campaign ids in Settings first.");
   const st = await liveState([ids.testing, ids.winners]);
 
   const ops = [];

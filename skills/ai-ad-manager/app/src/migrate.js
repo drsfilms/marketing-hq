@@ -1,13 +1,6 @@
 "use strict";
 
-// Schema migration for the launch-package store + approvals/audit trail.
-// Runs as the graphed.yaml `release` step before each rollout (idempotent).
-// Graphed injects DATABASE_URL from databases.primary. If it is absent (e.g. a
-// deploy before the DB is provisioned), we skip gracefully so the web service
-// still ships — it runs read-only/dry-run without the queue until the DB lands.
-
-const { Client } = require("pg");
-
+const { transaction, pool } = require("./database");
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS launches (
   id          BIGSERIAL PRIMARY KEY,
@@ -266,11 +259,7 @@ CREATE INDEX IF NOT EXISTS pause_decisions_ad_idx   ON pause_decisions (ad_id);
 CREATE INDEX IF NOT EXISTS pause_decisions_rule_idx ON pause_decisions (rule);
 
 -- ===========================================================================
--- Google Ads agent (Graphed google-ads plugin).
--- Mirrors the kit's migration (.graphed/plugins/google-ads/files/packages/core/
--- src/migrations/0000_google_ads.ts) as plain SQL so this app keeps ONE
--- migration path. Read/written by google-ads/core/google-ads/store.ts (Kysely)
--- and read by the "Google Ads agent" dashboard page.
+-- Google Ads agent.
 --   google_ads_memory   standing notes the agent rewrites each run
 --   google_ads_runs     one row per daily (or manual) agent session + trace
 --   google_ads_actions  every write-tool attempt, blocked or applied
@@ -307,12 +296,17 @@ CREATE TABLE IF NOT EXISTS google_ads_actions (
   created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS google_ads_actions_run_idx ON google_ads_actions (run_id);
--- Review + undo state: the agent applies every Testers/Winners move itself
--- EXCEPT budget increases, which wait for human approval; every applied change
--- gets an Undo link on the Changes tab and in the daily Testers digest.
+-- Approval and undo history belongs to the customer that made the change.
 --   review_status  NULL = normal write · 'pending' = waiting for approval ·
 --                  'approved' / 'rejected' once a human decides
 --   undone_at / undo_result  set when an applied change was reversed
+ALTER TABLE google_ads_actions ADD COLUMN IF NOT EXISTS customer_id TEXT;
+-- Older records can only be assigned when the result identifies the account.
+UPDATE google_ads_actions SET customer_id=substring(
+  coalesce(result#>>'{resourceNames,0}', result#>>'{detail,budgetResources,testing}', input->>'resourceName')
+  FROM '^customers/([0-9]{10})/')
+WHERE customer_id IS NULL AND coalesce(result#>>'{resourceNames,0}',
+  result#>>'{detail,budgetResources,testing}',input->>'resourceName') ~ '^customers/[0-9]{10}/';
 ALTER TABLE google_ads_actions ADD COLUMN IF NOT EXISTS review_status TEXT;
 ALTER TABLE google_ads_actions ADD COLUMN IF NOT EXISTS resolved_at   TIMESTAMPTZ;
 ALTER TABLE google_ads_actions ADD COLUMN IF NOT EXISTS undone_at     TIMESTAMPTZ;
@@ -361,66 +355,75 @@ CREATE TABLE IF NOT EXISTS gcore_negatives (
 CREATE INDEX IF NOT EXISTS gcore_negatives_run_idx ON gcore_negatives (run_id);
 CREATE INDEX IF NOT EXISTS gcore_negatives_status_idx ON gcore_negatives (status);
 
--- Reddit Ads OAuth (src/reddit.js). One connected Reddit user → one row (id=1).
--- The refresh token is permanent until revoked; access tokens are cached here.
-CREATE TABLE IF NOT EXISTS reddit_oauth (
-  id            INT PRIMARY KEY CHECK (id = 1),
-  refresh_token TEXT NOT NULL,
-  access_token  TEXT,
-  expires_at    TIMESTAMPTZ,
-  scope         TEXT,
-  connected_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
-  connected_by  TEXT
-);
 -- Single-use CSRF states for the public /api/reddit/callback (15-min TTL).
 CREATE TABLE IF NOT EXISTS reddit_oauth_states (
   state      TEXT PRIMARY KEY,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
--- Graphed connections for the ad platforms (src/graphed_conn.js). One row per provider (meta | google): the
--- Graphed connection id and the ad account / customer to act on. No OAuth tokens: Graphed holds those.
-CREATE TABLE IF NOT EXISTS ad_connections (
-  provider     TEXT PRIMARY KEY CHECK (provider IN ('meta', 'google')),
-  conn_id      TEXT,
-  conn_name    TEXT,
-  status       TEXT NOT NULL DEFAULT 'pending',
-  auth_url     TEXT,
-  account_ref  TEXT,
-  account_name TEXT,
-  made_here    BOOLEAN NOT NULL DEFAULT false,
-  last_error   TEXT,
-  updated_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+CREATE TABLE IF NOT EXISTS app_config (
+  name text PRIMARY KEY, value jsonb NOT NULL, updated_at timestamptz NOT NULL DEFAULT now(), updated_by text
 );
+CREATE TABLE IF NOT EXISTS ad_accounts (
+  source text PRIMARY KEY, account text NOT NULL, zone text
+);
+CREATE TABLE IF NOT EXISTS job_leases (
+  name text PRIMARY KEY, owner uuid NOT NULL, expires_at timestamptz NOT NULL
+);
+CREATE TABLE IF NOT EXISTS ad_actions (
+  id bigserial PRIMARY KEY, source text NOT NULL, account text NOT NULL, scope text NOT NULL,
+  path text NOT NULL, payload jsonb, status text NOT NULL DEFAULT 'sending',
+  created_at timestamptz DEFAULT now(), settled_at timestamptz, result jsonb, reviewed_by text
+);
+ALTER TABLE ad_actions ADD COLUMN IF NOT EXISTS budget_before jsonb;
+CREATE UNIQUE INDEX IF NOT EXISTS one_send ON ad_actions(source,account) WHERE status IN ('sending','unknown');
+CREATE TABLE IF NOT EXISTS paid_runs (
+  id bigserial PRIMARY KEY, kind text NOT NULL, status text DEFAULT 'running', usd float8 NOT NULL DEFAULT 0,
+  created_at timestamptz DEFAULT now(), updated_at timestamptz DEFAULT now()
+);
+ALTER TABLE paid_runs ADD COLUMN IF NOT EXISTS reserved float8 NOT NULL DEFAULT 0;
+CREATE TABLE IF NOT EXISTS sync_state (
+  source text, account text, report text, last_success timestamptz, last_error text, newest_day date,
+  PRIMARY KEY(source,account,report)
+);
+ALTER TABLE sync_state ADD COLUMN IF NOT EXISTS first_day date;
+ALTER TABLE sync_state ADD COLUMN IF NOT EXISTS complete_day date;
+ALTER TABLE sync_state ADD COLUMN IF NOT EXISTS last_full timestamptz;
+ALTER TABLE sync_state ADD COLUMN IF NOT EXISTS properties text;
+CREATE TABLE IF NOT EXISTS report_rows (
+  source text, account text, report text, day date, key text, data jsonb NOT NULL,
+  PRIMARY KEY(source,account,report,day,key)
+);
+CREATE TABLE IF NOT EXISTS setting_changes (
+  source text, account text, report text, key text, changed_at timestamptz DEFAULT now(),
+  previous jsonb, current_value jsonb
+);
+CREATE OR REPLACE VIEW synced AS SELECT r.*,a.zone FROM report_rows r JOIN ad_accounts a USING(source,account);
 `;
 
-async function main() {
-  const url = process.env.DATABASE_URL;
-  if (!url) {
-    console.warn("DATABASE_URL not set — skipping migration (DB not provisioned yet).");
-    return;
-  }
-  const client = new Client({ connectionString: url });
-  await client.connect();
-  try {
-    await client.query(SCHEMA);
-    console.log(
-      "Migration complete: launches, launch_events, creatives (+rating rail), " +
-        "reference_sources, ad_references, style_proposals, pause_runs, pause_decisions, " +
-        "google_ads_memory, google_ads_runs, google_ads_actions, gcore_runs, gcore_negatives, " +
-        "reddit_oauth, reddit_oauth_states, ad_connections."
-    );
-  } finally {
-    await client.end();
+// Old terms outside the next sync window still count for decisions.
+async function backfillWords(db) {
+  const wordKey = require("./words");
+  for (;;) {
+    const {rows} = await db.query(`SELECT account,day::text,key,data->>'searchTerm' term FROM report_rows
+      WHERE source='google' AND report='searchTermDays' AND NOT data ? 'searchWords' LIMIT 1000`);
+    if (!rows.length) return;
+    const values = rows.map(({account,day,key,term})=>({account,day,key,words:wordKey(term)}));
+    await db.query(`UPDATE report_rows r SET data=jsonb_set(r.data,'{searchWords}',to_jsonb(i.words))
+      FROM jsonb_to_recordset($1::jsonb) i(account text,day date,key text,words text)
+      WHERE r.source='google' AND r.report='searchTermDays' AND (r.account,r.day,r.key)=(i.account,i.day,i.key)`,
+      [JSON.stringify(values)]);
   }
 }
 
-// Exit explicitly: on the shared managed Postgres the socket can linger after
-// client.end(), which keeps the release command alive until it times out.
-main().then(
-  () => process.exit(0),
-  (err) => {
-    console.error("Migration failed:", err.message);
-    process.exit(1);
-  }
-);
+async function migrate() {
+  await transaction(async db => {
+    await db.query("SELECT pg_advisory_xact_lock(88012)");
+    const ddl = SCHEMA + require("fs").readFileSync(require.resolve("./reports.sql"), "utf8");
+    await (db.exec ? db.exec(ddl) : db.query(ddl));
+    await backfillWords(db);
+  });
+}
+
+module.exports = { migrate };
+if (require.main === module) migrate().finally(() => pool.end());

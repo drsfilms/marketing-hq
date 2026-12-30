@@ -1,23 +1,16 @@
 "use strict";
 
 // Data access for the launch queue + audit trail (schema in src/migrate.js).
-// Uses a single pooled pg client. DATABASE_URL is injected by Graphed.
-
-const { Pool } = require("pg");
+const { pool } = require("./database");
 const { badStorageKey } = require("./guards");
-
-const pool = new Pool({ connectionString: process.env.DATABASE_URL });
-
-function enabled() {
-  return Boolean(process.env.DATABASE_URL);
-}
+const enabled = () => true;
 
 async function createLaunch({ channel, adSetId, package: pkg }) {
   const { rows } = await pool.query(
     `INSERT INTO launches (channel, status, ad_set_id, package)
      VALUES ($1, 'pending_approval', $2, $3)
      RETURNING *`,
-    [channel, adSetId, pkg]
+    [channel, adSetId, { ...pkg, account: require("./config_store").account(channel) }]
   );
   return rows[0];
 }
@@ -179,7 +172,6 @@ const CREATIVE_JSON = new Set(["audience", "angle", "copy", "editor", "meta"]);
 // Merging with `||` (esp. against null) corrupts these, so always replace.
 const CREATIVE_JSON_SET = new Set(["image_keys", "video_keys", "fingerprint"]);
 
-// Storage keys on a creative are served back as presigned URLs, so only this
 // app's own creatives/ and references/ objects may be stored (guards.isStorageKey).
 function assertCreativeKeys(f) {
   const fields = { image_key: f.image_key, image_keys: f.image_keys, video_keys: f.video_keys, "meta.source_key": (f.meta || {}).source_key };
@@ -741,6 +733,7 @@ async function creativeEntropy({ days = 90 } = {}) {
 // ===========================================================================
 
 async function startPauseRun({ trigger, mode, config }) {
+  await pool.query("UPDATE pause_runs SET finished_at=now(), error='Run interrupted' WHERE finished_at IS NULL");
   const { rows } = await pool.query(
     `INSERT INTO pause_runs (trigger, mode, config) VALUES ($1, $2, $3) RETURNING *`,
     [trigger || "cron", mode || "dry-run", config || null]
@@ -827,7 +820,6 @@ async function listPauseDecisions({ runId, adId, limit = 200 } = {}) {
 
 // Ads this engine has already paused and nobody has put back.
 //
-// WHY THE ENGINE NEEDS THIS: the roster comes from the warehouse's `ad_history`,
 // which can lag Meta by DAYS. So an ad
 // paused this morning still reads ACTIVE to the next sweep and gets re-proposed.
 // The live-status pre-flight in pauser.run() stops it being re-paused, but the

@@ -1,3 +1,4 @@
+import { createRequire } from "node:module";
 import { z } from "zod";
 import { keepNameShaped, type DroppedNameList } from "./name-list";
 
@@ -18,7 +19,7 @@ const clientConfigSchema = z.object({
   product_one_liner: z.string().min(1),
   google_ads: z.object({
     customer_id: z.string().min(1),
-    login_customer_id: z.string().min(1),
+    login_customer_id: z.string(),
   }),
   campaigns: campaignIdsSchema,
   thresholds: z.object({
@@ -66,7 +67,6 @@ const clientConfigSchema = z.object({
     descriptions: z.array(z.string()).min(2),
     headline_pool: z.array(z.string()).min(2),
     // refuse = do not bid (default). safe_copy = bid, but never put the
-    // term in RSA headlines (Styleframe-style conquesting).
     competitor_policy: z.enum(["refuse", "safe_copy"]).default("refuse"),
     competitor_names: z.array(z.string()).default([]),
     brand_terms: z.array(z.string()).default([]),
@@ -74,9 +74,6 @@ const clientConfigSchema = z.object({
   relevance: z.object({
     product_context: z.string().min(1),
     min_confidence: z.number(),
-  }),
-  metrics: z.object({
-    googleAdsSchema: z.string(),
   }),
   // The daily Testers digest. `since` = the
   // day Testers was re-enabled (spend-checkpoint window); watch_campaigns =
@@ -105,7 +102,7 @@ const clientConfigSchema = z.object({
       primary_actions: z.array(z.string()).default([]),
       // Set to give Testers CAMPAIGN goals (e.g. a sign-up + a demo thank-you
       // page) so it shows early signal; Winners stays on account goals.
-      // Testers' warehouse `conversions` = these actions. Empty → primary_actions.
+      // Testers' reports `conversions` = these actions. Empty → primary_actions.
       testing_actions: z.array(z.string()).default([]),
       fallback_action: z.string().default(""),
       fallback_enabled: z.boolean().default(false),
@@ -168,7 +165,23 @@ export type CampaignRole = "testing" | "winners" | "brand";
  * and the dashboard already hold this value.
  */
 export function parseClientConfig(raw: unknown): LoadedClientConfig {
-  const parsed = clientConfigSchema.parse(raw);
+  return filterNames(clientConfigSchema.parse(raw));
+}
+
+// A new dashboard can show reports before ad copy and credentials are set.
+const dashboardSchema = clientConfigSchema.extend({
+  display_name:z.string(), product_one_liner:z.string(),
+  google_ads:clientConfigSchema.shape.google_ads.extend({customer_id:z.string()}),
+  relevance:clientConfigSchema.shape.relevance.extend({product_context:z.string()}),
+  promotion:clientConfigSchema.shape.promotion.extend({
+    landing_page_url:z.string(),descriptions:z.array(z.string()),headline_pool:z.array(z.string()),
+  }),
+});
+export function parseDashboardConfig(raw:unknown):LoadedClientConfig {
+  return filterNames(dashboardSchema.parse(raw));
+}
+
+function filterNames(parsed:ClientConfig):LoadedClientConfig {
   const competitor = keepNameShaped(
     parsed.promotion.competitor_names,
     "competitor_names",
@@ -211,8 +224,10 @@ export function campaignRole(
   return "other";
 }
 
+export const wordKey: (value:string)=>string = createRequire(import.meta.url)("../../../src/words.js");
+
 export function normKey(value: string): string {
-  return value.toLowerCase().replace(/\s+/g, " ").trim();
+  return value.normalize("NFC").toLowerCase().replace(/\s+/g, " ").trim();
 }
 
 /** Actions counted as "primary" conversions (the account goals — Winners' bar). */
@@ -222,7 +237,7 @@ export function primaryActions(client: ClientConfig): string[] {
     : [client.signals.primary_action];
 }
 
-/** Actions Testers' campaign goal counts (what its warehouse `conversions` are). */
+/** Actions Testers' campaign goal counts (what its reports `conversions` are). */
 export function testingActions(client: ClientConfig): string[] {
   return client.signals.testing_actions.length ? client.signals.testing_actions : primaryActions(client);
 }
@@ -239,5 +254,5 @@ export function goalActions(client: ClientConfig, campaign: "testing" | "winners
 }
 
 export function writesEnabled(client: ClientConfig): boolean {
-  return client.writes.enabled;
+  return process.env.ACTUATOR_LIVE === "true" && client.writes.enabled;
 }

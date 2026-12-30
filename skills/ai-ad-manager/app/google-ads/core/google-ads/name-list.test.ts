@@ -65,7 +65,7 @@ describe("appendDroppedNameListNote", () => {
       report,
       /competitor_names \("do not promote runway", "Never Fully Dressed"\)/,
     );
-    assert.match(report, /Fix the list in client\.config\.json/);
+    assert.match(report, /Fix the list in Settings\./);
   });
 
   it("leaves the report unchanged when nothing was dropped", () => {

@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Settings · AI Ad Manager</title>
+<style>
+*{box-sizing:border-box}body{margin:auto;max-width:920px;padding:28px 20px 80px;background:#f6f7fa;color:#192336;font:14px/1.5 system-ui}
+a{color:#364bd5}nav{display:flex;gap:24px}h1{font-size:28px;margin:28px 0 8px}h2{font-size:17px;margin:0 0 14px}
+section,form,details{background:white;border:1px solid #dfe3ea;border-radius:12px;padding:20px;margin:16px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(245px,1fr));gap:16px}
+label,small{display:block;color:#49556b}input,select,textarea,button{display:block;font:inherit;border-radius:7px;border:1px solid #c9d1dc;max-width:100%;padding:8px 10px;margin:5px 0;width:100%}
+input[type=checkbox]{width:18px;height:18px}button,summary{cursor:pointer}button{display:inline-block;background:#3744cd;color:white;border:0;margin:15px 10px 0 0;width:auto}button:disabled{opacity:.5}
+textarea,pre{font:13px/1.5 ui-monospace,monospace}textarea{height:340px}pre{white-space:pre-wrap;overflow-wrap:anywhere}
+output{position:sticky;top:8px;display:block;background:#192336;color:white;border-radius:8px;padding:10px}output:empty{display:none}
+</style>
+</head>
+<body>
+<nav><a href="/">← AI Ad Manager</a><a href="/#connections">Connections</a></nav>
+<h1>Settings</h1>
+<p>Changes take effect within a minute. Approval can start spending when writes are on.</p>
+<output role="status"></output>
+<main></main>
+<script>
+const main=document.querySelector("main"),notice=document.querySelector("output");
+function add(root,tag,text){
+  const el=document.createElement(tag);
+  if(text!==undefined)el.textContent=text;
+  root.append(el);
+  return el;
+}
+async function api(path,method="GET",data){
+  const res=await fetch("/api/"+path,{method,headers:{"content-type":"application/json"},body:JSON.stringify(data)});
+  const json=await res.json();
+  if(!res.ok)throw Error(json.error||"Request failed");
+  return json;
+}
+function button(root,label,act){
+  const b=add(root,"button",label);
+  b.type="button";
+  b.onclick=async()=>{
+    b.disabled=true;
+    notice.textContent="Working…";
+    try{
+      const result=await act();
+      if(result===false){notice.textContent="";return}
+      await load();
+      notice.textContent=result?.errors?.join(" · ")||"Saved";
+    }catch(e){notice.textContent=e.message}
+    finally{b.disabled=false}
+  };
+}
+const human=key=>key.replaceAll("_"," ").replace(/([a-z])([A-Z])/g,"$1 $2").replace(/^./,c=>c.toUpperCase());
+function group(title,name,obj,fields){
+  const root=add(main,"section");
+  add(root,"h2",title);
+  const grid=add(root,"div");grid.className="grid";
+  const changes=[];
+  for(const [path,label,options] of fields){
+    const keys=path.split("."),v=keys.reduce((a,k)=>a[k],obj);
+    const wrap=add(grid,"label",label||human(keys.at(-1)));
+    const el=add(wrap,options?"select":"input");
+    if(options){
+      el.add(new Option("Choose…",""));
+      for(const [id,text] of options)el.add(new Option(text,id));
+      if(v&&!options.some(([id])=>id===v))el.add(new Option(v+" (not in sync)",v));
+    }else if(typeof v==="boolean"){el.type="checkbox";el.checked=v}
+    else if(typeof v==="number"){el.type="number";el.min=0;el.step="any"}
+    el.value=v??"";
+    changes.push(patch=>{
+      const val=el.type==="checkbox"?el.checked:el.type==="number"?el.valueAsNumber:el.value.trim();
+      if(val===v)return;
+      let ref=patch;
+      for(const k of keys.slice(0,-1))ref=ref[k]??={};
+      ref[keys.at(-1)]=val;
+      if(path==="meta.default_ad_set.id") {
+        ref.id=val||null;
+        ref.name=options.find(([id])=>id===val)?.[1]||null;
+      }
+      if(path.startsWith("campaigns.") && options)ref[keys.at(-1).replace(/_id$/,"_name")]=options.find(([id])=>id===val)?.[1]||"";
+    });
+  }
+  button(root,"Save "+title.toLowerCase(),()=>{
+    const patch={};
+    changes.forEach(change=>change(patch));
+    return api("config/"+name,"PUT",patch);
+  });
+}
+async function load(){
+  const [d,actions]=await Promise.all([api("config"),api("actions")]);
+  main.replaceChildren();
+  const locks=add(main,"section");
+  add(locks,"h2","Write locks");
+  const l=d.locks,on=v=>v?"on":"off";
+  add(locks,"p","Deploy settings · ACTUATOR_LIVE "+on(l.actuatorLive)+" · PAUSER_LIVE "+on(l.pauser.pauserLive));
+  add(locks,"p","Manual changes "+on(l.manual)+" · Pause engine "+on(l.pauser.armed)+" · Google Ads agent "+on(l.agent)+" · Core negatives "+on(l.core));
+  add(locks,"small","Writes also require a successful sync in the last 12 hours.");
+  for(const row of actions.filter(a=>a.status==="unknown"||a.status==="sending")){
+    const box=add(locks,"details");
+    add(box,"summary",row.source+" · "+row.path+" · "+row.status);
+    add(box,"pre",JSON.stringify(row,null,2));
+    if(row.status==="sending")continue;
+    add(box,"p","Check the account first. Mark the outcome only when you know what happened.");
+    for(const status of ["applied","failed"])button(box,"Mark "+status,async()=>{
+      if(!confirm("Confirmed in the account that this "+status+"?"))return false;
+      if(!(await api("actions/"+row.id+"/review","POST",{status})).length)throw Error("Still in progress or already reviewed");
+    });
+  }
+  const sync=add(main,"section");
+  add(sync,"h2","Data");
+  add(sync,"small","Sync runs every six hours. Times below are local to this browser.");
+  button(sync,"Sync now",()=>api("sync","POST",{}));
+  const status=add(sync,"details");
+  add(status,"summary","Last successful sync by report");
+  for(const r of d.sync)add(status,"p",r.source+" · "+r.report+" · "+(r.last_success?new Date(r.last_success).toLocaleString():"Never")+(r.first_day?" · From "+r.first_day:"")+(r.complete_day?" · Complete through "+r.complete_day:"")+" "+(r.last_error||""));
+  const runs=add(sync,"details");
+  add(runs,"summary","Recent costs in US dollars");
+  for(const r of d.runs)add(runs,"p",new Date(r.created_at).toLocaleString()+" · "+r.kind+" · "+r.status+" · $"+Number(r.usd).toFixed(4));
+  group("Brand and Meta","sources",d.sources,[
+    ["brand.name","Brand name"],["brand.site","Website"],["brand.signup_url","Signup URL"],["brand.default_cta","Default call to action"],
+    ["meta.conversion_action","Counted conversion · last 30 days",d.actions.map(a=>[a.name,a.name+" ("+a.volume+")"])],
+    ["meta.default_ad_set.id","Default ad set",d.adSets.map(a=>[a.id,a.name])],
+    ["meta.conversion_label"],["meta.launch_date","Meta launch date (YYYY-MM-DD)"],["writes_enabled","Allow manual changes"]]);
+  group("HubSpot","sources",d.sources,[["hubspot.mode","Attribution",[["first","First touch"],["any","Any touch"]]],
+    ["hubspot.portal_id","Portal ID for deal links (optional)"],["hubspot.first_source_field"],["hubspot.source_field"],["hubspot.qualified_date_field"],
+    ["hubspot.channel_values.meta","Meta source value"],["hubspot.channel_values.google","Google source value"]]);
+  const fields=(obj,key)=>Object.keys(obj[key]).map(k=>[key+"."+k]);
+  group("Pause engine","sources",d.sources,fields(d.sources,"pauser"));
+  const camps=d.campaigns.filter(c=>c.source==="google").map(c=>[c.id,c.name||c.id]);
+  group("Google Ads agent","client",d.client,[["display_name"],["agent.enabled","Run daily"],["writes.enabled","Allow Google Ads agent changes"],
+    ...Object.keys(d.client.campaigns).filter(k=>k.endsWith("_id")).map(k=>["campaigns."+k,human(k.slice(0,-3)),camps]),
+    ["signals.primary_action","Primary conversion",d.googleActions.map(a=>[a.name,a.name+" ("+a.volume+")"])],
+    ...fields(d.client,"thresholds"),["budget.max_total_daily_budget","Total daily budget cap"],["budget.max_daily_shift_pct","Daily shift limit (fraction)"]]);
+  group("Core negatives","core_automation",d.core_automation,[["apply_enabled","Allow approved negatives"],["negatives.min_spend"],["negatives.max_per_run"]]);
+  const core=add(main,"section");
+  add(core,"h2","Core campaigns");
+  add(core,"small","Choose which campaigns to monitor. Negative keywords require separate approval.");
+  const picks=[];
+  for(const [id,name] of camps){
+    const old=d.core_automation.campaigns[id];
+    const label=add(core,"label",name+" · "+id);
+    const el=add(label,"select");
+    for(const [value,text] of [["off","Off"],["watch","Alerts only"],["nonbrand","Nonbrand · suggest negatives"],["competitors","Competitors · suggest negatives"]])
+      el.add(new Option(text,value));
+    el.value=!old||old.enabled===false?"off":old.negatives?old.role:"watch";
+    const initial=el.value;
+    picks.push(patch=>{
+      if(el.value!==initial)patch[id]={label:name,role:el.value,enabled:el.value!=="off",negatives:["nonbrand","competitors"].includes(el.value)};
+    });
+  }
+  button(core,"Save campaign choices",()=>{
+    const campaigns={};
+    picks.forEach(fn=>fn(campaigns));
+    return api("config/core_automation","PUT",{campaigns});
+  });
+  const advanced=add(main,"details");
+  add(advanced,"summary","Advanced settings");
+  add(advanced,"p","Send changed fields only. Objects merge and arrays replace. Existing ad set slugs stay fixed.");
+  for(const name of ["sources","utm_registry","client","core_automation","testers_build","adjustments"]){
+    if(!(name in d))continue;
+    add(advanced,"h3",human(name));
+    const editor=add(advanced,"textarea");
+    editor.value=JSON.stringify(d[name],null,2);
+    button(advanced,"Save "+human(name),()=>api("config/"+name,"PUT",JSON.parse(editor.value)));
+  }
+}
+load().catch(e=>notice.textContent=e.message);
+</script>
+</body>
+</html>

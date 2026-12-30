@@ -1,25 +1,13 @@
 "use strict";
 
-// Daily pause sweep — the cron entry point (graphed.yaml → jobs.pause-sweep).
-//
-// This job PAUSES and RECORDS. It does not report: the chat digest is posted by
-// the `/ad-pause` command (commands/ad-pause.md), which reads these results back
-// through the app's API (bin/pause-report.js) and posts them.
-//
-// The split is deliberate. Pausing must be the reliable half — it cannot depend
-// on a Mac being awake or a Claude connector being present in a headless run
-// (both fail in practice). Reporting is the
-// half that's allowed to be late, because the decisions are durable in Postgres
-// and the dashboard shows them regardless.
-//
-// Runs harmlessly until armed: without PAUSER_LIVE=true it records the full hit
-// list and touches no ads.
+// Sync Meta and record the sweep. The report tool reads the saved decisions.
 
 const pauser = require("./pauser");
 const db = require("./db");
 
 async function main() {
-  await require("./graphed_conn").ensure(); // the Meta / Google connection picked in the app
+  await require("./config_store").refresh(true);
+  await require("./sync").prepare("meta");
   const trigger = process.env.PAUSE_SWEEP_TRIGGER || "cron";
   const cfg = pauser.config();
   console.log(
@@ -82,7 +70,8 @@ async function main() {
   console.log("[pause-sweep] done");
 }
 
-main()
+if (require.main === module) require("./migrate").migrate()
+  .then(() => require("./database").exclusive("pause",main))
   .then(() => process.exit(process.exitCode || 0))
   .catch((err) => {
     console.error("[pause-sweep] fatal:", err.message);

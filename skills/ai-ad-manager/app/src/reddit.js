@@ -1,29 +1,9 @@
 "use strict";
 
-// Reddit Ads API connector (OAuth2 authorization-code flow).
-//
-// Reddit has no service-account route: a person (a business admin on the Reddit
-// ad account) approves the developer app once in a browser, and Reddit
-// hands back a permanent refresh token. Flow:
-//   1. GET /api/reddit/connect   — PRIVATE (behind the Graphed gateway). Mints a
-//      single-use `state`, then redirects to Reddit's consent screen.
-//   2. GET /api/reddit/callback  — the ONLY public route on this service
-//      (graphed.yaml `public.paths`), because Reddit's redirect lands without a
-//      Graphed session. It does nothing unless `state` matches one minted in
-//      step 1 within the last 15 minutes, so a stranger can't bind their own
-//      Reddit account to the app.
-//   3. The refresh token lives in Postgres (reddit_oauth), not a Graphed secret:
-//      the app can't write secrets, and a secret change would need a redeploy.
-//      Access tokens (~1h) are minted from it on demand and cached in the same row.
-//      Both are encrypted at rest (AES-256-GCM, src/token_crypto.js) with the
-//      secret TOKEN_KEY; without TOKEN_KEY the app refuses to store a token. A
-//      plaintext row from before encryption is read once and re-saved encrypted.
-//
-// Secrets: REDDIT_CLIENT_ID + REDDIT_CLIENT_SECRET come from the approved app at
-// reddit.com/prefs/apps (Ads API app). Env: REDDIT_REDIRECT_URI =
-// https://<your service host>/api/reddit/callback (must match the app's
-// registered Redirect URI), REDDIT_AD_ACCOUNT_ID = the a2_… ad account id.
-// Tokens are only ever sent in headers.
+// OAuth state is single use. Keep the encrypted sign-in outside the media prefixes.
+const files = require("@app/client/files");
+const key = "private/reddit.json";
+const saved = async () => JSON.parse((await files.get(key))?.toString() || "null");
 
 const crypto = require("crypto");
 const { pool } = require("./db");
@@ -40,7 +20,7 @@ const STATE_TTL_MIN = 15;
 const USER_AGENT = "web:ai-ad-manager:v0.1";
 
 function adAccountId() {
-  return (process.env.REDDIT_AD_ACCOUNT_ID || "").trim() || null;
+  return (require("./config_store").account("reddit") || "").trim() || null;
 }
 
 function configured() {
@@ -103,24 +83,14 @@ const AAD_ACCESS = "reddit_oauth.access_token";
 async function saveTokens(body, connectedBy) {
   if (!tokens.keyConfigured()) throw new Error(tokens.NO_KEY);
   const expiresAt = new Date(Date.now() + (Number(body.expires_in) || 3600) * 1000);
-  await pool.query(
-    `INSERT INTO reddit_oauth (id, refresh_token, access_token, expires_at, scope, connected_at, connected_by)
-     VALUES (1, $1, $2, $3, $4, now(), $5)
-     ON CONFLICT (id) DO UPDATE SET
-       refresh_token = COALESCE(EXCLUDED.refresh_token, reddit_oauth.refresh_token),
-       access_token  = EXCLUDED.access_token,
-       expires_at    = EXCLUDED.expires_at,
-       scope         = COALESCE(EXCLUDED.scope, reddit_oauth.scope),
-       connected_at  = CASE WHEN EXCLUDED.refresh_token IS NOT NULL THEN now() ELSE reddit_oauth.connected_at END,
-       connected_by  = COALESCE(EXCLUDED.connected_by, reddit_oauth.connected_by)`,
-    [
-      body.refresh_token ? tokens.encrypt(body.refresh_token, AAD_REFRESH) : null,
-      body.access_token ? tokens.encrypt(body.access_token, AAD_ACCESS) : null,
-      expiresAt,
-      body.scope || null,
-      connectedBy || null,
-    ]
-  );
+  const old = body.refresh_token ? null : await saved();
+  const row = {
+    refresh_token: body.refresh_token ? tokens.encrypt(body.refresh_token, AAD_REFRESH) : old.refresh_token,
+    access_token: tokens.encrypt(body.access_token, AAD_ACCESS),
+    expires_at: expiresAt, scope: body.scope || old?.scope,
+    connected_at: old?.connected_at || new Date(), connected_by: connectedBy || old?.connected_by,
+  };
+  await files.put(key, Buffer.from(JSON.stringify(row)));
 }
 
 async function handleCallback({ code, state, error }) {
@@ -138,17 +108,11 @@ async function handleCallback({ code, state, error }) {
 }
 
 async function accessToken() {
-  const { rows } = await pool.query(`SELECT * FROM reddit_oauth WHERE id = 1`);
-  const row = rows[0];
+  const row = await saved();
   if (!row) throw new Error("Reddit not connected — open /api/reddit/connect in the dashboard.");
   const refresh = tokens.decrypt(row.refresh_token, AAD_REFRESH);
-  // Legacy plaintext row (stored before encryption): re-save it encrypted once.
-  if (row.refresh_token && !tokens.isEncrypted(row.refresh_token)) {
-    if (!tokens.keyConfigured()) throw new Error(tokens.NO_KEY);
-    await pool.query(`UPDATE reddit_oauth SET refresh_token = $1, access_token = NULL WHERE id = 1`, [
-      tokens.encrypt(refresh, AAD_REFRESH),
-    ]);
-  } else if (row.access_token && tokens.isEncrypted(row.access_token) && new Date(row.expires_at).getTime() - Date.now() > 60_000) {
+  if (!tokens.isEncrypted(row.refresh_token)) throw new Error("Reconnect Reddit");
+  if (row.access_token && tokens.isEncrypted(row.access_token) && new Date(row.expires_at).getTime() - Date.now() > 60_000) {
     return tokens.decrypt(row.access_token, AAD_ACCESS);
   }
   const body = await tokenRequest({ grant_type: "refresh_token", refresh_token: refresh });
@@ -157,10 +121,18 @@ async function accessToken() {
 }
 
 async function api(method, path, payload) {
+  if (method === "GET") return request(method,path,payload);
+  if (!require("./actions").live("manual")) return { dryRun: true, method, path, payload };
+  return require("./actions").send("reddit", adAccountId(), "manual", path, payload,
+    () => request(method,path,payload));
+}
+async function request(method, path, payload) {
+  const token = await accessToken();
+  if (method!=="GET") await require("./database").assertLeases();
   const res = await fetch(`${API}${path}`, {
-    method,
+    method, redirect: "error",
     headers: {
-      Authorization: `Bearer ${await accessToken()}`,
+      Authorization: `Bearer ${token}`,
       "User-Agent": USER_AGENT,
       ...(payload ? { "Content-Type": "application/json" } : {}),
     },
@@ -169,7 +141,7 @@ async function api(method, path, payload) {
   const body = await res.json().catch(() => ({}));
   if (!res.ok) {
     const err = new Error(`Reddit Ads API ${method} ${path} → ${res.status}: ${JSON.stringify(body).slice(0, 400)}`);
-    err.reddit = body;
+    err.sent = res.status >= 500 ? null : false;
     throw err;
   }
   return body;
@@ -179,7 +151,7 @@ async function api(method, path, payload) {
 async function verify() {
   if (!configured()) return { ok: false, error: NOT_CONFIGURED };
   try {
-    const { rows } = await pool.query(`SELECT scope, connected_at FROM reddit_oauth WHERE id = 1`);
+    const rows = [await saved()];
     if (!rows[0]) return { ok: false, error: "not connected — visit /api/reddit/connect", redirectUri: REDIRECT_URI };
     const me = await api("GET", "/me");
     if (!adAccountId()) return { ok: false, error: "REDDIT_AD_ACCOUNT_ID not set" };

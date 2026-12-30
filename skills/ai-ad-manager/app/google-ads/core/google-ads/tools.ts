@@ -1,4 +1,7 @@
-import { createTool } from "@mastra/core/tools";
+function createTool<S extends z.AnyZodObject>(tool: {
+  id:string; description:string; inputSchema:S; outputSchema?: z.ZodTypeAny;
+  execute:(input:z.infer<S>) => Promise<unknown>;
+}) { return tool; }
 import { z } from "zod";
 import { classifyTerms } from "./classify";
 import { AdsApiError } from "./client";
@@ -74,7 +77,7 @@ export function createAdsTools(ctx: AgentRunContext) {
     get_scoreboard: createTool({
       id: "get_scoreboard",
       description:
-        "Warehouse KPI scoreboard. Does not call the Ads API. Use windows [7, 30] first.",
+        "Reports KPI scoreboard. Does not call the Ads API. Use windows [7, 30] first.",
       inputSchema: z.object({
         windows: z
           .array(z.number().int().positive())
@@ -89,16 +92,16 @@ export function createAdsTools(ctx: AgentRunContext) {
           input.groupBy,
         );
         if (
-          typeof board.warehouseLagHours === "number" &&
-          Number.isFinite(board.warehouseLagHours)
+          typeof board.reportsLagHours === "number" &&
+          Number.isFinite(board.reportsLagHours)
         ) {
-          ctx.warehouseLagHours = board.warehouseLagHours;
-          ctx.warehouseLagChecked = true;
+          ctx.reportsLagHours = board.reportsLagHours;
+          ctx.reportsLagChecked = true;
         }
         return {
           generatedAt: board.generatedAt,
           asOfDate: board.asOfDate,
-          warehouseLagHours: board.warehouseLagHours,
+          reportsLagHours: board.reportsLagHours,
           rows: board.rows.map((row) => ({
             ...row,
             dailyBudget: null,
@@ -111,7 +114,7 @@ export function createAdsTools(ctx: AgentRunContext) {
     list_search_terms: createTool({
       id: "list_search_terms",
       description:
-        "Warehouse search-term hunt. Use this to find waste and converters.",
+        "Reports search-term hunt. Use this to find waste and converters.",
       inputSchema: z.object({
         campaign: campaignRoleSchema,
         lookbackDays: z.union([z.literal(7), z.literal(30), z.literal(90)]),
@@ -128,7 +131,7 @@ export function createAdsTools(ctx: AgentRunContext) {
     list_keywords: createTool({
       id: "list_keywords",
       description:
-        "Positives and negatives. Ad-group rows come from the warehouse; campaign negatives fall back to Ads search when that history table is missing. Brand is refused.",
+        "Positives and negatives. Ad-group rows come from the reports; campaign negatives fall back to Ads search when that history table is missing. Brand is refused.",
       inputSchema: z.object({
         campaign: writeCampaignSchema,
         kind: z.enum(["positives", "negatives", "both"]),
@@ -236,7 +239,7 @@ export function createAdsTools(ctx: AgentRunContext) {
     remove_negative: createTool({
       id: "remove_negative",
       description:
-        "Remove a live negative by resource name. Not safeguard-gated — this is the undo path.",
+        "Remove an app-added negative. Other removals wait for approval. Protected negatives cannot be removed here.",
       inputSchema: z.object({
         campaign: writeCampaignSchema,
         resourceName: z.string(),
@@ -396,7 +399,7 @@ export function createAdsTools(ctx: AgentRunContext) {
             payload: input,
             reason: input.reason,
           },
-          (ads) =>
+          async (ads) =>
             rebalanceBudgets(ads, ctx.client, {
               testingDaily: input.testingDaily,
               winnersDaily: input.winnersDaily,

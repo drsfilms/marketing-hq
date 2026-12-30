@@ -1,10 +1,10 @@
-# Graphed builds the service image from this Dockerfile.
 FROM node:24-slim
 
 WORKDIR /app
 
 # Install deps first for better layer caching. node_modules is excluded from the
 # uploaded archive, so the build installs fresh here, exactly as the lockfile says.
+COPY packages/client ./packages/client
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev --no-audit --no-fund
 
@@ -24,8 +24,7 @@ COPY . .
 # sandbox first and falls back to --no-sandbox only if the container blocks it.
 USER node
 
-# graphed.yaml declares port 3000; the platform sets PORT and hits /health.
 ENV PORT=3000
 EXPOSE 3000
 
-CMD ["npm", "start"]
+CMD ["node", "src/server.js"]

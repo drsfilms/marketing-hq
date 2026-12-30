@@ -10,15 +10,8 @@ import {
 import { writesEnabled } from "../core/google-ads/types";
 import { seedTestingKeywords } from "../core/google-ads/writes";
 
-// Setup helper for the implementing coding agent — not a cron job, not
-// called by the daily Mastra agent. See AGENT.md "Find Testing keywords".
-// DataForSEO runs only with --target or --from-json. Bare / --from-account
-// lists warehouse keywords. A user-pasted list uses --terms.
-//   graphed dev run -- npx tsx packages/jobs/src/google-ads-seed.ts --from-account
-//   graphed dev run -- npx tsx packages/jobs/src/google-ads-seed.ts --terms "ai ads agent,warehouse analytics"
-//   graphed dev run -- npx tsx packages/jobs/src/google-ads-seed.ts --target example.com
-//   graphed dev run -- npx tsx packages/jobs/src/google-ads-seed.ts --from-json clients/google-ads/seed.example.json
-//   graphed dev run -- npx tsx packages/jobs/src/google-ads-seed.ts --terms "ai ads agent" --apply
+import { createRequire } from "node:module";
+const load = createRequire(import.meta.url);
 // --apply still uses validateOnly when writes.enabled is false.
 
 function hasFlag(flag: string): boolean {
@@ -44,10 +37,10 @@ function parseTerms(raw: string | undefined): string[] {
 function adsCredentialsOrPreview(): boolean {
   try {
     if (adsCredentials()) return true;
-    console.error("Google Ads is not connected (no Graphed connection and no service keys). Preview only.");
+    console.error("Google Ads is not connected (check the Worker secrets). Preview only.");
   } catch (error) {
     console.error(
-      error instanceof Error ? error.message : "Invalid GOOGLE_ADS_SA_KEY_JSON",
+      error instanceof Error ? error.message : "Invalid GOOGLE_ADS_CREDENTIALS",
     );
   }
   // --apply asked for a mutate and did not get one.
@@ -75,7 +68,7 @@ async function listAccount(client: ReturnType<typeof loadClientConfig>): Promise
   const snapshot = await listAccountKeywordSnapshot(client);
   console.log(
     [
-      "Account keywords (warehouse)",
+      "Account keywords",
       `testing_positives=${snapshot.testing.positives.length}`,
       `testing_negatives=${snapshot.testing.negatives.length}`,
       `winners_positives=${snapshot.winners.positives.length}`,
@@ -87,11 +80,7 @@ async function listAccount(client: ReturnType<typeof loadClientConfig>): Promise
 
 async function main(): Promise<void> {
   await adsReady();
-  try {
-    await runSeed();
-  } finally {
-    await destroyDb();
-  }
+  await runSeed();
 }
 
 async function runSeed(): Promise<void> {
@@ -199,7 +188,18 @@ async function runSeed(): Promise<void> {
   console.log(JSON.stringify(result, null, 2));
 }
 
-main().catch((error: unknown) => {
+async function seed() {
+  await load("../../src/migrate.js").migrate();
+  return load("../../src/database.js").exclusive("google-agent",runLocked);
+}
+
+async function runLocked() {
+  await load("../../src/config_store.js").refresh(true);
+  if (hasFlag("--apply") || hasFlag("--from-account")) await load("../../src/sync.js").prepare("google");
+  await main();
+}
+
+seed().finally(destroyDb).catch((error: unknown) => {
   console.error(error);
   process.exit(1);
 });

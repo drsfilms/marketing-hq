@@ -9,7 +9,6 @@
 // it, local ad build / resize output had no way into the library except by going
 // straight to a launch.
 //
-// It uploads each present size to object storage via a presigned PUT (same as
 // stage-launch), then POSTs one creative row per entry in a manifest.
 //
 // Usage:
@@ -31,7 +30,6 @@
 const fs = require("fs");
 const path = require("path");
 const os = require("os");
-const { execFileSync } = require("child_process");
 
 const APP_URL = require("./_app").appUrl();
 const SIZES = ["square", "vertical", "horizontal"];
@@ -54,38 +52,10 @@ function die(msg) {
   process.exit(1);
 }
 
-// --- app session via Graphed auth cookie (identical seam to stage-launch.js) ---
-function graphedLaunchUrl() {
-  const json = execFileSync("graphed", ["services", "list", "--format", "json"], { encoding: "utf8" });
-  const svc = JSON.parse(json).services.find((s) => s.name === "web");
-  if (!svc || !svc.launch_url) throw new Error("could not resolve web service launch_url from `graphed services list`");
-  return svc.launch_url;
-}
-
-function newSession() {
-  const jar = require("./_app").cookieJar("stagecreative");
-  execFileSync("curl", ["-sf", "-c", jar, "-L", graphedLaunchUrl(), "-o", "/dev/null"]);
-  return jar;
-}
-
-function appPost(jar, pathname, body) {
-  const out = execFileSync(
-    "curl",
-    ["-sf", "-b", jar, "-X", "POST", "-H", "Content-Type: application/json",
-     "-d", JSON.stringify(body), `${APP_URL}${pathname}`],
-    { encoding: "utf8" }
-  );
-  return JSON.parse(out);
-}
-
-function appGet(jar, pathname) {
-  const out = execFileSync("curl", ["-sf", "-b", jar, `${APP_URL}${pathname}`], { encoding: "utf8" });
-  return JSON.parse(out);
-}
-
-function uploadSizes(jar, name, images) {
+const {post:appPost,get:appGet}=require("./_app");
+function uploadSizes(name, images) {
   const present = SIZES.filter((s) => images[s]);
-  const { uploads } = appPost(jar, "/api/creative/upload-url", {
+  const { uploads } = appPost("/api/creative/upload-url", {
     name,
     sizes: present,
     contentType: "image/png",
@@ -96,8 +66,7 @@ function uploadSizes(jar, name, images) {
   const keys = {};
   uploads.forEach((u, i) => {
     const size = present[i]; // server preserves order
-    execFileSync("curl", ["-sf", "-X", "PUT", "-H", "Content-Type: image/png",
-      "--upload-file", images[size], u.uploadUrl, "-o", "/dev/null"]);
+    require("./_app").upload(u.uploadUrl,images[size],"image/png");
     keys[size] = u.key;
   });
   return keys;
@@ -162,12 +131,11 @@ function main() {
     return;
   }
 
-  const jar = newSession();
   const created = [];
 
   for (const { c, images, present, missing } of resolved) {
     console.log(`\n→ ${c.name}: uploading ${present.length} size(s) …`);
-    const keys = uploadSizes(jar, c.name, images);
+    const keys = uploadSizes(c.name, images);
     for (const s of present) console.log(`    ${s}: ${keys[s]}`);
 
     const payload = {
@@ -186,7 +154,7 @@ function main() {
       continue;
     }
 
-    const { creative } = appPost(jar, "/api/creatives", payload);
+    const { creative } = appPost("/api/creatives", payload);
     console.log(`  ✓ creative #${creative.id}  status=${creative.status}  built=${creative.built}`);
     created.push(creative);
   }
@@ -199,7 +167,7 @@ function main() {
   // read back, so "it worked" means the record actually resolves
   console.log(`\n→ verifying ${created.length} record(s) …`);
   for (const c of created) {
-    const back = appGet(jar, `/api/creatives/${c.id}`);
+    const back = appGet(`/api/creatives/${c.id}`);
     const keys = back.image_keys || {};
     const have = SIZES.filter((s) => keys[s]);
     console.log(`  #${back.id} ${back.name}: ${have.length}/3 sizes (${have.join(", ") || "none"}), status=${back.status}, built=${back.built}`);

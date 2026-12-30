@@ -1,6 +1,5 @@
 "use strict";
 
-// Daily core-campaign run — the cron entry point (graphed.yaml → jobs.gads-core-daily).
 //
 // READS ONLY. It records alerts, weekly recommendations (Mondays) and
 // negative-keyword proposals in Postgres. It never writes to Google Ads: a
@@ -16,9 +15,12 @@ const gcore = require("./gcore");
 const gdb = require("./gcore_db");
 const db = require("./db");
 
-async function main() {
-  await require("./graphed_conn").ensure(); // the Meta / Google connection picked in the app
-  const trigger = process.env.GCORE_TRIGGER || "cron";
+async function main(options={}) {
+  await require("./config_store").refresh(true);
+  if (!gcore.config().campaignIds.length) return;
+  const needsDeals=Object.values(gcore.config().campaigns).some(c=>c.enabled!==false && (c.negatives || c.hubspot?.length));
+  await require("./sync").prepare("google",...(needsDeals ? ["hubspot"] : []));
+  const trigger = options.trigger || process.env.GCORE_TRIGGER || "cron";
   if (!db.enabled()) throw new Error("DATABASE_URL missing — gcore needs Postgres to hold proposals");
 
   const last = await gdb.lastFinishedRun();
@@ -30,7 +32,7 @@ async function main() {
       sinceIso: last ? last.started_at.toISOString() : null,
       priorNegativeKeys: await gdb.priorNegativeKeys(),
       reportedDisapprovedIds: await gdb.reportedDisapprovedIds(),
-      weekly: process.env.GCORE_WEEKLY === "true" ? true : undefined,
+      weekly: options.weekly || process.env.GCORE_WEEKLY === "true" ? true : undefined,
     });
     await gdb.insertProposals(run.id, result.proposals);
     await gdb.finishRun(run.id, {
@@ -56,7 +58,11 @@ async function main() {
   }
 }
 
-main()
+exports.run = async options => {
+  await require("./migrate").migrate();
+  return require("./database").exclusive("core",()=>main(options));
+};
+if (require.main === module) exports.run()
   .then(() => process.exit(0))
   .catch((err) => {
     console.error("[gads-core] FAILED:", err);

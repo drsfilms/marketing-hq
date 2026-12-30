@@ -20,6 +20,7 @@ export interface GoogleAdsActionsTable {
   id: Generated<string>;
   client_key: string;
   run_id: string;
+  customer_id: string | null;
   tool: string;
   input: ColumnType<unknown, unknown, unknown>;
   result: ColumnType<unknown, unknown, unknown>;
