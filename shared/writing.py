@@ -20,11 +20,12 @@ printed, never hidden.
 writing.json next to this file holds the rules, the phrases to find and the models. A project adds to it with a
 marketing-writing.json in its folder (or a folder above the work folder); see WRITING.md.
 
-Money: `write` needs a limit in US dollars. Venice membership credits are used first, then Cloudflare AI Gateway. Say
-the price and get a yes first. Keys: network secrets for api.venice.ai and api.cloudflare.com, or VENICE_API_KEY and
+Money: `write` needs a limit in US dollars. On a computer where Codex is signed in with ChatGPT, GPT writes on that
+subscription and costs nothing: `--max-cost 0 --no-reader` uses nothing else, and the agent reads the text itself.
+Elsewhere Venice membership credits are used first, then Cloudflare AI Gateway. Say the price and get a yes first. Keys: network secrets for api.venice.ai and api.cloudflare.com, or VENICE_API_KEY and
 CLOUDFLARE_API_TOKEN with CLOUDFLARE_ACCOUNT_ID. They are never printed.
 """
-import argparse, json, os, re, statistics, sys, time, urllib.error
+import argparse, functools, json, os, re, shutil, statistics, subprocess, sys, tempfile, time, urllib.error
 
 import media, monid
 
@@ -185,6 +186,45 @@ def _gateway(body):
         raise media._unknown("AI Gateway", e)
 
 
+@functools.lru_cache
+def codex():
+    """The Codex program, when it is here and signed in with a ChatGPT subscription. Never with a key that is billed per use."""
+    exe = shutil.which("codex")
+    try:
+        r = subprocess.run([exe, "login", "status"], capture_output=True, text=True, timeout=20, env=_no_keys()) if exe else None
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return exe if r and r.returncode == 0 and "using ChatGPT" in r.stdout + r.stderr else None
+
+
+def _no_keys():
+    return {k: v for k, v in os.environ.items() if k not in ("OPENAI_API_KEY", "CODEX_API_KEY")}
+
+
+def _codex(model, system, prompt):
+    with tempfile.TemporaryDirectory() as d:
+        out = os.path.join(d, "out.md")
+        try:
+            r = subprocess.run([codex(), "exec", "--ignore-user-config", "--ephemeral", "--skip-git-repo-check", "-s", "read-only", "-m", model,
+                                "-c", 'model_reasoning_effort="medium"', "-o", out, "-"], cwd=d, env=_no_keys(), capture_output=True, text=True, timeout=600,
+                               input=f"{system}\nDo not run commands or read files.\n\n{prompt}")
+            with open(out, encoding="utf-8") as f:
+                text = f.read().strip()
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise media.Skip(f"Codex gave no text: {str(e)[:200]}", down=True)
+    if r.returncode or not text:
+        raise media.Skip(f"Codex stopped: {r.stderr.strip()[-200:]}", down=True)
+    return text
+
+
+def here(models, cfg):
+    """The models that this computer can reach: one that only Codex has needs Codex."""
+    found = [m for m in models if set(cfg["models"][m]) & {"venice", "gateway"} or ("codex" in cfg["models"][m] and codex())]
+    if not found:
+        raise WritingError(f"none of {', '.join(models)} can be reached from here")
+    return found
+
+
 class Job:
     """One text: its dollar limit and what was spent."""
 
@@ -192,24 +232,23 @@ class Job:
         self.cfg, self.max, self.ledger, self.log = cfg, max_cost, ledger, log
         self.usd, self.down = 0.0, set()
 
-    def fits(self, models, system, prompt, out):
-        return self.usd + price(models[0], self.cfg, _tokens(system + prompt), out) <= self.max
-
     def ask(self, models, system, prompt, out):
         """(text, model). The next provider, then the next model, takes over when one is down."""
-        why = []
+        why, models = [], here(models, self.cfg)
         for model in models:
             m = self.cfg["models"][model]
             worst = price(model, self.cfg, _tokens(system + prompt), out)
-            for provider in ("venice", "gateway"):
+            for provider in ("codex", "venice", "gateway"):
                 if provider not in m or provider in self.down:
                     continue
                 if self.usd + worst > self.max:
-                    raise WritingError(f"the limit of ${self.max:.2f} is too low: ${self.usd:.3f} spent, and the next step can cost ${worst:.3f}")
+                    raise WritingError("; ".join([*why, f"the limit of ${self.max:.2f} is too low: ${self.usd:.3f} spent, and the next step can cost ${worst:.3f}"]))
                 body = {"model": m[provider], "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}],
                         "max_completion_tokens": out}
                 try:
-                    if provider == "venice":
+                    if provider == "codex":
+                        raw = json.dumps({"usage": {"prompt_tokens": 0, "completion_tokens": 0}, "choices": [{"message": {"content": _codex(m["codex"], system, prompt)}}]})
+                    elif provider == "venice":
                         body["venice_parameters"] = {"include_venice_system_prompt": False}
                         raw = media._venice("/chat/completions", body, paid=True, timeout=300)[2]
                     else:
@@ -312,7 +351,7 @@ def estimate(kind, facts, cfg, draft="", voice="", reader=True):
     """(usual, most) in dollars."""
     out, own = OUT_TOKENS.get(kind, 6000), rules(kind, cfg)
     inp = _tokens(own + facts + draft + voice) + 400
-    w, r = cfg["writer"][0], cfg["reader"][0]
+    w, r = here(cfg["writer"], cfg)[0], cfg["reader"][0]
     usual = price(w, cfg, inp, out / 3) * 2 + (price(r, cfg, inp + 800, READ_TOKENS / 3) * 2 if reader else 0)
     most = price(w, cfg, inp + out / 2, out) * (FIXES + 1) + (price(r, cfg, inp + out / 2, READ_TOKENS) * (FIXES + 1) if reader else 0)
     return usual, most
@@ -355,9 +394,9 @@ def main(argv=None):
             facts, draft, voice = _read(a.facts), _read(a.draft), _read(a.voice)
             usual, most = estimate(a.kind, facts, cfg, draft, voice, not a.no_reader)
             if a.dry_run:
-                print(f"{cfg['writer'][0]} writes, {'nobody' if a.no_reader else cfg['reader'][0]} reads: about ${usual:.2f}, at most ${most:.2f}")
+                print(f"{here(cfg['writer'], cfg)[0]} writes, {'nobody' if a.no_reader else cfg['reader'][0]} reads: about ${usual:.2f}, at most ${most:.2f}")
                 return
-            if not a.max_cost:
+            if a.max_cost is None:
                 raise WritingError(f"give --max-cost: about ${usual:.2f}, at most ${most:.2f}")
             r = write(a.kind, facts, cfg, a.max_cost, draft=draft, own_draft=a.own, voice=voice, ask=a.ask or "", reader=not a.no_reader, ledger="costs.jsonl")
             if a.out:

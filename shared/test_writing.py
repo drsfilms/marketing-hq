@@ -7,6 +7,8 @@ sys.path.insert(0, HERE)
 import media, writing
 from writing import WritingError
 
+REAL_CODEX = writing.codex
+
 
 def answer(text, tokens=(1000, 1000), end="stop"):
     return "application/json", {}, json.dumps({"id": "r", "choices": [{"message": {"content": text}, "finish_reason": end}],
@@ -60,6 +62,9 @@ class Write(unittest.TestCase):
         p = mock.patch.object(media, "_venice", self.venice)
         p.start()
         self.addCleanup(p.stop)
+        no_codex = mock.patch.object(writing, "codex", lambda: None)
+        no_codex.start()
+        self.addCleanup(no_codex.stop)
         env = mock.patch.dict(os.environ)
         env.start()
         self.addCleanup(env.stop)
@@ -103,6 +108,28 @@ class Write(unittest.TestCase):
         self.assertEqual(r["text"], "We pay 5 a day")
         self.assertIn("return the draft unchanged", self.sent[0]["messages"][1]["content"])
         self.assertIn("reworded without need", self.sent[1]["messages"][0]["content"])
+
+    def test_subscription_first(self):
+        with tempfile.TemporaryDirectory() as d:
+            exe = os.path.join(d, "codex")
+            with open(exe, "w") as f:
+                f.write("""#!/bin/sh
+if [ "$1" = login ]; then echo "Logged in using ${LOGIN:-ChatGPT}"; exit; fi
+[ -z "$OPENAI_API_KEY" ] || exit 9
+while [ "$1" != -o ]; do shift; done
+[ -n "$DOWN" ] || { grep -c "Do not run commands" >/dev/null && echo "A day costs 5 dollars." > "$2"; }
+""")
+            os.chmod(exe, 0o755)
+            os.environ.update(PATH=d + os.pathsep + os.environ["PATH"], OPENAI_API_KEY="x")
+            with mock.patch.object(writing, "codex", REAL_CODEX.__wrapped__):
+                r = self.go(max_cost=0, reader=False)
+                self.assertEqual((r["text"], r["model"], r["usd"], self.sent), ("A day costs 5 dollars.", "gpt-6.3-astra", 0, []))
+                self.assertEqual(writing.estimate("post", "x", self.cfg, reader=False), (0, 0))
+                os.environ["DOWN"] = "1"
+                with self.assertRaisesRegex(WritingError, "Codex.*limit of"):
+                    self.go(max_cost=0, reader=False)
+                os.environ["LOGIN"] = "an API key"  # billed per use: not taken
+                self.assertIsNone(writing.codex())
 
     def test_what_is_left_is_told(self):
         point = answer('{"points": [{"quote": "6", "wrong": "it is 5"}]}')
