@@ -102,6 +102,11 @@ class Write(unittest.TestCase):
         self.assertEqual((r["text"], r["points"], r["problem"], r["usd"]), ("A day costs 5 dollars.", [], None, 0.024))
         self.assertIn("No long dash", self.sent[0]["messages"][0]["content"])
 
+    def test_quote_given_in_the_ask(self):
+        self.answers = [answer('Ask them "What are you waiting for?" first.'), answer('{"points": []}')]
+        self.assertEqual(self.go(ask='Say it like this: "What are you waiting for?"')["found"], [])
+        self.assertEqual(len(self.sent), 2)
+
     def test_both_checks_reach_the_second_version(self):
         self.answers = [answer("A seamless day costs 6 dollars."), answer('x {"points": [{"quote": "6", "wrong": "it is 5", "fix": "5"}]}'),
                         answer("A day costs 5 dollars."), answer('{"points": []}')]

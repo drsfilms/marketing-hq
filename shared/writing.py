@@ -320,7 +320,7 @@ def write(kind, facts, cfg, max_cost, *, draft="", own_draft=False, voice="", as
     result, best = {"model": model, "reader": None, "points": None, "problem": None}, None
     for round_ in range(FIXES + 1):
         readers = [m for m in cfg["reader"] if m != model]  # nobody signs off their own text
-        found, points = check(text, cfg) + misquoted(text, material + voice), None
+        found, points = check(text, cfg) + misquoted(text, material + voice + ask), None
         if reader and readers:
             try:
                 answer, result["reader"] = job.ask(readers, READER + ("\n4. List sentences of the draft that were reworded without need: the signer wrote them." if own_draft else "") + "\n\n" + own, material + _part("wishes", ask) + _part("text", text), READ_TOKENS)
