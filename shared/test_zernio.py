@@ -94,6 +94,25 @@ class Approval(Api):
         self.assertFalse({"publishNow", "scheduledFor", "queuedFromProfile"} & set(body))
 
 
+    def test_draft_stops_at_text_that_must_be_fixed(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = os.path.join(d, "post.json")
+            for post in ({"text": "wait \u2014 what", "to": ["tiktok"]}, {"text": "ok", "to": [{"account": "tiktok", "text": "Hi [Your Name]"}]}):
+                with open(f, "w") as h:
+                    json.dump(post, h)
+                with contextlib.redirect_stdout(io.StringIO()) as out, self.assertRaisesRegex(SystemExit, "fix the text"):
+                    zernio.main(["draft", f])
+                self.assertIn("MUST FIX", out.getvalue())
+            self.assertEqual(self.calls, [])
+            with open(os.path.join(d, "marketing-writing.json"), "w") as h:
+                json.dump({"allow": ["\u2014"]}, h)
+            with open(f, "w") as h:
+                json.dump({"text": "wait \u2014 what", "to": ["tiktok"]}, h)
+            with mock.patch.object(zernio, "accounts", lambda: ACCTS), contextlib.redirect_stdout(io.StringIO()):
+                zernio.main(["draft", f])
+        self.assertEqual(len([c for c in self.calls if c[:2] == ("POST", "/posts")]), 1)
+
+
 class Build(unittest.TestCase):
     def test_accounts_media_and_own_text(self):
         with tempfile.TemporaryDirectory() as d:

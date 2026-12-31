@@ -181,7 +181,7 @@ cd your-project && mkdir -p .claude/skills
 ln -s /path/to/marketing-hq/skills/* .claude/skills/       # other agents: .agents/skills/
 ```
 
-If you copy a skill folder instead of linking it, set `MARKETING_SKILLS_SHARED` to the folder that holds `monid.py`, `media.py` and `models.json`.
+If you copy a skill folder instead of linking it, set `MARKETING_SKILLS_SHARED` to the folder that holds `monid.py`, `media.py`, `models.json`, `writing.py` and `writing.json`.
 
 ## What You Need
 
@@ -295,6 +295,9 @@ You can also call a skill directly, for example `/static-ads` or `/ugc-video`.
 ### Analytics
 - `analytics-dashboard` - Dashboards and KPIs from Google Analytics, Search Console, Postgres and CSV files
 
+### Writing
+- [`shared/writing.py`](shared/WRITING.md) - Every text for people: GPT writes from facts, Claude checks, a script finds stock phrases
+
 ### Social
 - `social-post` - Posts and schedules to your social accounts through Zernio
 
@@ -305,7 +308,7 @@ You can also call a skill directly, for example `/static-ads` or `/ugc-video`.
 
 Have a way to make a skill better, or a new skill? PRs and issues are welcome.
 
-Read [AUTHORING.md](AUTHORING.md) for the layout and the rules. Make images and video through `shared/media.py` and call every other outside tool through `shared/monid.py`; do not add a second client.
+Read [AUTHORING.md](AUTHORING.md) for the layout and the rules. Make images and video through `shared/media.py` and call every other outside tool through `shared/monid.py`, and write texts for people with `shared/writing.py`; do not add a second client.
 
 ## License
 

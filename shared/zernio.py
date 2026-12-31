@@ -5,7 +5,8 @@ HTTP only (https://api.zernio.com/v2), standard library only. Docs: https://docs
 
   zernio.py accounts                         the connected accounts, and how many of the free ones are used
   zernio.py check post.json                  Zernio's own check of the post; uploads local media, creates no post
-  zernio.py draft post.json                  uploads local media and saves a draft; nothing goes public
+  zernio.py draft post.json                  uploads local media and saves a draft; nothing goes public. Text that
+                                             shared/writing.py stops (a long dash, a blank left open) is not saved
   zernio.py preview <postId>                 what would go out and where, and the approval code for one time
       [--at 2027-01-05T09:00 --tz America/Los_Angeles | --now]
   zernio.py publish <postId> --approve CODE  the only command that can make something public; same time options
@@ -25,6 +26,8 @@ environment variable is used. The key is never printed, logged or written to dis
 """
 import argparse, datetime as dt, hashlib, json, mimetypes, os, random, re, sys, time, urllib.error, urllib.parse, \
     urllib.request, uuid, zoneinfo
+
+import writing
 
 API = "https://api.zernio.com/v2"
 UA = "marketing-skills/1.0"
@@ -178,6 +181,14 @@ def check(body):
     return _http("POST", "/posts/validations", body, key=uuid.uuid4().hex)
 
 
+def copy_found(post, project="."):
+    """What shared/writing.py finds in the texts of a post, with the rules of the project whose folder this is."""
+    cfg, out = writing.load(project), []
+    for text in dict.fromkeys(t for t in [post.get("content"), post.get("title"), *(p.get("customContent") for p in post["platforms"])] if t):
+        out += writing.check(text, cfg)
+    return out
+
+
 def save_draft(body):
     p = _http("POST", "/posts", {**body, "isDraft": True}, key=uuid.uuid4().hex)
     if p["status"] != "draft":
@@ -283,8 +294,15 @@ def main(argv=None):
                 print(f"{label(x)}  {x['id']}  {x['status']}" + ("  RECONNECT" if x.get("needsReconnection") else ""))
             print(f"{len(accts)} connected; the first {FREE_ACCOUNTS} are free, each one after that is billed monthly")
         elif a.cmd in ("check", "draft"):
-            with open(a.file) as f:
-                body = build(json.load(f), os.path.dirname(os.path.abspath(a.file)))
+            with open(a.file, encoding="utf-8") as f:
+                spec = json.load(f)
+            found = copy_found({"content": spec.get("text"), "title": spec.get("title"),
+                                "platforms": [{"customContent": t.get("text")} for t in spec.get("to") or [] if isinstance(t, dict)]}, os.path.dirname(os.path.abspath(a.file)))
+            if found:
+                print(writing.show(found))
+            if any(f["level"] == "block" for f in found):
+                sys.exit("fix the text first, nothing uploaded or saved")
+            body = build(spec, os.path.dirname(os.path.abspath(a.file)))
             res = check(body)
             for i in res.get("issues") or []:
                 print(f"{i.get('severity')}: {i.get('message')}")
@@ -294,6 +312,9 @@ def main(argv=None):
         elif a.cmd == "preview":
             t, post = when(a.at, a.tz, a.now), get(a.post_id)
             print(describe(post))
+            found = copy_found(post)
+            if found:
+                print("the text:\n" + writing.show(found))
             print(f"publish time: {t}" + (f" ({a.at} {a.tz or ''})" if a.at else ""))
             print(f"approval code: {approval_code(post, t)}  (use it only after the person said yes to all of the above)")
         elif a.cmd == "publish":
@@ -307,7 +328,7 @@ def main(argv=None):
             q = {"limit": a.limit, **({"status": a.status} if a.status else {})}
             for post in _http("GET", "/posts?" + urllib.parse.urlencode(q))["data"]:
                 print(describe(post) + "\n")
-    except ZernioError as e:
+    except (ZernioError, writing.WritingError) as e:
         sys.exit(str(e))
 
 

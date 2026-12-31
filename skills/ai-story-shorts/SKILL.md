@@ -34,6 +34,8 @@ Ask for: the story or topic, the length (default 30–40 s), and whether they ha
 
 ## 2. Write the script
 
+Put the confirmed facts in a file and write from them with `python3 <repo>/shared/writing.py write --kind script` ([how](../../shared/WRITING.md); say the price first). For a script you change by hand, run `python3 <repo>/shared/writing.py check`.
+
 - Open in the middle of the strangest moment, in the present tense, in one line. Then who this is, what they wanted, the turn, the twist, and one closing line that lands the point.
 - Short sentences, about 3.5 words a second: a 35-second short is about 120 words.
 - Spell out numbers ("nineteen fifty-one", "six thousand dollars") so the voice reads them correctly.

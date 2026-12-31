@@ -232,7 +232,7 @@ ${t.url ? `URL: ${t.url}` : ""}
 ${c}
 
 ${HOW[t.kind] || HOW.page}
-Use only facts from the ground truth or the pages above; write [CHECK: …] where a fact is missing. Plain words.`, { best: true, maxTokens: 8000 });
+Use only facts from the ground truth or the pages above; write [CHECK: …] where a fact is missing. Plain words.`, { kind: "page", maxTokens: 8000 });
   return one("UPDATE tasks SET draft = $2, status = 'drafted', updated_at = now() WHERE id = $1 RETURNING *", [t.id, out]);
 }
 

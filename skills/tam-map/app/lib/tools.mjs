@@ -3,6 +3,7 @@
 //
 // ctx = { ws_id, job_id, budget }. The runner makes one per job; `budget` is the shared client's Budget, in US dollars.
 import { ask, lookup } from "@app/client";
+import { askCopy } from "@app/client/writing";
 import * as db from "./db.mjs";
 
 export { BEST, Budget, FAST } from "@app/client";
@@ -25,7 +26,8 @@ async function paid(ctx, what, call) {
 export const find = async (ctx, what, key, routes) => (await paid(ctx, what, () => lookup(routes, { key: `tam-${key}`, budget: ctx.budget }))).output;
 
 /** One model call that answers JSON. */
-export const write = async (ctx, what, { maxTokens = 6000, ...o }) => (await paid(ctx, what, () => ask({ ...o, maxTokens, json: true, budget: ctx.budget }))).data;
+// With `kind` and `pick` it is text that people will read: see client/writing.js.
+export const write = async (ctx, what, { maxTokens = 6000, ...o }) => (await paid(ctx, what, () => (o.kind ? askCopy : ask)({ ...o, maxTokens, json: true, budget: ctx.budget }))).data;
 
 // Run fn over items with at most n in flight.
 export async function lanes(items, n, fn) {

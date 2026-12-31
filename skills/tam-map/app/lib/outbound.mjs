@@ -9,7 +9,7 @@
 //               replies give contacts per lead (score.mjs offerVerdicts).
 //   Warm intros LinkedIn Connections.csv per person → matched to accounts → warm_path signal + intro ask.
 import * as db from "./db.mjs";
-import { BEST, lanes, write } from "./tools.mjs";
+import { lanes, write } from "./tools.mjs";
 import { domainOf } from "./sources.mjs";
 import { SIGNAL_TYPES, offerVerdicts } from "./score.mjs";
 import { bestFirst, buyers, emails, normName, rescoreAccount } from "./signals.mjs";
@@ -103,7 +103,7 @@ export async function buildToday(ws, ctx, { limit, note = () => {}, day = todayL
   let made = 0;
   await lanes(batches, 2, async (batch) => {
     if (!enough(DRAFTS_USD)) return;
-    const data = await write(ctx, "today drafts", { model: BEST, maxTokens: 8000, system: DRAFT_SYSTEM, prompt: draftPrompt(ws, batch) });
+    const data = await write(ctx, "today drafts", { kind: "email", pick: (d) => d.items.map((x) => [x.subject, x.opener, x.body, x.intro]), maxTokens: 8000, system: DRAFT_SYSTEM, prompt: draftPrompt(ws, batch) });
     for (const d of data.items || []) {
       const it = batch[d.i];
       if (!it) continue;

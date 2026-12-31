@@ -24,9 +24,37 @@ export function prepare(dir) {
   const to = join(dir, "packages/client");
   rmSync(to, { recursive: true, force: true });
   mkdirSync(to, { recursive: true });
-  for (const f of ["package.json", "index.js", "index.d.ts", "steps.js", "steps.d.ts", "seo.js", "seo.d.ts", "google.js", "google.d.ts", "google-ads.js", "google-ads.d.ts", "meta-ads.js", "meta-ads.d.ts", "hubspot.js", "hubspot.d.ts", "files.js", "files.d.ts", "sandbox.js", "sandbox.d.ts", "venice.js", "images.js", "images.d.ts", "video.js", "video.d.ts"]) cpSync(join(HERE, "client", f), join(to, f));
+  for (const f of ["package.json", "index.js", "index.d.ts", "steps.js", "steps.d.ts", "seo.js", "seo.d.ts", "google.js", "google.d.ts", "google-ads.js", "google-ads.d.ts", "meta-ads.js", "meta-ads.d.ts", "hubspot.js", "hubspot.d.ts", "files.js", "files.d.ts", "sandbox.js", "sandbox.d.ts", "venice.js", "images.js", "images.d.ts", "video.js", "video.d.ts", "writing.js", "writing.d.ts"]) cpSync(join(HERE, "client", f), join(to, f));
   writeFileSync(join(to, "models.json"), JSON.stringify(models(), null, 2) + "\n");
+  writeFileSync(join(to, "writing.json"), JSON.stringify(writing(), null, 2) + "\n");
   writeFileSync(join(to, "README.md"), NOTE);
+}
+
+/** The nearest `name` from a folder upwards: [its path, its content], or nothing. */
+function nearest(name, from) {
+  for (let dir = resolve(from); ; dir = dirname(dir)) {
+    const file = join(dir, name);
+    if (existsSync(file)) return [file, JSON.parse(readFileSync(file, "utf8"))];
+    if (dirname(dir) === dir) return [];
+  }
+}
+
+/** shared/writing.json with the project's marketing-writing.json added to it, as shared/writing.py does. */
+export function writing(from = process.cwd()) {
+  const all = JSON.parse(readFileSync(join(HERE, "../writing.json"), "utf8"));
+  const [file, own = {}] = nearest("marketing-writing.json", from);
+  const wrong = Object.keys(own).filter((k) => !["about", "writer", "reader", "models", "rules", "kinds", "find", "allow", "strict"].includes(k)).map((k) => `unknown field ${k}`);
+  for (const k of ["rules", "find", "allow"]) all[k] = [...(all[k] || []), ...(own[k] || [])];
+  for (const [kind, lines] of Object.entries(own.kinds || {})) all.kinds[kind] = [...(all.kinds[kind] || []), ...lines];
+  Object.assign(all.models, own.models);
+  if (own.strict) all.strict = true;
+  for (const k of ["writer", "reader"]) {
+    all[k] = own[k] || all[k];
+    wrong.push(...all[k].filter((m) => !all.models[m]).map((m) => `unknown ${k} ${m}`));
+  }
+  wrong.push(...all.find.filter((f) => !f.id || !f.why || !f.match || !["block", "fix", "look"].includes(f.level)).map((f) => `a "find" needs id, why, match and a level (${f.id})`));
+  if (wrong.length) throw new Error(`${file}: ${wrong.join("; ")}`);
+  return all;
 }
 
 /** shared/models.json with the nearest marketing-models.json, from the current folder upwards, laid over it. */

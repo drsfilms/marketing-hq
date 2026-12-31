@@ -54,6 +54,8 @@ Use curl only, never the browser.
 
 ## 3. Five static ideas
 
+Headlines and sub-lines follow `python3 <repo>/shared/writing.py rules --kind ad`. Run `python3 <repo>/shared/writing.py check` on the list before you show it.
+
 Use one line each: the visual, the headline (3–8 words, caps), the sub-line and the CTA. Aim each one at a pain their current ads don't cover. Show the user the list before generating unless they already said to make them.
 
 ## 4. Generate

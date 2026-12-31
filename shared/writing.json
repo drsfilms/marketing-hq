@@ -1,0 +1,49 @@
+{
+  "about": "How every text that people read is written and checked. Read by shared/writing.py and by shared/web/client/writing.js. A project adds its own rules in a marketing-writing.json in its folder; see WRITING.md.",
+
+  "writer": ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-sol", "claude-sonnet-5.6"],
+  "reader": ["claude-sonnet-5.6", "claude-opus-5.6"],
+  "models": {
+    "gpt-6.3-astra": {"codex": "gpt-6.3-astra", "usd": [0, 0]},
+    "gpt-6.2-sol": {"venice": "openai-gpt-62-sol", "gateway": "openai/gpt-6.2-sol", "usd": [2, 10]},
+    "gpt-6.1-sol": {"venice": "openai-gpt-61-sol", "usd": [2, 10]},
+    "claude-sonnet-5.6": {"venice": "claude-sonnet-5-6", "gateway": "anthropic/claude-sonnet-5.6", "usd": [2, 10]},
+    "claude-opus-5.6": {"venice": "claude-opus-5-6", "gateway": "anthropic/claude-opus-5.6", "usd": [4, 20]}
+  },
+
+  "rules": [
+    "Write from the facts you were given. Every sentence carries a fact, a number, an example, a judgement or a request. Cut a sentence that only sets a mood, and one that tells readers what they already know. What they have seen, approved or answered is referred to, not introduced.",
+    "Never invent a fact, number, name, quote, customer, experience or reason. When something is missing, leave it out.",
+    "When you were given someone's own words, keep them. Fix the grammar, change the order, cut. Do not swap their words for prettier ones. What stands in quotation marks stays letter for letter, odd spelling included.",
+    "Be concrete: name the thing, the number and the situation instead of an adjective about it.",
+    "Say it directly. No \"it's not X, it's Y\", no line that announces the next line (\"Here's the thing\"), no question that you answer yourself in the next sentence.",
+    "No three words or three short clauses in a row for the rhythm, no run of sentences that open the same way, no slogan at the end of a paragraph.",
+    "Let sentences and paragraphs have different lengths, as they do when a person explains something. At least one sentence is short and blunt. Do not give every paragraph the same shape.",
+    "Use words that everybody knows. Replace jargon with what it means.",
+    "No long dash (U+2014). Use a comma, a colon or a new sentence.",
+    "No praise for the product or the reader. Say what it does and let them judge.",
+    "Start with the point and stop when it is made. No warm-up, no summary of what was just said, no polite closing formula.",
+    "Do not fake a person: no made-up story, no deliberate mistakes, no claim that a human wrote it."
+  ],
+
+  "kinds": {
+    "post": ["A social post: the first line is the reason to read on. One idea."],
+    "article": ["Take one situation the reader is in and carry it through: what to do, in which order, and why.", "A heading is what the reader would ask, or the plain answer.", "As long as the material lasts, and no longer."],
+    "page": ["Text on a website: a stranger must know after the first two lines what this is, for whom, and what to do next.", "Promise only what works today."],
+    "email": ["One person writes to one person. The first sentence is about their situation, and there is one request.", "No \"I hope this finds you well\", no \"just checking in\"."],
+    "ad": ["One claim, and it is true. Name the reader's problem in the words they use."],
+    "script": ["It will be spoken: short sentences, contractions, no symbols that cannot be read aloud."]
+  },
+
+  "find": [
+    {"id": "dash", "level": "block", "why": "long dash: use a comma, a colon or a new sentence", "match": "[\u2014\u2015\u2e3a\u2e3b]|&mdash;|&#8212;"},
+    {"id": "chat", "level": "block", "why": "left over from a chat with a model", "match": "\\bas an ai\\b|\\bas a language model\\b|\\bcertainly!|^(sure|of course|absolutely)[!,] (here|i)|\\bhere(['\u2019]s| is) (a|an|the|your) (revised|rewritten|polished|improved|updated|draft)\\b|作为一?[个名款]?(ai|人工智能|语言模型)|以下是(为您|为你|修改|润色|优化)"},
+    {"id": "blank", "level": "block", "why": "a blank that nobody filled in", "match": "\\[(your|insert|add|company|name|product|link|brand)\\b[^\\]\\n]{0,30}\\]|\\blorem ipsum\\b|\\bTBD\\b|\\bTODO:|待补"},
+    {"id": "contrast", "level": "fix", "why": "\"not X, it's Y\": say Y", "match": "\\b(it|this|that)(['\u2019]s| is| was) (not|never) (just |only |about )?[^.!?\\n]{1,60}[,.;:] ?(it|this|that)(['\u2019]s| is| was)\\b|\\b(it|this|that) (isn|wasn)['\u2019]t (just |only |about )?[^.!?\\n]{1,60}[,.;:] ?(it|this|that)(['\u2019]s| is| was)\\b|\\bnot (just|only|merely|simply)\\b[^.!?\\n]{1,60}\\bbut\\b|\\bmore than just\\b|不仅仅?是|不只是[^。！？\\n]{1,30}更是|不是[^。！？\\n]{1,20}[，,]而是"},
+    {"id": "contrast", "level": "fix", "why": "\"I'm not X, I'm Y\": say Y", "match": "\\b(i|we|you|they)(['\u2019](m|re)| am| are) not [^.!?\\n]{1,60}[,.;:] ?\\1(['\u2019](m|re)| am| are)\\b"},
+    {"id": "announce", "level": "fix", "why": "announces the next line: say it", "match": "\\bhere['\u2019]s (the thing|the kicker|why|what (you need|nobody|most|this))\\b|\\blet that sink in\\b|\\blet['\u2019]s (dive|be honest|face it|break it down|unpack)\\b|\\bdeep dive\\b|\\b(the (best|scary|crazy|worst) part|the result|the catch)\\?|\\bit['\u2019]s (important|worth) (to note|noting|mentioning)\\b|\\bin conclusion\\b|\\bso, directly:|\\b(two|three|a few) things (that would help|to know|worth [a-z]+)\\b|值得注意的是|总而言之|综上所述|说白了|划重点"},
+    {"id": "cliche", "level": "fix", "why": "a stock phrase: say what it does", "match": "\\b(seamless(ly)?|cutting[- ]edge|state[- ]of[- ]the[- ]art|game[- ]?chang(er|ers|ing)|leverag(e|es|ed|ing)|delv(e|es|ed|ing)|supercharg(e|es|ed|ing)|revolutioni[sz](e|es|ed|ing)|revolutionary|testament to|tapestry|treasure trove|unleash(es|ed|ing)?|effortless(ly)?|elevate your|unlock(s|ed|ing)?|robust|powerful|exciting|at scale|deeply|in today['\u2019]s|fast[- ]paced|ever[- ](evolving|changing)|the future (is here|of [a-z]+ is)|stay ahead|look no further|take (it|things|your [a-z]+) to the next level|whether you['\u2019]re an?|say goodbye to|breathtaking|mind[- ]?blowing|navigat(e|ing) the (complex|world|landscape)[a-z]*)\\b|赋能|颠覆|炸裂|天花板|绝绝子|保姆级|干货满满|视觉盛宴|震撼来袭|引爆|狠狠|谁懂啊|建议收藏|一站式|助力|无缝"},
+    {"id": "formula", "level": "fix", "why": "a polite formula: cut it or ask for something", "match": "\\b(i hope this (email |message |note )?finds you|(thrilled|excited|humbled|proud) to (share|announce|be)|just (checking in|reaching out|following up|circling back)|(please )?(don['\u2019]t|do not) hesitate to|let me know if (you (have any|need|want)|there['\u2019]s any|anything)|looking forward to (hearing|connecting)|happy to connect|i hope this helps)\\b|希望(这|以上|对您|对你)[^。\\n]{0,12}(帮助|有用)"},
+    {"id": "triad", "level": "look", "why": "no this, no that: say what there is", "match": "\\bno [a-z]+( [a-z]+)?[,.] no [a-z]+\\b"}
+  ]
+}

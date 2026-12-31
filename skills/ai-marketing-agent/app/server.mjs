@@ -16,6 +16,7 @@ import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 import { CallError } from "@app/client";
 import { relay } from "@app/client/sandbox";
+import { rules } from "@app/client/writing";
 import { db } from "./lib/db.mjs";
 import * as slack from "./lib/slack.mjs";
 import * as store from "./lib/storage.mjs";
@@ -420,6 +421,7 @@ async function handbook(run, st) {
     .replaceAll("{{tools}}", await toolGuide())
     .replaceAll("{{requester}}", who(run.user_name, run.user_id))
     .replaceAll("{{where}}", where)
+    .replaceAll("{{writing}}", rules())
     .replaceAll("{{ui}}", uiGuide());
 }
 

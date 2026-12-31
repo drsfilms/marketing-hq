@@ -1,6 +1,7 @@
 import type { Kysely } from "kysely";
 import { z } from "zod";
-import { BEST, Budget, llm, parseJson } from "@app/client";
+import { Budget, llm, parseJson } from "@app/client";
+import { check, rules, WRITER } from "@app/client/writing";
 
 import type { Database } from "../db/types";
 import { company, companyFacts, competitors, pageTopicFor, painPoints, sitePath } from "./company";
@@ -19,7 +20,6 @@ import { nextRenewal, whyNow, type WhyNowRow, type WhyNowTag } from "./why-now";
 // Either way: very short, and built on what the TAM knows that a generic vendor doesn't (that's the point of it).
 // Every company fact (what we sell, approved claims, offers, extra rules) comes from clients/company.json.
 
-const MODELS = ["anthropic/claude-opus-5.6", ...BEST.filter((m) => !m.includes("opus"))]; // the lines people read: the best model first
 export const OPENER_MAX_CHARS = 280; // with "Hi Firstname, " it still fits LinkedIn's 300-character connection note for most names
 const RUN_CAP_USD = 3;
 
@@ -133,6 +133,8 @@ Hard rules:
 - NEVER mention or hint at their website visits, pages they read, our ads, our app, tracking, or "noticing" anything online.
 ${comps.length ? `- You may name a competitor they use (${comps.join(", ")}), neutrally. Never compare prices with competitors.\n` : ""}${(c.opener_rules ?? []).map((r) => `- ${r}\n`).join("")}- No em dashes, no exclamation marks, no "quick question", no "I hope", no "just reaching out", no buzzwords.
 
+${rules("email")}
+
 Tiers:
 - engaged: they keep coming back and we know their business; assume they're interested but something is stopping them from booking.
   Name the pain behind the topic they've been reading about (never say how we know), pitch the fix, and lead with an approved
@@ -160,6 +162,7 @@ export function openerProblems(text: string): string[] {
   const out: string[] = [];
   if (text.length > OPENER_MAX_CHARS) out.push(`${text.length} characters, max ${OPENER_MAX_CHARS}`);
   for (const re of [...BANNED, ...extraBanned()]) if (re.test(text)) out.push(`matches ${re}`);
+  for (const f of check(text)) if (f.level !== "look") out.push(`"${f.quote}": ${f.why}`);
   return out;
 }
 
@@ -190,7 +193,7 @@ export async function writeOpener(detail: Detail, maxUsd = 0.2): Promise<OpenerR
   let last: { fact: string; opener: string; problems: string[] } | null = null;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const r = await llm({ model: MODELS, max_tokens: 4000, messages }, { budget });
+      const r = await llm({ model: WRITER, max_tokens: 4000, messages }, { budget });
       model = r.model;
       const text: string = r.choices?.[0]?.message?.content ?? "";
       const parsed = OutSchema.safeParse(parseJson(text));

@@ -1,4 +1,5 @@
-import { ask, BEST, type Budget } from "@app/client";
+import type { Budget } from "@app/client";
+import { askCopy } from "@app/client/writing";
 import { cleanBody, stripDashes } from "./generate";
 import { stripLinks } from "./markdown";
 import {
@@ -132,10 +133,11 @@ ${input.markdown.replace(LAST_LINK, "")}`;
 export async function draftRefreshRewrite(input: RewriteInput & { budget: Budget }): Promise<{ markdown: string } | { rejection: string }> {
   // Cutting it would lose the end of the article.
   if (input.markdown.length > PROMPT_BODY_MAX_CHARS) return { rejection: "the article is too long to be rewritten in one piece" };
-  const { text } = await ask({
+  const { text } = await askCopy({
+    kind: "article",
+    skip: ["dash"], // taken out below
     system: "You revise an existing SEO article in Markdown. You keep the title and slug, and you return only the article.",
     prompt: buildRefreshRewritePrompt(input),
-    model: BEST,
     maxTokens: 16_000,
     budget: input.budget,
   });
