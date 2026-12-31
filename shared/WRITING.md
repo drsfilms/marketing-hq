@@ -12,6 +12,7 @@ Every text that a person outside the work will read goes this way: a post, an ar
 python3 shared/writing.py write --kind post --facts facts.md --dry-run          # free: the price
 python3 shared/writing.py write --kind post --facts facts.md --max-cost 0.15 --out post.md
 python3 shared/writing.py write --kind page --draft old.md --max-cost 0.25      # rewrite what is there
+python3 shared/writing.py write --kind post --draft own.md --own --max-cost 0.15  # the signer wrote it: keep their sentences
 python3 shared/writing.py check post.md                                         # free, any text from anywhere
 python3 shared/writing.py rules --kind post                                     # free: the rules, for another writer such as Codex
 ```

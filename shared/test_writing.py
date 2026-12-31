@@ -25,7 +25,7 @@ class Check(unittest.TestCase):
         self.assertEqual([(f["level"], f["line"]) for f in found], [("block", 3), ("fix", 1)])
 
     def test_misquoted(self):
-        facts = 'Eric wrote: “i dont wait for nobody on set”.'
+        facts = 'She wrote: “i dont wait for nobody on set”.'
         self.assertEqual(writing.misquoted('He said "I dont wait for nobody on set."', facts), [])
         self.assertEqual(writing.misquoted('It is called "Set day".', facts), [])
         self.assertEqual([f["id"] for f in writing.misquoted('He said "I never wait for anybody on set."', facts)], ["misquoted"])
@@ -89,6 +89,15 @@ class Write(unittest.TestCase):
         self.assertIn('"seamless": a stock phrase', again)
         self.assertIn('"6": it is 5. 5', again)
         self.assertEqual((r["text"], r["found"], r["points"]), ("A day costs 5 dollars.", [], []))
+
+    def test_own_draft_is_kept(self):
+        with self.assertRaisesRegex(WritingError, "needs a --draft"):
+            self.go(own_draft=True)
+        self.answers = [answer("We pay 5 a day"), answer('{"points": []}')]
+        r = self.go(draft="We pay 5 a day", own_draft=True)
+        self.assertEqual(r["text"], "We pay 5 a day")
+        self.assertIn("return the draft unchanged", self.sent[0]["messages"][1]["content"])
+        self.assertIn("reworded without need", self.sent[1]["messages"][0]["content"])
 
     def test_what_is_left_is_told(self):
         point = answer('{"points": [{"quote": "6", "wrong": "it is 5"}]}')
