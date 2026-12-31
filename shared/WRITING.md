@@ -19,7 +19,15 @@ python3 shared/writing.py rules --kind post                                     
 
 Kinds: `post`, `article`, `page`, `email`, `ad`, `script`.
 
-**Money.** `write` uses Venice membership credits first (100 credits are one dollar), then Cloudflare AI Gateway. Say the price and get a yes first. The real cost goes to `costs.jsonl` in the current folder.
+**Your own GPT first.** On a computer where the Codex program is signed in with ChatGPT, `write` uses that subscription and pays nothing. This costs nothing at all, and the agent that started it, a Claude, does step 3 itself:
+
+```sh
+python3 shared/writing.py write --kind post --facts facts.md --max-cost 0 --no-reader --out post.md
+```
+
+It needs that computer to be on. A cloud session or a deployed app cannot reach it. A Codex that is signed in with an API key is not used, because that is billed per use.
+
+**Money.** Elsewhere `write` uses Venice membership credits first (100 credits are one dollar), then Cloudflare AI Gateway. Say the price and get a yes first. The real cost goes to `costs.jsonl` in the current folder.
 
 **Private words stay here.** Facts and `--voice` go to an outside model. Give it public texts and what the person cleared for this text, never their mail, chats or a private voice card.
 

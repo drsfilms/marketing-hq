@@ -1,9 +1,10 @@
 {
   "about": "How every text that people read is written and checked. Read by shared/writing.py and by shared/web/client/writing.js. A project adds its own rules in a marketing-writing.json in its folder; see WRITING.md.",
 
-  "writer": ["gpt-6.2-sol", "gpt-6.1-sol", "claude-sonnet-5.6"],
+  "writer": ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-sol", "claude-sonnet-5.6"],
   "reader": ["claude-sonnet-5.6", "claude-opus-5.6"],
   "models": {
+    "gpt-6.3-astra": {"codex": "gpt-6.3-astra", "usd": [0, 0]},
     "gpt-6.2-sol": {"venice": "openai-gpt-62-sol", "gateway": "openai/gpt-6.2-sol", "usd": [2, 10]},
     "gpt-6.1-sol": {"venice": "openai-gpt-61-sol", "usd": [2, 10]},
     "claude-sonnet-5.6": {"venice": "claude-sonnet-5-6", "gateway": "anthropic/claude-sonnet-5.6", "usd": [2, 10]},
