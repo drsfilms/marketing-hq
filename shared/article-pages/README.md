@@ -18,6 +18,8 @@ npx wrangler@4.177.0 deploy
 
 - One deploy replaces the whole Worker. Name every article that is already live here in each build, or it goes away.
 - To take an article down, build without it and deploy; with none left, delete the Worker.
+- To take a page of the site itself off for a while, add `--away <slug>=/learn/<another page>`: readers get a temporary
+  redirect (302). Deploying without it brings the page back. `--like` must name a page that stays.
 - After the site itself is released with a new header or footer, build and deploy again.
 - When the site's own release holds the article, drop it here, or this copy keeps answering first.
 - The page is not in the site's sitemap and nothing links to it until the site adds both.

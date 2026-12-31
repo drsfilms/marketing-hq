@@ -45,6 +45,12 @@ class PageTests(unittest.TestCase):
         self.assertEqual([r["pattern"] for r in cfg["routes"]], ["example.com/learn/one*", "example.com/learn/two*"])
         self.assertFalse(cfg["workers_dev"] or cfg["preview_urls"])
 
+    def test_away(self):
+        self.assertEqual(build.away(["one=/learn/two"], ["three"]), {"one": "/learn/two"})
+        for bad in (["one"], ["one=https://elsewhere.example"], ["one=/a", "one=/b"], ["three=/a"], ["one=/learn/two", "two=/a"]):
+            with self.assertRaises(SystemExit, msg=bad):
+                build.away(bad, ["three"])
+
     def test_page(self):
         a = dict(title="T", meta='M "q"', path="/learn/one", h1="H", byline="By A B · Producer", author="A B", body="")
         page = build.render(a, datetime.date(2026, 12, 30), HOST, "<header></header>", "<footer></footer>")

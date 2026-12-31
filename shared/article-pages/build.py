@@ -2,7 +2,7 @@
 """Build article pages, and the Worker config that serves them, from <articles>/<slug>/final.md.
 
   python3 -B build.py --brand <site repo>/brand.json --articles <folder> --like /learn/<a live article> \\
-    --date YYYY-MM-DD --out <new folder> <slug> [<slug> ...]
+    --date YYYY-MM-DD --out <new folder> [--away <slug>=/learn/<other>] <slug> [<slug> ...]
 
 The header and footer are copied from the live article named in --like, so a build
 matches the site it joins. The host comes from brand.json only. Nothing here
@@ -183,6 +183,22 @@ def config(slugs, host):
     }
 
 
+def away(pairs, slugs):
+    """Lines for the Worker's _redirects file: a page taken off for now sends readers to another page (302)."""
+    out = {}
+    for pair in pairs:
+        slug, _, target = pair.partition("=")
+        if not re.fullmatch(r"[a-z0-9-]+", slug) or not re.fullmatch(r"/[a-z0-9/-]*", target):
+            die(f"--away wants <slug>=/path, not {pair}")
+        if slug in slugs or slug in out:
+            die(f"{slug} is named twice")
+        out[slug] = target
+    for slug, target in out.items():
+        if target.removeprefix("/learn/") in out:
+            die(f"{slug} points to a page that is away too")
+    return out
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--brand", required=True, type=pathlib.Path)
@@ -190,8 +206,12 @@ def main():
     p.add_argument("--like", required=True)
     p.add_argument("--date", required=True, type=datetime.date.fromisoformat)
     p.add_argument("--out", required=True, type=pathlib.Path)
-    p.add_argument("slugs", nargs="+")
+    p.add_argument("--away", action="append", default=[], metavar="SLUG=/PATH")
+    p.add_argument("slugs", nargs="*")
     a = p.parse_args()
+    gone = away(a.away, a.slugs)
+    if not a.slugs and not gone:
+        die("name an article or an --away page")
     host = json.loads(a.brand.read_text())["domain"]
     if a.out.exists():
         die(f"{a.out} exists, use a new folder")
@@ -201,7 +221,11 @@ def main():
     for slug, page in pages.items():
         (a.out / "assets" / "learn" / f"{slug}.html").write_text(page, encoding="utf-8")
         print(f"built /learn/{slug} ({len(page)} bytes)")
-    (a.out / "wrangler.json").write_text(json.dumps(config(a.slugs, host), indent=2) + "\n")
+    if gone:
+        rules = [f"/learn/{s}{end} {t} 302" for s, t in gone.items() for end in ("", "/", ".html")]
+        (a.out / "assets" / "_redirects").write_text("\n".join(rules) + "\n")
+        print("\n".join(f"away  /learn/{s} -> {t}" for s, t in gone.items()))
+    (a.out / "wrangler.json").write_text(json.dumps(config([*a.slugs, *gone], host), indent=2) + "\n")
 
 
 if __name__ == "__main__":
