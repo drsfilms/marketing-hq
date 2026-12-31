@@ -47,6 +47,10 @@
     "./video": {
       "types": "./video.d.ts",
       "default": "./video.js"
+    },
+    "./writing": {
+      "types": "./writing.d.ts",
+      "default": "./writing.js"
     }
   }
 }

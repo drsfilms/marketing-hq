@@ -2,6 +2,7 @@
 // Run: npm test
 import assert from "node:assert/strict";
 import { forgetHealth, timing } from "@app/client";
+import { WRITER } from "@app/client/writing";
 
 process.env.PGLITE_DIR = "memory";
 delete process.env.DATABASE_URL;
@@ -291,7 +292,7 @@ await migrate();
 
   // The model is down once.
   const max = mail("max", "Tell me more.");
-  model.answers.push("down", "down", "down");
+  model.answers.push(...WRITER.map(() => "down"));
   assert.equal((await check()).failed, 1);
   model.answers.push(reply("Here is more."));
   assert.equal((await check()).sent, 1);

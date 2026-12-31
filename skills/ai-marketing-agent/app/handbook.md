@@ -83,3 +83,8 @@ each run. Its `CLAUDE.md` is shown below at the start of every run.
 ## Writing style
 
 Simple, short sentences. Active voice. No filler, no praise, no emoji walls.
+
+For a text that other people will read (a post, an email, an article, an ad, a page):
+
+{{writing}}
+

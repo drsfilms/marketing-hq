@@ -1,6 +1,7 @@
 // @ts-nocheck
 // Research → N UGC scripts (prompts/scripts.md). Styles: story (85-105 words) and hook (35-60 words).
-import { ask, BEST, parseJson } from "@app/client";
+import { parseJson } from "@app/client";
+import { askCopy } from "@app/client/writing";
 import { prompt } from "./prompts";
 import { spoken } from "./media";
 
@@ -32,7 +33,7 @@ export async function writeScripts({ url, product, insights, n = 10, styles = "s
     let got = [], failure;
     for (let attempt = 0; attempt < 3 && !got.length; attempt++) {
       try {
-        got = scriptsFrom((await ask({ prompt: msg, model: BEST, maxTokens: 12000, budget })).text).slice(0, k);
+        got = scriptsFrom((await askCopy({ kind: "script", pick: (_, text) => scriptsFrom(text).map((s) => clean(s.script)), prompt: msg, maxTokens: 12000, budget })).text).slice(0, k);
       } catch (e) {
         if (e.fatal) throw e;
         failure = e;
@@ -44,7 +45,7 @@ export async function writeScripts({ url, product, insights, n = 10, styles = "s
       let text = clean(s.script || "");
       let words = (await spoken(text)).words;
       if (words > LIMITS[style][1]) {  // one shorten pass
-        const short = await ask({ model: BEST, budget, prompt: `Shorten this UGC ad script to at most ${LIMITS[style][1] - 5} words. Keep the hook, ` +
+        const short = await askCopy({ kind: "script", skip: ["dash"], budget, prompt: `Shorten this UGC ad script to at most ${LIMITS[style][1] - 5} words. Keep the hook, ` +
           `the brand name and the CTA. Periods, commas, question marks and apostrophes only. Reply with the script only.\n\n${text}` });
         if (clean(short.text)) text = clean(short.text);
         words = (await spoken(text)).words;

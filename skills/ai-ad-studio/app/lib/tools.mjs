@@ -2,6 +2,7 @@
 import { createHash } from "node:crypto";
 import { ask, BEST, Budget, runFirst } from "@app/client";
 import { download } from "@app/client/files";
+import { askCopy, WRITER } from "@app/client/writing";
 import { cutout, CUTOUT_USD, imageModels, imageUsd, makeImage as make } from "@app/client/images";
 
 export { Budget, CUTOUT_USD };
@@ -36,8 +37,8 @@ export async function cutSubject(options, { key, budget }) {
   return { cut, box: output.box, base };
 }
 
-/** A prompt in, JSON out. */
-export async function askJson(prompt, { model = PLANNER, maxTokens = 8000, budget }) {
-  const { data } = await ask({ prompt, model, maxTokens, json: true, budget });
+/** A prompt in, JSON out. `pick` names the texts in it that people will read: see client/writing.js. */
+export async function askJson(prompt, { pick, model = pick ? WRITER : PLANNER, maxTokens = 8000, budget }) {
+  const { data } = await (pick ? askCopy : ask)({ ...(pick && { kind: "ad", pick }), prompt, model, maxTokens, json: true, budget });
   return data;
 }

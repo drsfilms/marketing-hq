@@ -160,7 +160,7 @@ ok(pr.usd > 0.02 && pr.usd < 0.25 && pr.threads === 1, `research spending record
 {
   const corpus = readFileSync(stored(`projects/${p.id}/corpus.md`), "utf8");
   ok(corpus.includes("nobody picks up") && !corpus.includes("I am a bot") && corpus.includes("r/smallbusiness"), "the corpus has the comments, without bots");
-  ok(asked(/^llm/).every((c) => c.id === "llm anthropic/claude-sonnet-5.6" && !("temperature" in c.body)), "the writing model comes from the shared list, no temperature");
+  ok([...new Set(asked(/^llm/).map((c) => c.id))].join() === "llm anthropic/claude-sonnet-5.6,llm openai/gpt-6.2-sol" && asked(/^llm/).every((c) => !("temperature" in c.body)), "Claude reads the page, GPT writes the scripts, no temperature");
 }
 const scripts = await q("SELECT * FROM scripts WHERE project_id = $1 ORDER BY id", [p.id]);
 ok(scripts.length === 2 && !scripts[0].text.includes("“") && !scripts[0].text.includes("—"), "2 scripts written and cleaned");

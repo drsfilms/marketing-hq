@@ -27,6 +27,8 @@ Use one Zernio profile per project when several projects share one Zernio accoun
 
 ## 1. Write post.json
 
+The text: when the user gives none, write it with `python3 <repo>/shared/writing.py write --kind post` ([how](../../shared/WRITING.md); say the price first). A text of theirs stays as it is. `draft` checks both and does not save a text with a long dash or an open blank.
+
 ```json
 {
   "text": "The caption, hashtags included.",
