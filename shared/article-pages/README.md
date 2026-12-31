@@ -7,7 +7,7 @@ a folder with the pages and a `wrangler.json`. The Worker it describes has no co
 exact address of each article (`<host>/learn/<slug>`). No other page can change. `--help` has the full command.
 
 **`final.md`** has three parts split by `---`: a note for the team (never published), the head block (`# heading`,
-`**Title**`, `**Meta**`, `**Slug:**`), and the body, which starts with a `By <name> · ...` line.
+`**Title**`, `**Meta**`, `**Slug:**`), and the body, which starts with a `By <name>` line (a credit may follow after ` · `; a blog post has the name alone).
 
 **Going live.** Deploying is publishing: it needs the owner's yes for each article. From the build folder:
 

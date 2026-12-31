@@ -1,5 +1,7 @@
 import datetime
 import json
+import pathlib
+import tempfile
 import unittest
 
 import build
@@ -24,6 +26,20 @@ class BodyTests(unittest.TestCase):
 
 
 class PageTests(unittest.TestCase):
+    def read(self, byline):
+        with tempfile.TemporaryDirectory() as d:
+            p = pathlib.Path(d) / "one"
+            p.mkdir()
+            (p / "final.md").write_text(f"note\n\n---\n\n# H\n\n**Title:** T\n\n**Meta:** M\n\n**Slug:** /learn/one\n\n---\n\n{byline}\n\nText.\n")
+            return build.read_article(pathlib.Path(d), "one", HOST)
+
+    def test_byline(self):
+        self.assertEqual(self.read("By A B")["author"], "A B")
+        self.assertEqual(self.read("By A B · Producer of X")["author"], "A B")
+        for bad in ("Text without a byline.", "By the time the money came we had waited for two months and nobody had said a word."):
+            with self.assertRaises(SystemExit, msg=bad):
+                self.read(bad)
+
     def test_address_is_exact(self):
         cfg = build.config(["one", "two"], HOST)
         self.assertEqual([r["pattern"] for r in cfg["routes"]], ["example.com/learn/one*", "example.com/learn/two*"])

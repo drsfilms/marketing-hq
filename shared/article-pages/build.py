@@ -94,8 +94,8 @@ def read_article(folder, slug, host):
     if len(title) > 60 or len(meta) > 160:
         die(f"{slug}: title {len(title)} or meta {len(meta)} is too long")
     byline, _, rest = body.strip().partition("\n")
-    author = re.match(r"By (.+?) · ", byline)
-    if not author:
+    author = re.fullmatch(r"By ([^·]+?)(?: · .+)?", byline.strip())
+    if not author or len(author.group(1)) > 60:
         die(f"{slug}: the body must start with the byline")
     if chr(0x2014) in head + body:
         die(f"{slug}: em dash")
