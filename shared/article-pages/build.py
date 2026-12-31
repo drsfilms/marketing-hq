@@ -5,7 +5,8 @@
     --date YYYY-MM-DD --out <new folder> [--away <slug>=/learn/<other>] <slug> [<slug> ...]
 
 The header and footer are copied from the live article named in --like, so a build
-matches the site it joins. The host comes from brand.json only. Nothing here
+matches the site it joins. --like also takes a file: a page of the staged next
+release, for a build that goes out right after it. The host comes from brand.json only. Nothing here
 deploys. Markdown this builder does not know is an error, never a guess.
 """
 import argparse
@@ -103,9 +104,15 @@ def read_article(folder, slug, host):
 
 
 def chrome(host, like):
-    req = urllib.request.Request(f"https://{host}{like}", headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=30) as r:
-        page = r.read().decode("utf-8")
+    """The header and footer of a live page, or of a page in a staged copy of the next release."""
+    if pathlib.Path(like).is_file():
+        page = pathlib.Path(like).read_text(encoding="utf-8")
+        if "<brand>" in page or "&lt;brand&gt;" in page:
+            die(f"{like} is a source page, stage the site first")
+    else:
+        req = urllib.request.Request(f"https://{host}{like}", headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            page = r.read().decode("utf-8")
     header = re.findall(r'(?s)<header class="nav">.*?</header>', page)
     footer = re.findall(r"(?s)<footer>.*?</footer>", page)
     if len(header) != 1 or len(footer) != 1:

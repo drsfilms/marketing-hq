@@ -45,6 +45,15 @@ class PageTests(unittest.TestCase):
         self.assertEqual([r["pattern"] for r in cfg["routes"]], ["example.com/learn/one*", "example.com/learn/two*"])
         self.assertFalse(cfg["workers_dev"] or cfg["preview_urls"])
 
+    def test_header_and_footer_from_a_staged_page(self):
+        with tempfile.TemporaryDirectory() as d:
+            page = pathlib.Path(d) / "x.html"
+            page.write_text('<header class="nav">new</header><main>old</main><footer>f</footer>')
+            self.assertEqual(build.chrome(HOST, str(page)), ('<header class="nav">new</header>', "<footer>f</footer>"))
+            page.write_text('<header class="nav">&lt;brand&gt;</header><footer>f</footer>')
+            with self.assertRaises(SystemExit):
+                build.chrome(HOST, str(page))
+
     def test_away(self):
         self.assertEqual(build.away(["one=/learn/two"], ["three"]), {"one": "/learn/two"})
         for bad in (["one"], ["one=https://elsewhere.example"], ["one=/a", "one=/b"], ["three=/a"], ["one=/learn/two", "two=/a"]):
