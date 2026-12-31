@@ -1,4 +1,5 @@
-import { ask, BEST, parseJson, type Budget } from "@app/client";
+import { parseJson, type Budget } from "@app/client";
+import { askCopy } from "@app/client/writing";
 import { z } from "zod";
 
 // What to do with the newest message of a thread. The same prompt and the same checks serve the inbox check and the
@@ -129,14 +130,15 @@ export interface DecisionInput {
 }
 
 async function askOnce({ playbook, thread, leadEmail, budget }: DecisionInput): Promise<AgentDecision> {
-  const { data } = await ask({
+  const { data } = await askCopy({
+    kind: "email",
+    pick: (d) => [d.reply_body],
     system: `${SYSTEM_PREAMBLE}\n\n====================\nPLAYBOOK\n====================\n\n${playbook}`,
     prompt: `Here is the email thread (${leadEmail ?? "unknown email"}), oldest first. THEM is the person who replied. US is our side.
 
 ${formatThread(thread)}
 
 The latest message is from them. Decide the next action from the playbook.`,
-    model: BEST,
     json: true,
     budget,
   });

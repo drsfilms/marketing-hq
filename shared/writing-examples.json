@@ -1,0 +1,21 @@
+[
+  {"text": "We cut the budget \u2014 twice.", "finds": ["dash"]},
+  {"text": "Certainly! Here is a revised version.", "finds": ["chat", "chat"]},
+  {"text": "Hi [Your Name], see the plan.", "finds": ["blank"]},
+  {"text": "It's not a tool, it's a partner.", "finds": ["contrast"]},
+  {"text": "This isn't just a schedule. It's your whole shoot.", "finds": ["contrast"]},
+  {"text": "这不是软件，而是伙伴。", "finds": ["contrast"]},
+  {"text": "Here's the thing: actors wait.", "finds": ["announce"]},
+  {"text": "A seamless, cutting-edge platform to supercharge your team.", "finds": ["cliche", "cliche", "cliche"]},
+  {"text": "一站式平台，赋能每个剧组。", "finds": ["cliche", "cliche"]},
+  {"text": "I hope this email finds you well. Just checking in.", "finds": ["formula", "formula"]},
+  {"text": "No CAD, no measuring tape, no design degree.", "finds": ["triad"]},
+  {"text": "You print it. You sign it. You send it.", "finds": ["same-start"]},
+  {"text": "I print it. I sign it. I send it.", "finds": []},
+  {"text": "Unlock the door before the crew arrives.", "finds": ["cliche"]},
+  {"text": "The actor works Monday and Friday, so you pay for the three days between.\n\n- Monday: work\n- Tuesday: hold\n- Wednesday: hold", "finds": []},
+  {"text": "See [the guide](https://example.com/seamless) or https://example.com/seamless-tool.\n\n```\nseamless \u2014\n```", "finds": []},
+  {"text": "One two three four five. Then two three four five. We two three four five. They two three four five. Now two three four five. So two three four five. Here two three four five. But two three four five. And two three four five. Last two three four five.", "finds": ["even"]},
+  {"text": "She wrote \"this app is seamless, a real game changer\" on Monday.", "finds": []},
+  {"text": "He said \"wait \u2014 stop\" twice.", "finds": ["dash"]}
+]

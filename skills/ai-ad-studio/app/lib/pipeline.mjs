@@ -5,7 +5,7 @@
 // (lib/mask.mjs) + live text layers.
 import sharp from "sharp";
 import { randomUUID } from "node:crypto";
-import { AD_LIMIT, askJson, Budget, cutSubject, DEFAULT_MODEL, IMAGE_MODELS, makeImage, READER } from "./tools.mjs";
+import { AD_LIMIT, askJson, Budget, cutSubject, DEFAULT_MODEL, IMAGE_MODELS, makeImage, PLANNER, READER } from "./tools.mjs";
 import { q } from "./db.mjs";
 import * as store from "./storage.mjs";
 import { heroCutout, placed } from "./mask.mjs";
@@ -91,7 +91,7 @@ export async function runAd(ad, save, budget = new Budget(AD_LIMIT)) {
     await save({ stage: split ? "Reading the text in your ad" : "Planning copy and layout", ...spent() });
     const images = [];
     for (const key of refs) images.push({ type: "image_url", image_url: { url: await dataUrl(await read(key), split ? 1200 : 900) } });
-    plan = await askJson([{ type: "text", text: split ? READ_PROMPT : planPrompt(ad.prompt, ad.aspect) }, ...images], { ...(split && { model: READER }), budget });
+    plan = await askJson([{ type: "text", text: split ? READ_PROMPT : planPrompt(ad.prompt, ad.aspect) }, ...images], { ...(split ? { model: READER } : { model: PLANNER, pick: (d) => d.blocks.map((b) => b.items.map((i) => i.text)) }), budget });
     if (!plan || typeof plan !== "object") throw new Error("The plan of the ad could not be read");
     if (!Array.isArray(plan.blocks)) plan.blocks = [];
     if (!split && !plan.scene) throw new Error("The planner returned no scene prompt");
@@ -221,7 +221,7 @@ function hex(v, d) {
 export async function rewriteCopy(layer, brief) {
   const items = (layer.items || []).map((it) => it.text);
   const budget = new Budget(0.1);
-  const data = await askJson(`Rewrite the copy of one text layer in a paid-social static ad. Layer "${layer.name}" (${layer.kind}). Current lines:\n${JSON.stringify(items)}\nAd brief: ${brief || "(none)"}\nGive 4 alternatives that keep the same number of items, a similar length per item and the same style (case, [bracket] highlights, \\n line breaks inside an item). Make them punchier and more specific; vary the angle (benefit, outcome, objection, urgency). Return JSON only: {"options":[["item 1","item 2",...], ...]}`, { maxTokens: 4000, budget });
+  const data = await askJson(`Rewrite the copy of one text layer in a paid-social static ad. Layer "${layer.name}" (${layer.kind}). Current lines:\n${JSON.stringify(items)}\nAd brief: ${brief || "(none)"}\nGive 4 alternatives that keep the same number of items, a similar length per item and the same style (case, [bracket] highlights, \\n line breaks inside an item). Make them punchier and more specific; vary the angle (benefit, outcome, objection, urgency). Return JSON only: {"options":[["item 1","item 2",...], ...]}`, { pick: (d) => d.options, maxTokens: 4000, budget });
   const options = (data.options || []).filter((o) => Array.isArray(o) && o.length === items.length).map((o) => o.map(String));
   return { options, usd: budget.usd };
 }

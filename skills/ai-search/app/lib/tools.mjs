@@ -5,6 +5,7 @@
 // ctx = { brandId, jobId, budget }. `budget` is the shared client's Budget, in US dollars.
 import { createHash, randomUUID } from "node:crypto";
 import { ask, BEST, FAST, lookup } from "@app/client";
+import { askCopy } from "@app/client/writing";
 import { page, webSearch } from "@app/client/steps";
 import { pool, one } from "./db.mjs";
 
@@ -66,9 +67,10 @@ export const search = async (ctx, q, num = 10, ttlDays = 7) => (await find(ctx, 
 /** A page as text, run in a browser, or "" when it is empty. */
 export const readText = async (ctx, url, ttlDays = 7) => (await find(ctx, "page read", page(url), { ttlDays }))?.text || "";
 
-/** One model call → its text, or with `json` the value it answers. `best` takes the stronger models, for what people read or publish. */
-export async function write(ctx, what, prompt, { json = false, best = false, maxTokens = 4000 } = {}) {
-  const r = await paid(ctx, what, () => ask({ prompt, json, model: best ? BEST : FAST, maxTokens, budget: ctx.budget }));
+/** One model call → its text, or with `json` the value it answers. `best` takes the stronger models. `kind` is for text
+ * that is published or sent, see client/writing.js; with `json`, `pick` names the texts. */
+export async function write(ctx, what, prompt, { json = false, best = false, kind, pick, maxTokens = 4000 } = {}) {
+  const r = await paid(ctx, what, () => (kind ? askCopy({ kind, pick, prompt, json, maxTokens, budget: ctx.budget }) : ask({ prompt, json, model: best ? BEST : FAST, maxTokens, budget: ctx.budget })));
   return json ? r.data : r.text.trim();
 }
 /** A model asked as itself → { text, model }. */

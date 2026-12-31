@@ -1,4 +1,5 @@
-import { ask, BEST, type Budget } from "@app/client";
+import { ask, type Budget } from "@app/client";
+import { askCopy, READER } from "@app/client/writing";
 import { z } from "zod";
 import { stripLinks } from "./markdown";
 import { loadPlaybooks, type Playbooks } from "./playbooks";
@@ -13,6 +14,8 @@ import type { GeneratedArticle } from "./types";
 //   2. draft      outline + research -> the whole article
 //   3. edit       draft -> tighter copy
 //   4. factcheck  edited article against the research -> a list of replacements for claims it does not support
+//
+// GPT writes and a model of another family checks the facts. The shared writing rules (shared/writing.json) come with askCopy.
 //
 // What each step is told comes from the playbooks, which people edit. The house rules below are not in them on purpose:
 // models reliably forget them when they live in editable text, and the code enforces what it can (dashes, links).
@@ -108,9 +111,9 @@ Audience (never deviate from this): ${client.audience}
 Language: ${languageName(market.language)}. Everything a reader sees is in this language.
 
 ${HOUSE_RULES}`;
-  const write = (prompt: string, json = false) => ask({ system, prompt, model: BEST, maxTokens: MAX_TOKENS, json, budget });
+  const write = (prompt: string) => askCopy({ kind: "article", skip: ["dash"], system, prompt, maxTokens: MAX_TOKENS, budget });
 
-  const outline = check(outlineSchema, (await write(`Plan an original blog article for the keyword "${keyword}".
+  const outline = check(outlineSchema, (await askCopy({ kind: "article", skip: ["dash"], system, maxTokens: MAX_TOKENS, budget, json: true, pick: (d) => [d.title, d.meta_description, d.excerpt], prompt: `Plan an original blog article for the keyword "${keyword}".
 
 ${research}
 
@@ -119,7 +122,7 @@ ${playbooks.outline}
 
 Return only JSON with exactly these keys: title, meta_description, excerpt, sections.
 - title includes the keyword naturally; meta_description at most 160 characters; excerpt 1-2 sentences (40-300 characters).
-- sections: array of { "heading": string, "points": string[] }. Headings are H2s, points are the specific claims the section must make.`, true)).data, "outline");
+- sections: array of { "heading": string, "points": string[] }. Headings are H2s, points are the specific claims the section must make.` })).data, "outline");
   await emit("outline", `"${outline.title}", ${outline.sections.length} sections`);
 
   const cta = settings.content.ctaUrl ? `\n- End with one short sentence that leads to "${content.ctaText}". Do not write a link: it is added below the article.` : "";
@@ -151,7 +154,7 @@ Return only the edited article in Markdown: no title, no commentary.`)).text);
   if (edited.length < MIN_BODY_CHARS) throw new Error("The edit step gave no usable article. Start it again.");
   await emit("edit", `${edited.length} characters`);
 
-  const factcheck = async (article: string, again = ""): Promise<Correction[]> => check(correctionsSchema, (await write(`Fact-check this article and its metadata against the research material. Do not rewrite it: list the replacements that the stage instructions call for.
+  const factcheck = async (article: string, again = ""): Promise<Correction[]> => check(correctionsSchema, (await ask({ system, model: READER, maxTokens: MAX_TOKENS, budget, json: true, prompt: `Fact-check this article and its metadata against the research material. Do not rewrite it: list the replacements that the stage instructions call for.
 
 ## Metadata
 ${JSON.stringify({ title: outline.title, meta_description: outline.meta_description, excerpt: outline.excerpt })}
@@ -167,7 +170,7 @@ ${again}
 Return only JSON: {"corrections":[{"quote":"...","replacement":"...","reason":"..."}]}
 - quote: the exact text to replace, copied character for character from the article or the metadata, one sentence or less, within one line.
 - replacement: what stands there instead; an empty string deletes it.
-- An empty list when every claim holds.`, true)).data, "fact-check").corrections;
+- An empty list when every claim holds.` })).data, "fact-check").corrections;
 
   const meta = { title: outline.title, meta_description: outline.meta_description, excerpt: outline.excerpt };
   const correct = (body: string, corrections: Correction[]) => {

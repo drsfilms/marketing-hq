@@ -20,6 +20,7 @@ Every web app in this repository runs the same way on Cloudflare:
 | `client/files.js` | files an app keeps: R2 on Cloudflare, a folder elsewhere; `share()` makes a link for outside tools |
 | `client/sandbox.js` | short-lived second containers for coding agents and video renders, and `relay()` for the agents' own model calls |
 | `client/images.js` | make, edit and cut out images: Venice credits first, then Monid, each model with a backup |
+| `client/writing.js` | text that people will read: GPT first, the shared writing rules, and a check. The rules are in `../writing.json` |
 | `client/video.js` | make video clips the same way, and let a photo speak a recording |
 | `../models.json` | which image model each step uses, and the order of the providers. Shared with the Python skills |
 | `worker/` | the Worker and the container's life. Copied into `<app>/.cloudflare` when it is needed |
@@ -108,6 +109,10 @@ const { output: email } = await runFirst([
   model, and `film(talkingPhoto({ image, audio, seconds }))` lets a photo speak a recording, word for word. The files go
   in as https links (`share()`). A clip takes minutes: give a `key`, so that a restarted job waits for the clip that is
   already being made. No clip was made with it in a paid run yet.
+- `@app/client/writing`: `askCopy({ kind: "email", prompt, json: true, pick: (d) => [d.subject, d.body] })` is `ask()` for text
+  that people will read. GPT writes, the shared rules go in with the prompt, and when the check finds a stock phrase the
+  answer is asked for once more, so leave room for two calls in the budget. `check(text)` and `rules(kind)` are free. To let
+  another model family check the facts, `ask()` with `READER`. See [`../WRITING.md`](../WRITING.md).
 - Look in `steps.js` before mapping an endpoint yourself. Every route of a step answers in the same shape.
 - `@app/client/seo` and `@app/client/steps` give the routes of a lookup; pass them to `runFirst()` or `lookup()`. A market is
   `{ country: "us", language: "en" }` everywhere. `askAssistant("chatgpt", question, market)` asks the assistant with web

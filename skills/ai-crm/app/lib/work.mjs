@@ -79,7 +79,7 @@ export const JOBS = {
     await tryEnrich(p.id, run_id);
     const fresh = await db.byId("people", p.id), co2 = co && (await db.byId("companies", co.id));
     const first = await db.one(`SELECT * FROM activities WHERE person_id = ? AND kind IN ('email','form') AND direction = 'in' ORDER BY at DESC LIMIT 1`, p.id);
-    const { data, usd } = await chatJson({ model: BEST, tag: "lead_response", system: `${voice(s, rules)}
+    const { data, usd } = await chatJson({ kind: "email", pick: (d) => [d.subject, d.body], tag: "lead_response", system: `${voice(s, rules)}
 Score how well this lead fits what we sell (0-100) with 2-3 short reasons, then write the first reply to their message.
 ${pb ? `Who buys from us: ${clip(JSON.stringify(pb.body), 900)}` : "We have no win history yet: judge fit from what we sell."}
 JSON: {"fit":0,"reasons":[""],"subject":"","body":"","skip":false,"skip_reason":""}. Set skip true when this is not a sales lead (a vendor pitch, a job seeker, spam).`,
@@ -107,7 +107,7 @@ Their message (${first ? day(first.at) : ""}): "${first?.subject || ""}"\n${clip
     const last = await db.one(`SELECT * FROM activities WHERE company_id = ? AND kind = 'email' ORDER BY at DESC LIMIT 1`, co.id);
     const to = await db.one(`SELECT p.* FROM people p WHERE p.company_id = ? AND NOT p.gone AND NOT p.is_private ORDER BY (p.role = 'champion') DESC, (p.role = 'decision_maker') DESC, p.last_activity_at DESC NULLS LAST LIMIT 1`, co.id);
     if (!to) return { skipped: "no one to write to" };
-    const { data, usd } = await chatJson({ model: BEST, tag: "rescue", system: `${voice(s, rules)}
+    const { data, usd } = await chatJson({ kind: "email", pick: (d) => [d.subject, d.body], tag: "rescue", system: `${voice(s, rules)}
 Write the one email that moves this deal now. If we owe them something, the email delivers it or says exactly when. If they went quiet, give them an easy next step (two time options, or one clear question). Do not say "just checking in".
 JSON: {"subject":"","body":"","reason":"one line: why this email, now","needs_person":"" }. needs_person = a thing only a person can supply (a price, a file); leave "" when none; mark the place in the body with [BRACKETS].`,
       prompt: `Deal: ${d.name} · stage reason: ${d.why || "?"} · next step on file: ${d.next_step || "none"} · amount ${d.amount || "unknown"}

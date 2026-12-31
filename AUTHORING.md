@@ -12,6 +12,8 @@ shared/
   monid.py            the client for Monid, for every Python skill
   media.py            images and video: Venice first, then Monid
   models.json         which model each step uses, and the order of the providers
+  writing.py          texts that people read: GPT writes, Claude checks the facts, a script finds stock phrases
+  writing.json        the writing rules and the phrases, for Python and the web apps
   zernio.py           posting to social accounts
   web/                the base of the web apps, with its own README.md
 .claude-plugin/       plugin and marketplace manifest for Claude Code
@@ -37,6 +39,7 @@ description: When the user wants to … Also use for "…". For …, see other-s
 ## Rules
 
 - **One client.** Python skills call outside tools through `shared/monid.py` and make images and video through `shared/media.py`. Web apps use `shared/web/client`. Do not add a second client or a vendor's own SDK for something these can do.
+- **One way to write.** A skill that makes text for people uses `shared/writing.py`, a web app `askCopy()`. Do not write a second list of banned words in a skill. See [`shared/WRITING.md`](shared/WRITING.md).
 - **Read the schema first.** Run `monid.py discover` and `monid.py inspect` before you use an endpoint. Both are free. Do not guess parameters or prices.
 - **Price first.** A paid step has a dollar limit, and the skill tells the agent to say the price and wait for a yes. The same goes for sending email, posting, changing ads and deploying.
 - **A backup for every step.** When one endpoint is down, the next one takes over, inside the same dollar limit.

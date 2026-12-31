@@ -353,7 +353,7 @@ ${b.name} (${b.domain}): ${b.about}
 Facts: ${String(b.facts || "").slice(0, 1500)}
 Page: ${o.title || o.url}${author ? ` by ${author}` : ""}
 ${ask}
-Plain words. No "I hope this finds you well".`);
+Plain words. No "I hope this finds you well".`, { kind: o.kind === "thread" ? "post" : "email" });
   return one(`UPDATE outreach SET author=$3, author_url=$4, email=$5, email_status=$6, draft=$7, email_verified = CASE WHEN $6 <> '' AND $5 <> '' THEN $5 ELSE email_verified END, status=CASE WHEN status='new' THEN 'drafted' ELSE status END, updated_at=now() WHERE id=$1 AND brand_id=$2 RETURNING *`,
     [o.id, b.id, author.slice(0, 120), String(j.author_url || "").slice(0, 300), email || "", status || "", d]);
 }
