@@ -4,7 +4,7 @@ Every text that a person outside the work will read goes this way: a post, an ar
 
 1. **Facts first.** Put what is true in a file: numbers, names, dates, what happened, the person's own words. No facts, no text.
 2. **GPT writes** from those facts with the shared rules.
-3. **Claude reads.** A model that did not write the text compares it with the facts and the rules. GPT fixes what it found, and it is read once more.
+3. **Claude reads.** A model that did not write the text compares it with the facts and the rules. GPT fixes what it found, twice at most, and the best version is kept. What is still open is printed.
 4. **The machine check** looks for what a script can see: long dashes, blanks nobody filled in, stock phrases, "it's not X, it's Y".
 5. **The person who signs says yes.** Nothing here publishes.
 

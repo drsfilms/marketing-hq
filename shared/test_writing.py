@@ -106,9 +106,10 @@ class Write(unittest.TestCase):
 
     def test_what_is_left_is_told(self):
         point = answer('{"points": [{"quote": "6", "wrong": "it is 5"}]}')
-        self.answers = [answer("6 dollars \u2014 cheap."), point, answer("6 dollars \u2014 cheap."), point]
+        self.answers = [answer("6 dollars \u2014 cheap."), point, answer("6 dollars, cheap."), point, answer("6 dollars \u2014 cheap."), point]
         r = self.go()
-        self.assertEqual(([f["id"] for f in r["found"]], len(r["points"]), len(self.sent)), (["dash"], 1, 4))
+        self.assertEqual(([f["id"] for f in r["found"]], len(r["points"]), len(self.sent)), ([], 1, 6))
+        self.assertEqual(r["text"], "6 dollars, cheap.")  # the best version, not the last one
 
     def test_next_model_and_reader_of_another_family(self):
         self.answers = [media.Skip("HTTP 500"), answer("", end="length"), answer("Ok."), answer('{"points": []}')]
