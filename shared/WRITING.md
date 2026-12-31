@@ -33,11 +33,15 @@ Kinds: `post`, `article`, `page`, `email`, `ad`, `script`.
 
 What stands in quotation marks belongs to whoever said it: stock phrases in it are left alone, and only `MUST FIX` looks inside. After `write`, a quote of four words or more that is not in the material word for word is reported.
 
-A clean check is not a good text. Read it aloud before you show it.
+A clean check is not a good text. Read it aloud before you show it: what the person who signs would not say, goes.
+
+## A draft the person wrote themselves
+
+Run `check` first. When it finds nothing and nothing is missing, show the draft exactly as it was typed and say that the check was clean. "Not one word changed" is a good result. Otherwise start from their sentences: cut, reorder, add the missing request (`--own`), and never say their point more elegantly. Show the final text with at most three lines on what was cut and why. Showing a text is not a yes to send it.
 
 ## Rules of one project
 
-Put a `marketing-writing.json` in the project's folder. It adds to [`writing.json`](writing.json):
+Put a `marketing-writing.json` in the project's folder, and work there or add `--project <folder>`. What is personal belongs in that file, not in this repository. It adds to [`writing.json`](writing.json):
 
 ```json
 {
@@ -48,6 +52,8 @@ Put a `marketing-writing.json` in the project's folder. It adds to [`writing.jso
   "writer": ["gpt-6.2-sol", "claude-sonnet-5.6"]
 }
 ```
+
+`"strict": true` turns every `fix` into `MUST FIX`: for texts under a person's own name, where one stock phrase is one too many.
 
 `match` is a regular expression that Python and JavaScript both read; upper and lower case are the same. `allow` lists phrases the check lets through. When a project has its own cards, samples or check, those win, and this is the floor under them.
 

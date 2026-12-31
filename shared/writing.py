@@ -60,7 +60,7 @@ def load(work_dir="."):
 
 def merge(cfg, mine, name="marketing-writing.json"):
     """rules, find and allow are added to the shared ones; a kind gets more lines; writer, reader and models replace."""
-    extra = set(mine) - {"about", "writer", "reader", "models", "rules", "kinds", "find", "allow"}
+    extra = set(mine) - {"about", "writer", "reader", "models", "rules", "kinds", "find", "allow", "strict"}
     if extra:
         raise WritingError(f"{name}: unknown field {', '.join(sorted(extra))}")
     for k in ("rules", "find", "allow"):
@@ -68,6 +68,7 @@ def merge(cfg, mine, name="marketing-writing.json"):
     for k, lines in mine.get("kinds", {}).items():
         cfg["kinds"][k] = cfg["kinds"].get(k, []) + lines
     cfg["models"].update(mine.get("models", {}))
+    cfg["strict"] = mine.get("strict", False)
     for k in ("writer", "reader"):
         cfg[k] = mine.get(k, cfg[k])
         bad = [m for m in cfg[k] if m not in cfg["models"]]
@@ -120,13 +121,14 @@ def _words(text):
 def check(text, cfg):
     """[{id, level, why, line, quote}], the serious ones first. The same rules as client/writing.js: keep them alike."""
     text, found = _prose(text), []
+    level = lambda rule: "block" if cfg.get("strict") and rule["level"] == "fix" else rule["level"]
     own = _own(text)
     allow = {a.lower() for a in cfg["allow"]}
     for rule in cfg["find"]:
         for m in re.finditer(rule["match"], text if rule["level"] == "block" else own, re.I | re.M | re.A):
             quote = " ".join(m.group(0).split())
             if quote.lower() not in allow:
-                found.append({"id": rule["id"], "level": rule["level"], "why": rule["why"],
+                found.append({"id": rule["id"], "level": level(rule), "why": rule["why"],
                               "line": text.count("\n", 0, m.start()) + 1, "quote": quote})
     lengths, run, last = [], 0, None
     for n, line in enumerate(text.split("\n"), 1):
@@ -326,9 +328,11 @@ def main(argv=None):
     for o in ("--facts", "--draft", "--voice", "--ask", "--out"):
         p.add_argument(o)
     p.add_argument("--max-cost", type=float); p.add_argument("--no-reader", action="store_true"); p.add_argument("--own", action="store_true"); p.add_argument("--dry-run", action="store_true")
+    for p in sub.choices.values():
+        p.add_argument("--project", default=".", help="the folder whose marketing-writing.json counts; else the current one")
     a = ap.parse_args(argv)
     try:
-        cfg = load()
+        cfg = load(a.project)
         if a.cmd == "rules":
             print(rules(a.kind, cfg))
         elif a.cmd == "check":

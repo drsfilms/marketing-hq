@@ -29,7 +29,7 @@ export function check(text) {
   for (const { id, level, why, match } of config.find) {
     for (const m of (level === "block" ? text : outside).matchAll(new RegExp(match, "gim"))) {
       const quote = m[0].trim().replace(/\s+/g, " ");
-      if (!allow.has(quote.toLowerCase())) found.push({ id, level, why, line: text.slice(0, m.index).split("\n").length, quote });
+      if (!allow.has(quote.toLowerCase())) found.push({ id, level: config.strict && level === "fix" ? "block" : level, why, line: text.slice(0, m.index).split("\n").length, quote });
     }
   }
   const lengths = [];

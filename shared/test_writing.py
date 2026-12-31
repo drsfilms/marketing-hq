@@ -24,6 +24,11 @@ class Check(unittest.TestCase):
         found = writing.check("A seamless day.\nNo.\nWe wait \u2014 again.", writing.load(HERE))
         self.assertEqual([(f["level"], f["line"]) for f in found], [("block", 3), ("fix", 1)])
 
+    def test_strict(self):
+        cfg = writing.load(tempfile.gettempdir())
+        writing.merge(cfg, {"strict": True})
+        self.assertEqual([f["level"] for f in writing.check('A seamless day. He said "seamless".', cfg)], ["block"])
+
     def test_misquoted(self):
         facts = 'She wrote: “i dont wait for nobody on set”.'
         self.assertEqual(writing.misquoted('He said "I dont wait for nobody on set."', facts), [])

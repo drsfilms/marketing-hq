@@ -43,10 +43,11 @@ function nearest(name, from) {
 export function writing(from = process.cwd()) {
   const all = JSON.parse(readFileSync(join(HERE, "../writing.json"), "utf8"));
   const [file, own = {}] = nearest("marketing-writing.json", from);
-  const wrong = Object.keys(own).filter((k) => !["about", "writer", "reader", "models", "rules", "kinds", "find", "allow"].includes(k)).map((k) => `unknown field ${k}`);
+  const wrong = Object.keys(own).filter((k) => !["about", "writer", "reader", "models", "rules", "kinds", "find", "allow", "strict"].includes(k)).map((k) => `unknown field ${k}`);
   for (const k of ["rules", "find", "allow"]) all[k] = [...(all[k] || []), ...(own[k] || [])];
   for (const [kind, lines] of Object.entries(own.kinds || {})) all.kinds[kind] = [...(all.kinds[kind] || []), ...lines];
   Object.assign(all.models, own.models);
+  if (own.strict) all.strict = true;
   for (const k of ["writer", "reader"]) {
     all[k] = own[k] || all[k];
     wrong.push(...all[k].filter((m) => !all.models[m]).map((m) => `unknown ${k} ${m}`));

@@ -17,5 +17,11 @@
   {"text": "See [the guide](https://example.com/seamless) or https://example.com/seamless-tool.\n\n```\nseamless \u2014\n```", "finds": []},
   {"text": "One two three four five. Then two three four five. We two three four five. They two three four five. Now two three four five. So two three four five. Here two three four five. But two three four five. And two three four five. Last two three four five.", "finds": ["even"]},
   {"text": "She wrote \"this app is seamless, a real game changer\" on Monday.", "finds": []},
-  {"text": "He said \"wait \u2014 stop\" twice.", "finds": ["dash"]}
+  {"text": "He said \"wait \u2014 stop\" twice.", "finds": ["dash"]},
+  {"text": "I'm not a salesman, I'm a director.", "finds": ["contrast"]},
+  {"text": "So, directly: we need the hall on Friday. Two things that would help are below.", "finds": ["announce", "announce"]},
+  {"text": "A robust and powerful tool, built at scale.", "finds": ["cliche", "cliche", "cliche"]},
+  {"text": "Let me know if you need anything.", "finds": ["formula"]},
+  {"text": "Let me know if Thursday works.", "finds": []},
+  {"text": "I'm not on set on Monday, call my AD.", "finds": []}
 ]
