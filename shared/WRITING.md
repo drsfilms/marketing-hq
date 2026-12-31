@@ -71,6 +71,8 @@ For a `blog`, let the check stop the author's name, and the credit lines under q
 
 The check cannot see whether a text tells a story or reads like a record. Whoever reads the draft answers that, with the sentence that proves it.
 
+Nor can it see whether a colleague could tell who a `blog` is about. Before it goes out, somebody who has read only the post and the byline tries to name the person, company, project and deal. One right guess, or one detail that narrows it down, and the post is told again as the common case.
+
 `match` is a regular expression that Python and JavaScript both read; upper and lower case are the same. `allow` lists phrases the check lets through. When a project has its own cards, samples or check, those win, and this is the floor under them.
 
 ## In the web apps

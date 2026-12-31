@@ -59,7 +59,7 @@ class Blog(unittest.TestCase):
     def test_blog(self):
         cfg = writing.load(HERE)
         text = writing.rules("blog", cfg)
-        for part in ("not a record", "Never name the author", "open inside the situation", "from the facts alone", "not a log of actions"):
+        for part in ("not a record", "Never name the author", "open inside the situation", "Nothing is made up", "Nobody may be recognised", "not a log of actions"):
             self.assertIn(part, text)
         self.assertNotIn("Never name the author", writing.rules("article", cfg))
         writing.merge(cfg, {"find": [{"id": "author-name", "level": "block", "why": "not named", "match": "\\bjane doe\\b"}]})
