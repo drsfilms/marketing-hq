@@ -56,7 +56,7 @@ export function check(text) {
  * `ask` for text that people will read: the rules go into the system text, the writer is GPT, and the answer is checked.
  * When something must be fixed it is asked for once more, and the better of the two answers comes back.
  *
- * kind    "post", "article", "page", "email", "ad" or "script"
+ * kind    "post", "article", "blog", "page", "email", "ad" or "script"
  * pick    (data, text) => the texts in the answer that people will read, as a list. Without it, all of the answer
  *         (every string in it, when it is JSON)
  * skip    ids of findings the caller mends by itself, such as "dash", so that no second call is paid for them

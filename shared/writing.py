@@ -30,7 +30,7 @@ import argparse, functools, json, os, re, shutil, statistics, subprocess, sys, t
 import media, monid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-OUT_TOKENS = {"article": 16000, "page": 10000}  # what a model may write, thinking included. Others: 6000
+OUT_TOKENS = {"article": 16000, "blog": 16000, "page": 10000}  # what a model may write, thinking included. Others: 6000
 READ_TOKENS = 5000
 FIXES = 2
 LEVELS = ("block", "fix", "look")

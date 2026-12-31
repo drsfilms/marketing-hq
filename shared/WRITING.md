@@ -17,7 +17,7 @@ python3 shared/writing.py check post.md                                         
 python3 shared/writing.py rules --kind post                                     # free: the rules, for another writer such as Codex
 ```
 
-Kinds: `post`, `article`, `page`, `email`, `ad`, `script`.
+Kinds: `post`, `article` (how to do something), `blog` (a personal experience, told as a story), `page`, `email`, `ad`, `script`.
 
 **Your own GPT first.** On a computer where the Codex program is signed in with ChatGPT, `write` uses that subscription and pays nothing. This costs nothing at all, and the agent that started it, a Claude, does step 3 itself:
 
@@ -62,6 +62,14 @@ Put a `marketing-writing.json` in the project's folder, and work there or add `-
 ```
 
 `"strict": true` turns every `fix` into `MUST FIX`: for texts under a person's own name, where one stock phrase is one too many.
+
+For a `blog`, let the check stop the author's name, and the credit lines under quotes, too. The name goes into the project's own file, never into this repository:
+
+```json
+{"strict": true, "find": [{"id": "author-name", "level": "block", "why": "the author is not named in the text", "match": "\\bjane doe\\b"}]}
+```
+
+The check cannot see whether a text tells a story or reads like a record. Whoever reads the draft answers that, with the sentence that proves it.
 
 `match` is a regular expression that Python and JavaScript both read; upper and lower case are the same. `allow` lists phrases the check lets through. When a project has its own cards, samples or check, those win, and this is the floor under them.
 

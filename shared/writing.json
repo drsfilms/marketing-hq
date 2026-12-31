@@ -29,6 +29,17 @@
   "kinds": {
     "post": ["A social post: the first line is the reason to read on. One idea."],
     "article": ["Take one situation the reader is in and carry it through: what to do, in which order, and why.", "A heading is what the reader would ask, or the plain answer.", "As long as the material lasts, and no longer."],
+    "blog": [
+      "A personal blog post, the kind a person in the trade publishes on Substack and colleagues forward. One person shares an experience in the first person. It is not a record, a report, a case study or a résumé.",
+      "Four things, all of them: one true situation, one opinion that somebody could disagree with, one turn that the reader does not see coming, and one thing the reader can use today.",
+      "This replaces the rule to start with the point: open inside the situation, without an introduction. Hold the answer back until the reader wants it. Each part follows from the one before it.",
+      "Tell the situation and what it taught, not a log of actions: no \"I wrote, then I asked, then I sent\", no row of dates, no quotes from the author's own mail or chats.",
+      "Never name the author and never introduce them: no title, company, credits or years of experience. What the author does for a living shows in the story.",
+      "The advice stands where the story needs it, tied to something that happened. Numbers and contract terms go into the sentence they belong to, in plain words. Public sources are few and linked in the running text.",
+      "The story comes from the facts alone: a scene, feeling, motive, line of dialogue or ending that is not in them is not written. Use only the facts this story needs, most of the material may stay out.",
+      "Say one thing that the author misjudged or does not know, when the facts have it. Thank people by name, call the ones you criticise by their role.",
+      "Few headings or none, and no heading that is a question. No checklist, no numbered steps, no summary, no slogan, no call to action. Stop when the story stops."
+    ],
     "page": ["Text on a website: a stranger must know after the first two lines what this is, for whom, and what to do next.", "Promise only what works today."],
     "email": ["One person writes to one person. The first sentence is about their situation, and there is one request.", "No \"I hope this finds you well\", no \"just checking in\"."],
     "ad": ["One claim, and it is true. Name the reader's problem in the words they use."],

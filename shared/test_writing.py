@@ -55,6 +55,17 @@ class Check(unittest.TestCase):
                     writing.load(d)
 
 
+class Blog(unittest.TestCase):
+    def test_blog(self):
+        cfg = writing.load(HERE)
+        text = writing.rules("blog", cfg)
+        for part in ("not a record", "Never name the author", "open inside the situation", "from the facts alone", "not a log of actions"):
+            self.assertIn(part, text)
+        self.assertNotIn("Never name the author", writing.rules("article", cfg))
+        writing.merge(cfg, {"find": [{"id": "author-name", "level": "block", "why": "not named", "match": "\\bjane doe\\b"}]})
+        self.assertEqual([f["id"] for f in writing.check("Jane Doe lost the file.", cfg)], ["author-name"])
+
+
 class Write(unittest.TestCase):
     def setUp(self):
         self.cfg, self.sent = writing.load(HERE), []
