@@ -12,6 +12,7 @@ For each site in `SITES` it stores one JSON snapshot as `<site>/latest.json` and
 | `totals` | clicks, impressions, CTR and average position for `28d`, `prev28d` and `90d` |
 | `days` | the 28 days one by one |
 | `queries`, `pages` | the top 100 queries and top 200 pages of the 28 days |
+| `generativeAi` | the same 28 days for Google's AI answers in web search only (AI Overviews, AI Mode): clicks and impressions, by day and by page. These are also part of `totals`. Google gives no position and no queries here. No rows means nothing was shown and is kept as 0; `null` means Google refused the question, see `errors`. Data starts on 2026-05-18 ([Google's note](https://developers.google.com/search/blog/2026/12/search-console-api-ai-platforms)) |
 | `sitemaps` | each sitemap the site has in Search Console: last download, errors, warnings, pages submitted |
 | `index` | for each page the sitemaps list (200 at most): Google's verdict, coverage state and last crawl |
 | `errors` | the parts Google refused, if any; the other parts are still there |

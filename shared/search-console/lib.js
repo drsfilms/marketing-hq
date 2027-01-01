@@ -62,8 +62,8 @@ export function sitemapEntries(xml) {
 const row = (r, key) => ({ ...(key && { [key]: r.keys?.[0] }), clicks: r.clicks || 0, impressions: r.impressions || 0, position: round(r.position) });
 
 /**
- * One snapshot of a Search Console site: totals, days, top queries and pages, sitemaps, and whether each sitemap page is
- * in Google's index. A part Google refuses is named in `errors`; the other parts are still returned.
+ * One snapshot of a Search Console site: totals, days, top queries and pages, what Google's AI answers showed, sitemaps,
+ * and whether each sitemap page is in Google's index. A part Google refuses is named in `errors`; the other parts are still returned.
  */
 export async function snapshot(site, rawCredentials, { fetch: doFetch = fetch, now = new Date(), maxPages = 200 } = {}) {
   const key = await signIn(doFetch, readCredentials(rawCredentials));
@@ -71,8 +71,8 @@ export async function snapshot(site, rawCredentials, { fetch: doFetch = fetch, n
   const base = `${API}/webmasters/v3/sites/${encodeURIComponent(site)}`;
   const get = (url) => call(doFetch, url, { headers }, "Search Console");
   const post = (url, body) => call(doFetch, url, { method: "POST", headers, body: JSON.stringify(body) }, "Search Console");
-  const query = async (range, dimensions = [], rowLimit = 1000) =>
-    (await post(`${base}/searchAnalytics/query`, { startDate: range.start, endDate: range.end, dimensions, rowLimit, type: "web" })).rows || [];
+  const query = async (range, dimensions = [], rowLimit = 1000, more = {}) =>
+    (await post(`${base}/searchAnalytics/query`, { startDate: range.start, endDate: range.end, dimensions, rowLimit, type: "web", ...more })).rows || [];
 
   const errors = [];
   const part = async (name, fn, empty) => { try { return await fn(); } catch (e) { errors.push(`${name}: ${e.message}`); return empty; } };
@@ -89,7 +89,13 @@ export async function snapshot(site, rawCredentials, { fetch: doFetch = fetch, n
     const [t] = await part(`totals ${name}`, () => query(range), []);
     totals[name] = { ...range, clicks: t?.clicks || 0, impressions: t?.impressions || 0, ctr: round(t?.ctr, 4) ?? 0, position: round(t?.position) };
   }
-  const [days, queries, pages, sitemaps] = await Promise.all([
+  // AI Overviews and AI Mode on their own (they are also inside the numbers above). Google gives no position and no queries
+  // here, and no rows at all when nothing was shown: that is a zero. A refusal is not, so it leaves null and an error.
+  const ai = async (dimension, rowLimit) => (await query(ranges["28d"], [dimension], rowLimit, { scope: "generativeAi" }))
+    .map((r) => ({ [dimension]: r.keys[0], clicks: r.clicks || 0, impressions: r.impressions || 0 }));
+  const [aiDays, aiPages, days, queries, pages, sitemaps] = await Promise.all([
+    part("generative AI days", async () => (await ai("date")).sort((a, b) => (a.date < b.date ? -1 : 1)), null),
+    part("generative AI pages", () => ai("page", 200), null),
     part("days", async () => (await query(ranges["28d"], ["date"])).map((r) => row(r, "date")).sort((a, b) => (a.date < b.date ? -1 : 1)), []),
     part("queries", async () => (await query(ranges["28d"], ["query"], 100)).map((r) => row(r, "query")), []),
     part("pages", async () => (await query(ranges["28d"], ["page"], 200)).map((r) => row(r, "page")), []),
@@ -98,6 +104,9 @@ export async function snapshot(site, rawCredentials, { fetch: doFetch = fetch, n
       submitted: (s.contents || []).reduce((n, c) => n + Number(c.submitted || 0), 0),
     })), []),
   ]);
+
+  const sum = (field) => aiDays && aiDays.reduce((n, d) => n + d[field], 0);
+  const generativeAi = { ...ranges["28d"], clicks: sum("clicks"), impressions: sum("impressions"), days: aiDays, pages: aiPages };
 
   // Which pages to ask about: the ones the site's own sitemaps list.
   const listed = await part("sitemap files", async () => {
@@ -125,7 +134,7 @@ export async function snapshot(site, rawCredentials, { fetch: doFetch = fetch, n
   const index = inspected.filter(Boolean);
 
   return {
-    site, at: now.toISOString(), lastDay, totals, days, queries, pages, sitemaps,
+    site, at: now.toISOString(), lastDay, totals, days, queries, pages, generativeAi, sitemaps,
     index: { listed: listed.length, checked: index.length, indexed: index.filter((p) => p.verdict === "PASS").length, pages: index },
     errors,
   };

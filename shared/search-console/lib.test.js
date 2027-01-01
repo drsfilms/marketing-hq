@@ -36,7 +36,7 @@ test("a sitemap gives pages, a sitemap index gives more sitemaps", () => {
 });
 
 // A stand-in for Google and for the site's sitemap file.
-function google({ refuseInspection = false, refuseSignIn = false, refuseSite = false } = {}) {
+function google({ refuseInspection = false, refuseSignIn = false, refuseSite = false, ai = "rows" } = {}) {
   const calls = [];
   const json = (value, status = 200) => new Response(JSON.stringify(value), { status });
   const fake = async (url, init = {}) => {
@@ -52,6 +52,13 @@ function google({ refuseInspection = false, refuseSignIn = false, refuseSite = f
       return json({ inspectionResult: { indexStatusResult: page.endsWith("/learn") ? { verdict: "NEUTRAL", coverageState: "Discovered - currently not indexed" } : { verdict: "PASS", coverageState: "Submitted and indexed", lastCrawlTime: "2026-12-28T10:00:00Z" } } });
     }
     const q = JSON.parse(init.body);
+    if (q.scope === "generativeAi") {
+      if (ai === "refused") return json({ error: { message: "Invalid value at 'scope'" } }, 400);
+      if (ai === "none") return json({ responseAggregationType: "byPage" });
+      return q.dimensions[0] === "date"
+        ? json({ rows: [{ keys: ["2026-12-27"], clicks: 0, impressions: 3, ctr: 0 }, { keys: ["2026-12-20"], clicks: 1, impressions: 4, ctr: 0.25 }] })
+        : json({ rows: [{ keys: ["https://example.com/learn"], clicks: 1, impressions: 7, ctr: 0.1429 }] });
+    }
     if (q.dimensions[0] === "date") return json({ rows: [{ keys: ["2026-12-26"], clicks: 1, impressions: 30, position: 40 }, { keys: ["2026-12-27"], clicks: 0, impressions: 25, position: 44.44 }] });
     if (q.dimensions[0] === "query") return json({ rows: [{ keys: ["screenplay format"], clicks: 2, impressions: 100, position: 12.34 }] });
     if (q.dimensions[0] === "page") return json({ rows: [{ keys: ["https://example.com/"], clicks: 5, impressions: 400, position: 20 }] });
@@ -79,6 +86,29 @@ test("a snapshot holds totals, days, queries, pages, sitemaps and the index stat
   assert.ok(calls.filter((c) => c.url.startsWith("https://searchconsole.googleapis.com")).every((c) => c.auth === "Bearer token-1"));
   assert.equal(calls.find((c) => c.url === "https://example.com/sitemap.xml").auth, undefined);
   assert.ok(calls.some((c) => c.url.includes("/sites/sc-domain%3Aexample.com/searchAnalytics/query")));
+});
+
+test("what Google's AI answers showed is kept apart from the whole", async () => {
+  const { fake, calls } = google();
+  const s = await snapshot("sc-domain:example.com", JSON.stringify(credentials), { fetch: fake, now });
+  assert.deepEqual(s.generativeAi, {
+    start: "2026-11-30", end: "2026-12-27", clicks: 1, impressions: 7,
+    days: [{ date: "2026-12-20", clicks: 1, impressions: 4 }, { date: "2026-12-27", clicks: 0, impressions: 3 }],
+    pages: [{ page: "https://example.com/learn", clicks: 1, impressions: 7 }],
+  });
+  const asked = calls.filter((c) => c.url.endsWith("searchAnalytics/query")).map((c) => JSON.parse(c.body)).filter((q) => q.scope);
+  assert.deepEqual(asked.map((q) => [q.scope, q.type, q.dimensions[0], q.startDate, q.endDate]),
+    [["generativeAi", "web", "date", "2026-11-30", "2026-12-27"], ["generativeAi", "web", "page", "2026-11-30", "2026-12-27"]]);
+});
+
+test("no rows from the AI answers is a zero, a refusal is not", async () => {
+  const none = await snapshot("sc-domain:example.com", JSON.stringify(credentials), { fetch: google({ ai: "none" }).fake, now });
+  assert.deepEqual(none.generativeAi, { start: "2026-11-30", end: "2026-12-27", clicks: 0, impressions: 0, days: [], pages: [] });
+  assert.deepEqual(none.errors, []);
+  const refused = await snapshot("sc-domain:example.com", JSON.stringify(credentials), { fetch: google({ ai: "refused" }).fake, now });
+  assert.deepEqual(refused.generativeAi, { start: "2026-11-30", end: "2026-12-27", clicks: null, impressions: null, days: null, pages: null });
+  assert.equal(refused.errors.length, 2);
+  assert.equal(refused.totals["28d"].impressions, 833);
 });
 
 test("a part Google refuses is named and the rest is kept", async () => {
