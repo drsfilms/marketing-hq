@@ -55,6 +55,17 @@ class Check(unittest.TestCase):
                     writing.load(d)
 
 
+class Blog(unittest.TestCase):
+    def test_blog(self):
+        cfg = writing.load(HERE)
+        text = writing.rules("blog", cfg)
+        for part in ("not a record", "Never name the author", "open inside the situation", "Nothing is made up", "Nobody may be recognised", "not a log of actions"):
+            self.assertIn(part, text)
+        self.assertNotIn("Never name the author", writing.rules("article", cfg))
+        writing.merge(cfg, {"find": [{"id": "author-name", "level": "block", "why": "not named", "match": "\\bjane doe\\b"}]})
+        self.assertEqual([f["id"] for f in writing.check("Jane Doe lost the file.", cfg)], ["author-name"])
+
+
 class Write(unittest.TestCase):
     def setUp(self):
         self.cfg, self.sent = writing.load(HERE), []
@@ -90,6 +101,11 @@ class Write(unittest.TestCase):
         self.assertEqual(self.models(), ["openai-gpt-62-sol", "claude-sonnet-5-6"])
         self.assertEqual((r["text"], r["points"], r["problem"], r["usd"]), ("A day costs 5 dollars.", [], None, 0.024))
         self.assertIn("No long dash", self.sent[0]["messages"][0]["content"])
+
+    def test_quote_given_in_the_ask(self):
+        self.answers = [answer('Ask them "What are you waiting for?" first.'), answer('{"points": []}')]
+        self.assertEqual(self.go(ask='Say it like this: "What are you waiting for?"')["found"], [])
+        self.assertEqual(len(self.sent), 2)
 
     def test_both_checks_reach_the_second_version(self):
         self.answers = [answer("A seamless day costs 6 dollars."), answer('x {"points": [{"quote": "6", "wrong": "it is 5", "fix": "5"}]}'),

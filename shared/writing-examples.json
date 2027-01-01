@@ -23,5 +23,7 @@
   {"text": "A robust and powerful tool, built at scale.", "finds": ["cliche", "cliche", "cliche"]},
   {"text": "Let me know if you need anything.", "finds": ["formula"]},
   {"text": "Let me know if Thursday works.", "finds": []},
-  {"text": "I'm not on set on Monday, call my AD.", "finds": []}
+  {"text": "I'm not on set on Monday, call my AD.", "finds": []},
+  {"text": "> Could you send [link] by [day]?", "finds": []},
+  {"text": "Could you send [link] by Monday?", "finds": ["blank"]}
 ]

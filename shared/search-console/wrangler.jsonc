@@ -1,0 +1,14 @@
+{
+  // Daily Search Console snapshots. No public address: workers.dev and preview addresses are off.
+  "name": "search-console-snapshot",
+  "main": "worker.js",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": false,
+  "preview_urls": false,
+  "observability": { "enabled": true },
+  "triggers": { "crons": ["17 9 * * *"] },
+  // No name: wrangler makes the bucket on the first deploy and keeps using it.
+  "r2_buckets": [{ "binding": "SNAPSHOTS" }],
+  // Set the real list at deploy time: --var 'SITES:["sc-domain:example.com"]'
+  "vars": { "SITES": "[]" }
+}

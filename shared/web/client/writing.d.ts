@@ -1,5 +1,5 @@
 import type { Budget } from "./index.js";
-export type CopyKind = "post" | "article" | "page" | "email" | "ad" | "script";
+export type CopyKind = "post" | "article" | "blog" | "page" | "email" | "ad" | "script";
 export interface Finding { id: string; level: "block" | "fix" | "look"; why: string; line: number; quote: string }
 /** Model lists for `ask`: GPT writes, another family reads. */
 export const WRITER: string[];
